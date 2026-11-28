@@ -744,6 +744,14 @@ body[data-ds-dark-theme] .kin-sky-stars { opacity: .75; }
 }
 
 /* Phones */
+@media (max-width: 768px) {
+  .kin-stage { padding: 12px; gap: 12px; }
+  .kin-chat-list { padding: 12px 12px 4px; }
+  .kin-bubble { max-width: 90%; }
+  .kin-dock { bottom: 12px; }
+  .kin-settings .kin-card { padding: 16px 14px; }
+}
+
 @media (max-width: 420px) {
   .kin-stage { padding: 8px; gap: 10px; }
   .kin-chat-col { --kin-r: 22px; }
