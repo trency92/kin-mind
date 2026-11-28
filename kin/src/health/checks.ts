@@ -6,6 +6,7 @@
  */
 import { accessSync, constants, readFileSync, statfsSync } from 'node:fs'
 import type { Transports } from '../channels/transport.js'
+import { strangersToday } from '../contact/strangers.js'
 import type { Heartbeat } from '../heartbeat.js'
 import type { Host } from '../index.js'
 import type { Mind } from '../mind.js'
@@ -70,6 +71,15 @@ export async function watch(host: Host): Promise<Finding[]> {
     key: 'delivery-settlement', level: 'warn', title: `${unsettled.length} 条投递结果尚未完成记账`,
     detail: unsettled.map(({ id, reason }) => `${id}: ${reason}`).join('；'),
     todo: '会继续记账，不会重发已确认送出的消息，也不挡住其他联系；看 DSH 日志里的会话错误',
+  })
+  // Someone the directory does not know is not answered on purpose; the message is kept, and this says how many
+  // were kept today, so a real person never disappears without a trace.
+  const dropped = strangersToday(host.file('strangers'))
+  if (dropped.count) found.push({
+    key: 'strangers', level: 'warn', title: `今天 ${dropped.count} 条不认识的来消息没有回`,
+    detail: (dropped.last ? `最近一条来自 ${dropped.last.transport}：${dropped.last.at}，${dropped.last.length} 字；` : '')
+      + `记录在 ${host.file('strangers')}`,
+    todo: '她不会回复不认识的人；如果其中有主人认识的人，在「联系人」页加上他的账号',
   })
   return found
 }

@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
+import { appendLog, fileLogExporter, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
 import { markUsed, stickers } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
@@ -36,7 +37,14 @@ type Id = 'wechat' | 'feishu'
 const address = (value: unknown): value is string => typeof value === 'string' && /^https?:\/\/\S+$/.test(value.trim())
 
 export function channels(host: Host) {
+  // This deployment's DSH has no logger exporter, so the plugin's log only lives in memory and dies with the
+  // process; route it into one file before anything of hers starts, and keep one line per start.
+  fileLogExporter(host.ctx, host.config.dataDir)
   const accounts = host.load<Accounts>('channels.json', {})
+  appendLog(logFile(host.config.dataDir), 'start', {
+    pid: process.pid,
+    channels: (['wechat', 'feishu'] as const).filter((id) => accounts[id]),
+  })
   const save = () => {
     const file = host.file('channels.json')
     // Through a temporary file: this is the only copy of the Feishu secret and the WeChat login, and a

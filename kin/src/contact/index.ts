@@ -20,6 +20,7 @@ import { look } from './look.js'
 import { EMPTY, isGroup, nameOf, OWNER, revise, type People } from './people.js'
 import { Reaching, type Place } from './proactive.js'
 import { asked, corePolicy, DEFAULT_RULES, quiet, quietEnds, reached, reviseRules, type Activity, type Rules } from './rules.js'
+import { strangersToday } from './strangers.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -364,7 +365,9 @@ export function contact(host: Host) {
   })
 
   host.route('/api/kin/people', {
-    GET: async () => ({ ...people, strangers: conversations.strangers }),
+    // `strangersDropped`: today's count of messages from people the directory does not know (they are not
+    // answered, but every one of them is kept in `<dataDir>/strangers/`); the eight latest show below it.
+    GET: async () => ({ ...people, strangers: conversations.strangers, strangersDropped: strangersToday(host.file('strangers')).count }),
     POST: async (request) => {
       const next = revise(await host.body<People>(request))
       retire(people, next)

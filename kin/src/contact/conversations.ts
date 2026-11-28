@@ -23,8 +23,10 @@ import { imageType } from '../channels/store.js'
 import { extname } from 'node:path'
 import type { Address, Inbound, Part, Transport } from '../channels/transport.js'
 import type { Conversation, Host } from '../index.js'
+import { logFile } from '../log.js'
 import { PART_WORDS, type Deliveries, type Delivery } from './deliveries.js'
 import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
+import { Strangers } from './strangers.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -81,7 +83,7 @@ interface Inbox {
   /** Platform message ids already taken in, newest last. */
   seen: string[]
   /** Who wrote to her that the owner has not placed yet, for her page. */
-  strangers: (Omit<Inbound, 'text' | 'files' | 'id'>)[]
+  strangers: (Omit<Inbound, 'text' | 'files' | 'id'> & { length?: number })[]
 }
 
 export class Conversations {
@@ -99,6 +101,8 @@ export class Conversations {
   private closed = false
   /** A burst her session took whose keeping there has not held yet. */
   private readonly handed = new Map<string, { burst: Heard[]; backlog: Heard[] }>()
+  /** Messages from someone the directory does not know, kept rather than dropped in silence. */
+  private readonly dropped: Strangers
 
   constructor(
     private readonly host: Host,
@@ -114,6 +118,7 @@ export class Conversations {
     for (const list of ['bursts', 'backlogs'] as const) this.inbox[list] ??= {}
     for (const list of ['seen', 'strangers'] as const) this.inbox[list] ??= []
     this.forwarded = host.load<Record<string, number>>('forwarded.json', {})
+    this.dropped = new Strangers(host.file('strangers'), logFile(host.config.dataDir))
     // Once her mind is up: what was waiting for its quiet when she last stopped goes, what had arrived and was
     // not taken in is, and words that went out as she wrote and are in no message of hers are told to her.
     void host.ready.then(() => {
@@ -185,8 +190,15 @@ export class Conversations {
     if (this.inbox.seen.includes(mark)) return
     const place = placeOf(this.directory(), message)
     if (!place) {
+      // She does not answer someone the directory does not know (deliberate), but the message is kept in full
+      // detail in her data directory and counted on her page and in health, so nothing vanishes in silence.
       const { text: _text, files: _files, id: _id, ...who } = message
-      this.inbox.strangers = [who, ...this.inbox.strangers.filter((s) => s.transport !== who.transport || s.sender !== who.sender || s.chat !== who.chat)].slice(0, 8)
+      const dropped = this.dropped.keep(message)
+      const entry = { ...who, length: dropped.length }
+      this.inbox.strangers = [entry, ...this.inbox.strangers.filter((s) => s.transport !== who.transport || s.sender !== who.sender || s.chat !== who.chat)].slice(0, 8)
+      // Taken in, though not answered: the same platform message arriving again (a replay after a restart) is
+      // not counted twice.
+      this.inbox.seen = [...this.inbox.seen, mark].slice(-500)
       return this.save()
     }
     const { recipient, speaker } = place

@@ -8,6 +8,7 @@
  * with it) and the memory worker, and see what is still under way.
  */
 import type { Host } from '../index.js'
+import { strangersToday } from '../contact/strangers.js'
 import { daily, LANE_NAMES, selfCheck, watch, type Finding } from './checks.js'
 
 const MINUTE = 60_000
@@ -113,6 +114,8 @@ export function health(host: Host) {
     worker: mind.memoryWorker,
     // Where the time of her latest replies went (timeline.ts).
     replies: host.timeline.list(),
+    // Messages from people the directory does not know: not answered, but kept, with today's count.
+    strangers: strangersToday(host.file('strangers')),
   })
 
   host.route('/api/kin/health', { GET: async () => view() })
