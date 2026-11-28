@@ -54,10 +54,24 @@ try {
   seen.restarted = await page.get('api/kin/health')
   checks['still frozen after a restart, nothing beat'] = Boolean(seen.restarted.frozen)
     && seen.restarted.now.lastMinute === null && !seen.restarted.worker.pid
-  seen.thawed = await page.post('api/kin/health/freeze', { frozen: false })
-  await wait(5_000)
-  seen.thawedLater = await page.get('api/kin/health')
-  checks['thaw starts her heartbeat and memory worker again'] = seen.thawed.frozen === null && Boolean(seen.thawed.now.lastMinute)
+  // Her page opens before start-up recovery on purpose (see "open her page without waiting for recovery"):
+  // a thaw may arrive while her heartbeat is still starting. The route must answer at once either way —
+  // waiting for the heartbeat inside it would put the page back behind recovery, so that is not the fix.
+  const thawAt = Date.now()
+  const thawResponse = await page.raw('api/kin/health/freeze', { frozen: false })
+  const thawMs = Date.now() - thawAt
+  seen.thawed = await thawResponse.json()
+  checks['thaw answers at once with 200, without waiting for her heartbeat'] = thawResponse.status === 200
+    && seen.thawed.frozen === null && thawMs < 5_000
+  // Once start() finishes it beats its first minute and starts the worker; poll for that instead of
+  // assuming the POST already saw it.
+  const thawDeadline = Date.now() + 30_000
+  do {
+    seen.thawedLater = await page.get('api/kin/health')
+    if (seen.thawedLater.now.lastMinute && seen.thawedLater.worker.pid) break
+    await wait(1_000)
+  } while (Date.now() < thawDeadline)
+  checks['thaw starts her heartbeat and memory worker again'] = Boolean(seen.thawedLater.now.lastMinute)
     && Boolean(seen.thawedLater.worker.pid)
 } finally {
   await stopDsh(second)

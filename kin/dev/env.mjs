@@ -62,9 +62,11 @@ ${extraRows}`)
 export async function signIn(url) {
   const login = await fetch(url, { redirect: 'manual' })
   const cookie = login.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ')
-  const call = (route, body) => fetch(new URL(route, url), body === undefined ? { headers: { cookie } }
-    : { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json())
-  return { get: (route) => call(route), post: call }
+  const request = (route, body) => fetch(new URL(route, url), body === undefined ? { headers: { cookie } }
+    : { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const call = (route, body) => request(route, body).then((r) => r.json())
+  // `raw` keeps the status: a route that must answer at once is also checked for its code, not only its body.
+  return { get: (route) => call(route), post: call, raw: request }
 }
 
 /** DSH asked to stop, then made to. */
