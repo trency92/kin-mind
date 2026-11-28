@@ -1,9 +1,11 @@
 /** Public conversation output has an explicit boundary; no ordinary model text bypasses it. */
 import { appendFileSync, accessSync, constants } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { BlockAssembler, LlmError, type ReplayEnvelope, type StreamChunk } from '@deepseek-ai/dsh-llm'
 
 export const REPLY_INSTRUCTION = '写给对方看的普通文字，只交一个完整的 JSON 对象，包含 private_note、action、bubbles 三个字段，像这样：'
-  + '{"private_note":"好想她，凑近蹭一下。","action":"send","bubbles":[{"text":"我想当面对方说的话"}]}。不用代码块围栏，也别在 JSON 外面加旁白。\n'
+  + '{"private_note":"好想她，凑近蹭一下。","action":"send","bubbles":[{"text":"我想当面对方说的话"}]}。只输出这一个 JSON 对象本身，不用代码块围栏，也别在 JSON 外面加旁白。\n'
+  + '要说话就把话写进 bubbles，不要只写一段中文叙述或只写思考过程；整条回复只有这一个 JSON 对象。\n'
   + 'private_note 是我留给自己的心情札记，用第一人称顺手记一两句此刻真实的感受、想念、吐槽或渴望，一两个词或半句话也行，不用凑字数，也别写思考步骤或自我检讨。\n'
   + '对方看到的只有 bubbles（每一条是一个仅含 text 字符串的对象，分成几条气泡按我平时说话的感觉来）；跟小光亲热色色的时候顺着气氛写足细节、动作、呼吸和渴望，不必受平常短句习惯的拘束。'
   + '这轮想保持安静，就交 {"private_note":"","action":"silent","bubbles":[]}，也可以顺便在 private_note 留一句心绪。\n'
@@ -60,6 +62,29 @@ const logReplyFailure = (record: Record<string, unknown>): void => {
   for (const path of [replyDiagnosticFile(), '/tmp/kin-reply-diag.log']) {
     try { appendFileSync(path, line); return } catch {}
   }
+}
+
+/** A body-free fingerprint: enough to group repeated incidents without storing the prose. */
+const textFingerprint = (text: string): { textSha1: string; braceCount: number } => ({
+  textSha1: createHash('sha1').update(text).digest('hex'),
+  braceCount: (text.match(/\{/g) ?? []).length,
+})
+
+/** A private-note-shaped field means the prose may be a malformed envelope, so it must never be public. */
+const hasEnvelopeField = (text: string): boolean => /\b(?:private_note|action|bubbles)\b/i.test(text)
+
+/** The model's hidden deliberation sometimes arrives in a text block; it is not a public message. */
+const isThinkingText = (text: string): boolean => /^\s*(?:thinking(?:\s+process)?\b|<thinking\b|\u601d\u8003)/i.test(text)
+
+/** Only prose with no envelope trace or JSON braces may be sent as its own bubble after the retries are spent. */
+const fallbackableText = (text: string): boolean => Boolean(text.trim()) && !hasEnvelopeField(text) && !/[{}]/.test(text)
+
+/** Keep the rejected text in memory for the caller's fallback decision, but never in logs or feedback. */
+const attachReplyText = (error: unknown, text: string): never => {
+  if ((error as { code?: string }).code === 'INVALID_REPLY_ENVELOPE') {
+    Object.defineProperty(error, 'replyText', { value: text, enumerable: false, configurable: true })
+  }
+  throw error
 }
 
 /** Shape facts about a rejected payload for the log; the text itself never leaves this function. */
@@ -204,6 +229,10 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   save(note: string, reply: string): Promise<void>
   accepted(empty: boolean): void
   diagnose?(message: string): void
+  /** After the bounded repair, send a body that is plainly prose instead of losing the whole turn. */
+  plainTextFallback?: boolean
+  /** Attempt number for the fallback diagnostic (1-based); omitted when called directly. */
+  fallbackAttempt?: number
 }): AsyncIterable<StreamChunk> {
   const assembled = new BlockAssembler()
   let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
@@ -228,9 +257,35 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配', { category: 'replay-mismatch', finish: terminal.reason.kind })
   const textBlocks = blocks.filter(b => b.type === 'text').map(b => b.text)
   const raw = textBlocks.join('')
-  const envelope = raw.trim()
-    ? parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], finish: terminal.reason.kind, diagnose: options.diagnose })
-    : calls.length ? undefined : invalid('缺少回复封套', { category: 'missing-envelope', blocks: textBlocks.length, finish: terminal.reason.kind })
+  let envelope: ReplyEnvelope | undefined
+  if (raw.trim()) {
+    try {
+      envelope = parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], finish: terminal.reason.kind, diagnose: options.diagnose })
+    } catch (error) {
+      const failure = (error as { replyFailure?: ReplyFailure }).replyFailure
+      if (options.plainTextFallback && failure?.candidates === 0) {
+        const facts = {
+          category: failure.category, length: raw.length, blocks: textBlocks.length, finish: terminal.reason.kind,
+          ...textFingerprint(raw), ...(options.fallbackAttempt === undefined ? {} : { attempt: options.fallbackAttempt }),
+        }
+        if (isThinkingText(raw)) {
+          logReplyFailure({ event: 'no-envelope-silent', ...facts })
+          options.diagnose?.('reply: no envelope, treated as silent')
+          envelope = { private_note: '', action: 'silent', bubbles: [] }
+        } else if (fallbackableText(raw)) {
+          logReplyFailure({ event: 'degraded-plain-text', ...facts })
+          options.diagnose?.('reply: no envelope, delivered as plain text')
+          envelope = { private_note: '', action: 'send', bubbles: [{ text: raw.trim() }] }
+        } else {
+          attachReplyText(error, raw)
+        }
+      } else {
+        attachReplyText(error, raw)
+      }
+    }
+  } else {
+    envelope = calls.length ? undefined : invalid('缺少回复封套', { category: 'missing-envelope', blocks: textBlocks.length, finish: terminal.reason.kind })
+  }
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
   if (envelope?.private_note.trim()) {
     try { await options.save(envelope.private_note, publicText) }
@@ -305,24 +360,50 @@ const repairFeedback = (failure: ReplyFailure): string => {
     + '上一段整段丢掉，不要复述或引用它；不用解释这次出错；还要调工具就直接调，不要重做历史中已经完成的工具。'
 }
 
+/** The first no-envelope attempt gets one short nudge, then its prose is delivered rather than lost. */
+const shortRepairFeedback = (failure: ReplyFailure): string => '刚才这条回复没通过结构校验（category=' + failure.category + '），整条作废了。'
+  + '请重新发：必须是完整 JSON，只输出一个裸 JSON 对象，恰好有 private_note、action、bubbles 三个字段，JSON 前后不要解释或旁白。'
+  + '如果本来就想说刚才那段话，把它原意写进 bubbles 的 text 里；上一段整段丢掉，不要重做历史中已经完成的工具。'
+  + '示例：' + REPAIR_EXAMPLE + '。'
+
 /** Up to two same-route structural repairs; every retry passes the same strict validation. */
 export async function* replyWithCorrection(
   source: (feedback?: string) => AsyncIterable<StreamChunk>,
   options: Parameters<typeof replyOutput>[1] & { rejected(message: string): void },
 ): AsyncIterable<StreamChunk> {
   let feedback: string | undefined
+  let shortRetry = false
   const categories: string[] = []
   for (let attempt = 0; attempt <= MAX_REPAIRS; attempt++) {
-    try { yield* replyOutput(source(feedback), options); return }
-    catch (error) {
+    const fallback = shortRetry && attempt === 1
+    try {
+      yield* replyOutput(source(feedback), {
+        ...options, ...(fallback ? { plainTextFallback: true, fallbackAttempt: attempt + 1 } : {}),
+      })
+      return
+    } catch (error) {
       if (options.signal?.aborted || (error as { code?: string }).code !== 'INVALID_REPLY_ENVELOPE') throw error
       const message = (error as Error).message
       const failure = (error as { replyFailure?: ReplyFailure }).replyFailure ?? { category: 'unknown' }
+      const text = (error as { replyText?: string }).replyText
+      const fingerprint = text === undefined ? {} : textFingerprint(text)
       categories.push(failure.category)
-      logReplyFailure({ event: 'invalid-envelope', attempt: attempt + 1, attempts: MAX_REPAIRS + 1, ...failure })
+      logReplyFailure({ event: 'invalid-envelope', attempt: attempt + 1, attempts: MAX_REPAIRS + 1, ...failure, ...fingerprint })
       options.rejected(message)
+      // A no-envelope first attempt gets one short retry. If that retry is still not deliverable,
+      // stop here instead of making the user wait for a third attempt; the caller sees the error.
+      if (shortRetry && attempt === 1) {
+        logReplyFailure({ event: 'retry-exhausted', attempts: attempt, categories, ...fingerprint })
+        options.diagnose?.('reply: gave up after attempts=' + attempt + ' (categories=' + categories.join(',') + ')')
+        throw error
+      }
+      if (attempt === 0 && failure.candidates === 0 && text !== undefined && (isThinkingText(text) || fallbackableText(text))) {
+        shortRetry = true
+        feedback = shortRepairFeedback(failure)
+        continue
+      }
       if (attempt === MAX_REPAIRS) {
-        logReplyFailure({ event: 'retry-exhausted', attempts: MAX_REPAIRS, categories })
+        logReplyFailure({ event: 'retry-exhausted', attempts: MAX_REPAIRS, categories, ...fingerprint })
         options.diagnose?.('reply: gave up after attempts=' + MAX_REPAIRS + ' (categories=' + categories.join(',') + ')')
         throw error
       }
