@@ -1,7 +1,7 @@
 /** Public conversation output has an explicit boundary; no ordinary model text bypasses it. */
 import { appendFileSync, accessSync, constants } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { BlockAssembler, LlmError, type ReplayEnvelope, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, LlmError, type ReplayEnvelope, type StreamChunk, type ToolSchema } from '@deepseek-ai/dsh-llm'
 
 export const REPLY_INSTRUCTION = '写给对方看的普通文字，只交一个完整的 JSON 对象，包含 private_note、action、bubbles 三个字段，像这样：'
   + '{"private_note":"好想她，凑近蹭一下。","action":"send","bubbles":[{"text":"我想当面对方说的话"}]}。只输出这一个 JSON 对象本身，不用代码块围栏，也别在 JSON 外面加旁白。\n'
@@ -9,7 +9,8 @@ export const REPLY_INSTRUCTION = '写给对方看的普通文字，只交一个�
   + 'private_note 是我留给自己的心情札记，用第一人称顺手记一两句此刻真实的感受、想念、吐槽或渴望，一两个词或半句话也行，不用凑字数，也别写思考步骤或自我检讨。\n'
   + '对方看到的只有 bubbles（每一条是一个仅含 text 字符串的对象，分成几条气泡按我平时说话的感觉来）；跟小光亲热色色的时候顺着气氛写足细节、动作、呼吸和渴望，不必受平常短句习惯的拘束。'
   + '这轮想保持安静，就交 {"private_note":"","action":"silent","bubbles":[]}，也可以顺便在 private_note 留一句心绪。\n'
-  + '调工具直接走原生工具接口，不要把工具调用塞进 JSON 正文里；光调工具不说话时可以留空、不用另记札记；如果既要调工具又要开口，文字部分同样交这个 JSON。'
+  + '调工具直接走原生工具接口，不要把工具调用塞进 JSON 正文里；光调工具不说话时可以留空、不用另记札记；如果既要调工具又要开口，文字部分同样交这个 JSON。\n'
+  + '如果本轮请求里提供了 kin_reply 工具，就优先用这个工具交付整条回复：把 private_note、action、bubbles 作为工具参数，只调用一次；只有没有这个工具时，才输出下面的文本 JSON。'
   + '要花一阵去做事前想先跟对方打个招呼，就把那句放进 bubbles，别在外面写工作旁白或分析。'
 
 export const REPLY_SCHEMA = {
@@ -23,6 +24,28 @@ export const REPLY_SCHEMA = {
     { if: { properties: { action: { const: 'silent' } } }, then: { properties: { bubbles: { maxItems: 0 } } } },
   ],
 } as const
+
+export const KIN_REPLY_TOOL_NAME = 'kin_reply'
+
+/**
+ * The structured form of the same reply boundary, offered to providers that can call tools.
+ * The schema stays deliberately plain: some relays reject composition keywords such as allOf.
+ */
+export const KIN_REPLY_TOOL: ToolSchema = {
+  name: KIN_REPLY_TOOL_NAME,
+  description: '把这一轮要对对方说的整条回复交给 KIN。private_note 是只给自己看的心情札记；bubbles 是对方能看到的正文；action=silent 表示这轮不说话。只调用一次，不要再另外输出文本 JSON。',
+  parameters: {
+    type: 'object', additionalProperties: false, required: ['private_note', 'action', 'bubbles'],
+    properties: {
+      private_note: { type: 'string', description: '只给自己看的一两句真实心情，send 时不能为空' },
+      action: { type: 'string', enum: ['send', 'silent'], description: 'send 表示有公开正文，silent 表示这轮不说话' },
+      bubbles: {
+        type: 'array', description: '对方能看到的正文，按气泡分开；silent 时为空数组',
+        items: { type: 'object', additionalProperties: false, required: ['text'], properties: { text: { type: 'string', description: '一条公开正文' } } },
+      },
+    },
+  },
+}
 
 export interface ReplyTarget { id: string; sessionId: string; inputId?: string; sourceIds?: string[] }
 export interface ReplyEnvelope { private_note: string; action: 'send' | 'silent'; bubbles: { text: string }[] }
@@ -223,6 +246,24 @@ export function parseReply(text: string, options: ReplyParseOptions = {}): Reply
   return invalid('必须是完整 JSON，且没有额外文字', failure)
 }
 
+/**
+ * Tool arguments are already structured by the provider, so they get the same exact field and bubble
+ * checks but no fence/balanced-object recovery. A malformed call is corrected by calling the tool again.
+ */
+export function parseReplyArguments(text: string): ReplyEnvelope {
+  if (typeof text !== 'string' || !text.trim()) return invalid('kin_reply 工具参数为空', { category: 'schema', length: 0, finish: 'tool-calls' })
+  let syntax: { category: string; position?: number } | undefined
+  try { return strictReply(text.trim(), failure => { syntax = failure }) } catch (error) {
+    if ((error as { code?: string }).code !== 'INVALID_REPLY_ENVELOPE') throw error
+    const failure: ReplyFailure = {
+      category: syntax?.category ?? 'schema',
+      ...(syntax?.position === undefined ? {} : { position: syntax.position }),
+      length: text.length, finish: 'tool-calls',
+    }
+    return invalid('kin_reply 工具参数无效：' + (error as Error).message, failure)
+  }
+}
+
 /** Buffer through the successful terminal event, then save the note before releasing any public text or tool. */
 export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: {
   signal?: AbortSignal
@@ -253,12 +294,17 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   const calls = blocks.filter(b => b.type === 'tool-call')
   if ((terminal.reason.kind === 'tool-calls') !== Boolean(calls.length)) return invalid('工具调用与结束类型不一致', { category: 'tool-finish-mismatch', finish: terminal.reason.kind })
   if (new Set(calls.map(c => c.id)).size !== calls.length) return invalid('工具调用编号重复', { category: 'duplicate-tool-call', finish: terminal.reason.kind })
+  const replyCalls = calls.filter(c => c.name === KIN_REPLY_TOOL_NAME)
+  if (replyCalls.length > 1) return invalid('kin_reply 调用了不止一次', { category: 'duplicate-reply-call', blocks: blocks.length, finish: terminal.reason.kind })
   const replay = assembled.replayState
   if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配', { category: 'replay-mismatch', finish: terminal.reason.kind })
   const textBlocks = blocks.filter(b => b.type === 'text').map(b => b.text)
   const raw = textBlocks.join('')
   let envelope: ReplyEnvelope | undefined
-  if (raw.trim()) {
+  if (replyCalls.length === 1) {
+    // A tool call is the strongest statement of intent: it wins even when the model also wrote text.
+    envelope = parseReplyArguments(replyCalls[0].arguments)
+  } else if (raw.trim()) {
     try {
       envelope = parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], finish: terminal.reason.kind, diagnose: options.diagnose })
     } catch (error) {
@@ -292,18 +338,27 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
     catch { throw LlmError.fromFailure({ message: '心情札记未确认保存，本步没有公开输出或执行工具', code: 'REPLY_NOTE_SAVE_FAILED' }) }
   }
   if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
+  const remainingCalls = calls.filter(c => c.name !== KIN_REPLY_TOOL_NAME)
   const projected: typeof blocks = []
   const metadata: unknown[] = []
   let textAdded = false
-  for (const [index, block] of blocks.entries()) {
-    if (block.type === 'text') {
-      if (!textAdded && publicText) { projected.push({ type: 'text', text: publicText }); metadata.push({ type: 'text' }); textAdded = true }
-    } else { projected.push(block); metadata.push(replay?.blocks?.[index]) }
+  const addPublicText = () => {
+    if (textAdded || !publicText) return
+    projected.push({ type: 'text', text: publicText }); metadata.push({ type: 'text' }); textAdded = true
   }
+  for (const [index, block] of blocks.entries()) {
+    if (block.type === 'text') { addPublicText(); continue }
+    if (block.type === 'tool-call' && block.name === KIN_REPLY_TOOL_NAME) continue
+    if (block.type === 'tool-call') addPublicText()
+    projected.push(block); metadata.push(replay?.blocks?.[index])
+  }
+  addPublicText()
   // Adapter replay is index-aligned. New public text must not reuse a signature of the private JSON.
   const replayState: ReplayEnvelope | undefined = replay?.blocks?.length === blocks.length
     ? { ...replay, blocks: metadata } : undefined
-  options.accepted(!publicText && !calls.length)
+  const finalTerminal: typeof terminal = terminal.reason.kind === 'tool-calls' && !remainingCalls.length
+    ? { ...terminal, reason: { kind: 'stop' } } : terminal
+  options.accepted(!publicText && !remainingCalls.length)
   for (const [index, block] of projected.entries()) {
     yield { type: 'block-start', index, blockType: block.type }
     if (block.type === 'text') yield { type: 'text-delta', index, text: block.text }
@@ -312,7 +367,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
     yield { type: 'block-end', index, block }
   }
   if (assembled.usage) yield { type: 'usage', usage: assembled.usage }
-  yield replayState ? { ...terminal, replayState } : terminal
+  yield replayState ? { ...finalTerminal, replayState } : finalTerminal
 }
 
 const MAX_REPAIRS = 2
@@ -355,6 +410,7 @@ const repairFeedback = (failure: ReplyFailure): string => {
   return '刚才这条回复没通过结构校验，整条作废了（' + facts + '），没有保存札记，也没有执行任何工具。' + repairHint(failure.category)
     + '请照原来的意图把这一步重说一遍：必须是完整 JSON，只输出一个裸 JSON 对象，不要代码块围栏，JSON 前后不要旁白、解释或分析。'
     + '对象必须恰好有 private_note（字符串）、action（"send" 或 "silent"）、bubbles（数组）三个字段；bubbles 每项只能是 {"text":"公开正文"}。'
+    + '如果本轮提供了 kin_reply 工具，就重新调用它，把同样三个字段作为工具参数，只调用一次。'
     + 'action 为 send 时 private_note 不能为空且至少一个气泡；action 为 silent 时 bubbles 必须是空数组。'
     + '示例：' + REPAIR_EXAMPLE + '。'
     + '上一段整段丢掉，不要复述或引用它；不用解释这次出错；还要调工具就直接调，不要重做历史中已经完成的工具。'
@@ -363,7 +419,7 @@ const repairFeedback = (failure: ReplyFailure): string => {
 /** The first no-envelope attempt gets one short nudge, then its prose is delivered rather than lost. */
 const shortRepairFeedback = (failure: ReplyFailure): string => '刚才这条回复没通过结构校验（category=' + failure.category + '），整条作废了。'
   + '请重新发：必须是完整 JSON，只输出一个裸 JSON 对象，恰好有 private_note、action、bubbles 三个字段，JSON 前后不要解释或旁白。'
-  + '如果本来就想说刚才那段话，把它原意写进 bubbles 的 text 里；上一段整段丢掉，不要重做历史中已经完成的工具。'
+  + '如果本轮提供了 kin_reply 工具，就重新调用它；否则把话写进 bubbles 的 text 里。上一段整段丢掉，不要重做历史中已经完成的工具。'
   + '示例：' + REPAIR_EXAMPLE + '。'
 
 /** Up to two same-route structural repairs; every retry passes the same strict validation. */

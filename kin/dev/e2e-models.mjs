@@ -354,7 +354,8 @@ try {
       'kin-relay': { api: 'openai-responses', baseURL, apiKeyEnv: 'KIN_MODEL_TEST_KEY',
         models: ['gemini-test', 'claude-test'].map(id => ({ id, contextWindow: 200000, maxTokens: 2000, reasoningEfforts: { medium: 'medium' } })) },
       'opencode-go': { api: 'openai-responses', baseURL, apiKeyEnv: 'KIN_MODEL_TEST_KEY',
-        models: [{ id: 'opencode-test', contextWindow: 200000, maxTokens: 2000, reasoningEfforts: { medium: 'medium' } }] },
+        models: [{ id: 'opencode-test', contextWindow: 200000, maxTokens: 2000, reasoningEfforts: { medium: 'medium' } },
+          { id: 'hy4-flash-free', contextWindow: 1048576, maxTokens: 65536, reasoningEfforts: { off: 'none', high: 'high' } }] },
     } })
     const deepseek = new DeepSeekAdapter({ options: () => resolveAdapterOptions({ baseURL, models: [{ id: 'deepseek-test', contextWindow: 200000, maxTokens: 2000 }] }),
       resolveAuth: async () => ({ headers: { authorization: 'Bearer synthetic-key' } }), resolveUserId: () => '00000000-0000-4000-8000-000000000001',
@@ -381,6 +382,9 @@ try {
       const assembled = new BlockAssembler()
       for await (const chunk of ctx.llm.stream({ provider: 'kin', model: 'task', sessionId: 'session-opencode', purpose: 'test', messages: [user()] })) assembled.push(chunk)
       assert.equal(wires.at(-1).headers['x-opencode-session'], 'session-opencode', 'an existing conversation id wins')
+      selected = { provider: 'opencode-go', model: 'hy4-flash-free' }
+      assert.equal((await probe(ctx, selected)).ok, true)
+      assert.match(wires.at(-1).headers['x-opencode-session'], /^ses_[0-9a-f]{32}$/, 'hy4-flash-free reuses the OpenCode session header')
     })
     await check('real Gemini Responses adapter sends nullable wire schema and completes a model tool/result round trip', async () => {
       selected = route('gemini-test'); reply = 'tool'

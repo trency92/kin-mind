@@ -12,6 +12,7 @@ const check = async (name, test) => { try { await test(); console.log('✓ ' + n
 const envelope = (note = '我有点想笑，先把这份开心留着。', texts = ['来啦。', '一起看看。']) => JSON.stringify({ private_note: note, action: texts.length ? 'send' : 'silent', bubbles: texts.map(text => ({ text })) })
 const text = value => [{ type: 'text-delta', index: 0, text: value }, { type: 'block-end', index: 0, block: { type: 'text', text: value } }]
 const tool = (id = 'call_test', index = 1) => [{ type: 'block-end', index, block: { type: 'tool-call', id, name: 'lookup', arguments: '{"query":"synthetic"}' } }]
+const replyTool = (args, id = 'reply_test', index = 0) => [{ type: 'block-end', index, block: { type: 'tool-call', id, name: 'kin_reply', arguments: JSON.stringify(args) } }]
 const stop = { type: 'finish', reason: { kind: 'stop' } }
 const toolStop = { type: 'finish', reason: { kind: 'tool-calls' } }
 const source = async function* (chunks) { yield* chunks }
@@ -243,6 +244,65 @@ try {
     assert.equal(feedbacks.length, 2); assert.match(feedbacks[1], /category=schema/)
     assert.ok(!feedbacks[1].includes(secret)); assert.ok(!feedbacks[1].includes('SYNTHETIC_SECRET'))
     assert.equal(notes, 1)
+  })
+  await check('a kin_reply tool call delivers the reply and saves its note without text', async () => {
+    const result = await collect([...replyTool(JSON.parse(envelope('工具札记。', ['工具正文。']))), toolStop])
+    assert.equal(result.blocks.length, 1); assert.equal(result.blocks[0].text, '工具正文。')
+    assert.equal(result.notes.length, 1); assert.equal(result.notes[0][0], '工具札记。')
+    assert.equal(result.finish.kind, 'stop'); assert.ok(!JSON.stringify(result.output).includes('private_note'))
+  })
+  await check('a kin_reply tool call wins over a simultaneous text envelope', async () => {
+    const result = await collect([...text(envelope('文本札记。', ['文本正文。'])),
+      ...replyTool(JSON.parse(envelope('工具札记。', ['工具正文。'])), 'reply_tool', 1), toolStop])
+    assert.equal(result.blocks.length, 1); assert.equal(result.blocks[0].text, '工具正文。')
+    assert.equal(result.notes.length, 1); assert.equal(result.notes[0][0], '工具札记。')
+  })
+  await check('two kin_reply calls are rejected before anything is exposed', async () => {
+    let notes = 0; const out = []
+    await assert.rejects(async () => {
+      for await (const chunk of replyOutput(source([...replyTool(JSON.parse(envelope()), 'reply_a', 0),
+        ...replyTool(JSON.parse(envelope()), 'reply_b', 1), toolStop]), { save: async () => { notes++ }, accepted() {} })) out.push(chunk)
+    }, e => e.code === 'INVALID_REPLY_ENVELOPE')
+    assert.equal(notes, 0); assert.equal(out.length, 0)
+  })
+  await check('a route that rejects tools retries once without kin_reply and still delivers text', async () => {
+    const requests = []; let notes = 0
+    const ctx = { kin: { scopeOf: () => ({}), mind: { call: async () => { notes++; return { state: 'saved' } } } }, llm: {
+      resolveModelInfo: async (provider, id) => ({ provider, id }), async *stream(request) {
+        requests.push(request)
+        if (requests.length === 1) { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_TOOL', message: 'tools are not supported by this relay' } } } }
+        else { yield* text(envelope('回落成功。', ['回落正文。'])); yield stop }
+      },
+    } }
+    const model = new KinModel(ctx, () => [{ provider: 'test', model: 'no-tools', effort: 'off' }])
+    model.replyTargets.set('synthetic', { id: 'note:no-tools:1:1', sessionId: 'synthetic' })
+    const out = []
+    for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [] })) out.push(chunk)
+    assert.equal(requests.length, 2); assert.equal(notes, 1)
+    assert.ok(requests[0].tools.some(tool => tool.name === 'kin_reply'))
+    assert.ok(!(requests[1].tools ?? []).some(tool => tool.name === 'kin_reply'))
+    assert.ok(JSON.stringify(out).includes('回落正文。'))
+  })
+  await check('a route that rejects every tool retries with the caller tools, then no tools', async () => {
+    const requests = []; let notes = 0
+    const other = { name: 'other', description: 'another tool', parameters: { type: 'object', properties: {} } }
+    const ctx = { kin: { scopeOf: () => ({}), mind: { call: async () => { notes++; return { state: 'saved' } } } }, llm: {
+      resolveModelInfo: async (provider, id) => ({ provider, id }), async *stream(request) {
+        requests.push(request)
+        if (requests.length === 1) { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_TOOL', message: 'tools are not supported by this relay' } } } }
+        else if (requests.length === 2) { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TOOLS_NOT_SUPPORTED', message: 'function calling unsupported' } } } }
+        else { yield* text(envelope('全回落成功。', ['全回落正文。'])); yield stop }
+      },
+    } }
+    const model = new KinModel(ctx, () => [{ provider: 'test', model: 'no-tools', effort: 'off' }])
+    model.replyTargets.set('synthetic', { id: 'note:no-tools:2:1', sessionId: 'synthetic' })
+    const out = []
+    for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [], tools: [other] })) out.push(chunk)
+    assert.equal(requests.length, 3); assert.equal(notes, 1)
+    assert.ok(requests[0].tools.some(tool => tool.name === 'kin_reply') && requests[0].tools.some(tool => tool.name === 'other'))
+    assert.ok(!(requests[1].tools ?? []).some(tool => tool.name === 'kin_reply') && requests[1].tools.some(tool => tool.name === 'other'))
+    assert.deepEqual(requests[2].tools, [])
+    assert.ok(JSON.stringify(out).includes('全回落正文。'))
   })
   await check('KIN fails over invalid output before exposure but never regenerates after a storage failure', async () => {
     for (const failSave of [false, true]) {

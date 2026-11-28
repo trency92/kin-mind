@@ -1,3 +1,10 @@
+## 2026-11-29 — Deliver replies through a `kin_reply` tool call with text-envelope fallback
+
+- Offer a `kin_reply` tool (`private_note`, `action`, `bubbles`) on reply turns; a valid tool call wins over simultaneous text, is validated with the same strict budget/schema checks, and is removed from projected output so it cannot surface as a tool result.
+- Keep the existing text-envelope parser and bounded repair as the fallback when no tool call arrives; two `kin_reply` calls reject before exposing anything, and `action=silent` still saves the note without sending.
+- Probe provider tool support on the first rejection: retry once without `kin_reply` (keeping caller tools), then once as plain text with no tool definitions; `KIN_REPLY_TOOL=0` disables the tool from the start. Cover the tool, text-precedence, duplicate-call, single- and all-tools fallback paths in `kin/dev/e2e-reply-output.mjs`.
+- Add the optional `hy4-flash-free` OpenCode Go entry (1M context, 65k output, `reasoning` wire field, zero cost) in the DSH profile and cover its `x-opencode-session` route in `kin/dev/e2e-models.mjs`.
+
 ## 2026-11-20 — Fast read projections, background task handoff, idle compaction, DeepSeek voice, and desktop UI upgrade
 
 - Add lightweight `settings` and `page` `read` projections in `core/src/kin_mind/host.py`, LRU caching (`maxsize=2048`) around `jieba` search tokenization in `eventmem.core.db`, and dual resident Core IPC pipes (`mainPipe` + `fastPipe`, 45 s default deadline, `gateInit` startup synchronization, and pre-worker dimension loading in `kin/src/mind.ts`, `kin/src/heartbeat.ts`, `kin/src/index.ts`, and `kin/src/steward/work.ts`).

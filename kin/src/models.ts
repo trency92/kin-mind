@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { CONTEXT_WINDOW, OUTPUT_BUDGET, estimateRequestTokens, requestThreshold } from './model-budget.js'
 import { answerText, modelOutput } from './model-output.js'
-import { replyWithCorrection, type ReplyTarget } from './reply-output.js'
+import { KIN_REPLY_TOOL, replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
@@ -34,6 +34,38 @@ const COOL_MS = 5 * 60_000
 const OPENCODE_ROUTE = /^opencode(?:-go)?$/i
 /** One stable synthetic conversation per OpenCode route, for KIN calls that have no session. */
 const opencodeFallback = new Map<string, ReturnType<typeof SessionId>>()
+
+/** An emergency switch for relays that reject tool definitions before KIN can learn their shape. */
+function replyToolEnabled(): boolean {
+  return !/^(?:0|off|false|no)$/i.test(process.env.KIN_REPLY_TOOL ?? '')
+}
+
+/** Offer the reply tool without disturbing the caller's existing tools or its tool history. */
+function addReplyTool(options: GenerateOptions): GenerateOptions {
+  const tools = [...(options.tools ?? []).filter(tool => tool.name !== KIN_REPLY_TOOL.name), KIN_REPLY_TOOL]
+  const history = options.toolHistory
+  return {
+    ...options,
+    tools,
+    ...(history ? { toolHistory: { ...history, tools: [...history.tools.filter(tool => tool.name !== KIN_REPLY_TOOL.name), KIN_REPLY_TOOL] } } : {}),
+  }
+}
+
+/** Last resort for a route that rejects every tool definition: deliver the text envelope without them. */
+function stripTools(options: GenerateOptions): GenerateOptions {
+  return { ...options, tools: [], toolHistory: undefined }
+}
+
+/** How a reply request carries tools: the reply tool, the caller's tools, or none after a rejection. */
+type RequestMode = 'reply' | 'tools' | 'plain'
+
+/** A provider rejection that means “this route cannot take tools”, not a malformed reply. */
+function isToolUnsupported(failure: LlmFailure): boolean {
+  if (/^(?:UNSUPPORTED_TOOL|TOOLS?_NOT_SUPPORTED|FUNCTION_CALLING_NOT_SUPPORTED|TOOL_CHOICE_NOT_SUPPORTED)$/i.test(failure.code ?? '')) return true
+  const message = failure.message ?? ''
+  return /(?:tools?|function[ _-]?calling|tool[ _-]?choice)[^.!?]{0,60}(?:unsupported|not supported|not available|does not support|不支持)/i.test(message)
+    || /(?:unsupported|not supported|does not support)[^.!?]{0,60}(?:tools?|function[ _-]?calling|tool[ _-]?choice)/i.test(message)
+}
 
 /**
  * OpenCode asks every request to carry a stable `x-opencode-session` per conversation; its
@@ -90,8 +122,12 @@ export class KinModel extends LlmAdapter {
    * carries the deleted words and is not sent again either; one written after was made without them.
    */
   readonly summaries = new Map<string, { at: number; rests: Set<string> }>()
+  /** Providers that rejected the reply tool; their next replies go straight to the text envelope. */
+  private readonly noReplyTool = new Set<string>()
+  /** Providers that rejected every tool definition; their next replies are plain text so they are not lost. */
+  private readonly noTools = new Set<string>()
 
-  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[]) {
+  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[], private readonly replyTool = replyToolEnabled()) {
     super()
   }
 
@@ -194,14 +230,18 @@ export class KinModel extends LlmAdapter {
     const order = [...routes.filter((route) => !cool(route)), ...routes.filter(cool)]
     for (const [index, route] of order.entries()) {
       if (options.signal?.aborted) return
+      const withReplyTool = Boolean(target && this.replyTool && !this.noReplyTool.has(key(route)) && !this.noTools.has(key(route)))
+      const hasOtherTools = Boolean(options.tools?.length || options.toolHistory?.tools.length)
+      const initialMode: RequestMode = withReplyTool ? 'reply' : this.noTools.has(key(route)) ? 'plain' : 'tools'
+      const requestOptions = initialMode === 'reply' ? addReplyTool(options) : initialMode === 'plain' ? stripTools(options) : options
       let estimatedTokens: number | undefined
       const requestEstimate = () => {
         if (estimatedTokens !== undefined) return estimatedTokens
-        const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
+        const request = modelRequest({ ...requestOptions, messages, provider: route.provider, model: route.model }, route)
         return estimatedTokens = estimateRequestTokens(request, this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
           ref => this.ctx.llm.fileRequestText(ref), tokenCache)
       }
-      if (route.toolInputLimit && options.tools?.length) {
+      if (route.toolInputLimit && requestOptions.tools?.length) {
         const estimate = requestEstimate()
         if (estimate >= Math.max(0, route.toolInputLimit - 8192)) {
           failure = { code: 'CONTEXT_WINDOW_EXCEEDED', message: `Route tool-input limit: estimated ${estimate} tokens exceeds safe budget ${route.toolInputLimit - 8192} (relay limit ${route.toolInputLimit}).` }
@@ -243,17 +283,57 @@ export class KinModel extends LlmAdapter {
       try {
         const info = await this.ctx.llm.resolveModelInfo?.(route.provider, route.model, attempt.signal)
         const maxTokens = Math.min(options.maxTokens ?? OUTPUT_BUDGET, info?.defaultMaxTokens ?? OUTPUT_BUDGET)
-        const source = (feedback?: string) => {
-          if (feedback) {
-            clearTimeout(timer)
-            timedOut = undefined
-            timer = setTimeout(() => { timedOut = 'first'; stop() }, patience)
+        const resetPatience = () => {
+          clearTimeout(timer)
+          timedOut = undefined
+          timer = setTimeout(() => { timedOut = 'first'; stop() }, patience)
+        }
+        const send = (feedback: string | undefined, mode: RequestMode) => modelOutput(observe(this.ctx.llm.stream(modelRequest({
+          ...(mode === 'reply' ? addReplyTool(options) : mode === 'plain' ? stripTools(options) : options), sessionId: opencodeSession(route.provider, options.sessionId),
+          messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
+          reasoningEffort: effort ? ReasoningEffortId(effort) : undefined,
+        }, route))))
+        // A route that rejects tool definitions before any content is retried without them;
+        // this is the capability probe, so a free relay cannot turn “no tools” into a lost reply.
+        const owner = this
+        const source = async function* (feedback?: string) {
+          let mode = initialMode
+          const rejected = (failure: LlmFailure): boolean => {
+            if (mode === 'reply') {
+              owner.noReplyTool.add(key(route))
+              try { owner.ctx.logger('kin').warn('reply: %s rejected kin_reply (%s); retrying as text envelope', key(route), failure.code) } catch {}
+              mode = 'tools'
+              return true
+            }
+            if (mode === 'tools' && hasOtherTools) {
+              owner.noTools.add(key(route))
+              try { owner.ctx.logger('kin').warn('reply: %s rejected tools (%s); retrying as plain text', key(route), failure.code) } catch {}
+              mode = 'plain'
+              return true
+            }
+            return false
           }
-          return modelOutput(observe(this.ctx.llm.stream(modelRequest({
-            ...options, sessionId: opencodeSession(route.provider, options.sessionId),
-            messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
-            reasoningEffort: effort ? ReasoningEffortId(effort) : undefined,
-          }, route))))
+          for (let attempt = 0; ; attempt++) {
+            if (feedback || attempt > 0) resetPatience()
+            let sawContent = false
+            let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
+            try {
+              for await (const chunk of send(feedback, mode)) {
+                if (chunk.type === 'finish') { terminal = chunk; break }
+                if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta'
+                  || (chunk.type === 'block-end' && ['text', 'reasoning', 'tool-call'].includes(chunk.block.type))) sawContent = true
+                yield chunk
+              }
+            } catch (error) {
+              const failure = { code: (error as { code?: string }).code ?? 'ROUTE_FAILED', message: (error as Error).message }
+              if (!sawContent && mode !== 'plain' && isToolUnsupported(failure) && rejected(failure)) continue
+              throw error
+            }
+            if (terminal && !sawContent && mode !== 'plain' && terminal.reason.kind === 'error'
+              && isToolUnsupported(terminal.reason.failure) && rejected(terminal.reason.failure)) continue
+            if (terminal) yield terminal
+            return
+          }
         }
         const output = target ? replyWithCorrection(source, {
           rejected: reason => { failed.push({ route, reason: 'INVALID_REPLY_ENVELOPE: ' + reason }) },
