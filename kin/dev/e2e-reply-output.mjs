@@ -22,16 +22,60 @@ async function collect(chunks, options = {}) {
   return { output, notes, empty, blocks: a.blocks(), replay: a.replayState, finish: a.finish }
 }
 try {
-  await check('strict objects reject missing fields, strings, extra bubble fields and text outside JSON', async () => {
+  await check('strict objects reject missing fields, strings and extra bubble fields', async () => {
     assert.equal(parseReply(envelope()).bubbles[0].text, '来啦。')
-    for (const value of [envelope() + '\n旁白', 'Thinking Process\n' + envelope(), '```json\n' + envelope() + '\n```',
-      envelope(''), '{}', '{"action":"send","bubbles":[{"text":"公开"}]}',
+    for (const value of [envelope(''), '{}', '{"action":"send","bubbles":[{"text":"公开"}]}',
       '{"private_note":"","action":"send","bubbles":["公开"]}',
       '{"private_note":"","action":"send","bubbles":[{"text":"公开","note":"私密"}]}',
       '{"private_note":"","action":"silent","bubbles":[{"text":"公开"}]}',
       '{"private_note":"","action":"send","bubbles":[]}',
       '{"private_note":"","action":"send","bubbles":[{"text":"  "}]}',
       envelope().replace('"private_note":', '"unexpected":')]) assert.throws(() => parseReply(value), e => e.code === 'INVALID_REPLY_ENVELOPE')
+  })
+  await check('a unique valid envelope survives one fence layer or narration; prose without one does not', async () => {
+    const good = envelope()
+    for (const value of ['```json\n' + good + '\n```', '```\n' + good + '\n```', '我先解释一下。\n' + good + '\n说完了。']) {
+      assert.deepEqual(parseReply(value), JSON.parse(good))
+    }
+    const fenced = await collect([...text('```json\n' + good + '\n```'), stop])
+    assert.equal(fenced.blocks[0].text, '来啦。\n\n一起看看。'); assert.equal(fenced.notes.length, 1)
+    for (const value of ['```json\n' + envelope('') + '\n```', '我先解释一下。\n' + envelope(''),
+      'Thinking Process\n这只是旁白，没有封套。', '```json\n{"private_note":"","action":"send","bubbles":[]}\n```'])
+      assert.throws(() => parseReply(value), e => e.code === 'INVALID_REPLY_ENVELOPE')
+  })
+  await check('multiple text blocks: one valid block is recovered; two different valid envelopes stay ambiguous', async () => {
+    const good = envelope('一块就够了。', ['从这一块来。'])
+    const one = await collect([{ type: 'block-end', index: 0, block: { type: 'text', text: '我先看看。' } },
+      { type: 'block-end', index: 1, block: { type: 'text', text: good } }, stop])
+    assert.equal(one.blocks.length, 1); assert.equal(one.blocks[0].text, '从这一块来。'); assert.equal(one.notes.length, 1)
+    // JSON split across blocks still assembles through the joined text, as before.
+    const split = await collect([{ type: 'block-end', index: 0, block: { type: 'text', text: good.slice(0, 12) } },
+      { type: 'block-end', index: 1, block: { type: 'text', text: good.slice(12) } }, stop])
+    assert.equal(split.blocks[0].text, '从这一块来。')
+    // Two different valid envelopes are ambiguous and expose nothing.
+    const other = envelope('另一份札记。', ['从另一块来。'])
+    const diagnostics = []; let saves = 0, visible = 0
+    await assert.rejects(async () => {
+      for await (const chunk of replyOutput(source([{ type: 'block-end', index: 0, block: { type: 'text', text: good } },
+        { type: 'block-end', index: 1, block: { type: 'text', text: other } }, stop]),
+      { save: async () => { saves++ }, accepted() {}, diagnose: line => diagnostics.push(line) })) { visible++; void chunk }
+    }, e => e.code === 'INVALID_REPLY_ENVELOPE')
+    assert.equal(saves, 0); assert.equal(visible, 0); assert.equal(diagnostics.length, 1)
+    assert.match(diagnostics[0], /blocks=2/); assert.match(diagnostics[0], /candidates=2/)
+    assert.throws(() => parseReply(good + '\n' + other), e => e.code === 'INVALID_REPLY_ENVELOPE')
+  })
+  await check('a rejected payload logs only its shape, never the private text', async () => {
+    const secret = '这一段私密心情不能进日志。'
+    const schema = []; const badSchema = JSON.stringify({ private_note: secret, action: 'send', bubbles: [] })
+    assert.throws(() => parseReply(badSchema, { diagnose: line => schema.push(line) }), e => e.code === 'INVALID_REPLY_ENVELOPE')
+    assert.equal(schema.length, 1); assert.match(schema[0], /category=schema/); assert.match(schema[0], /head="\{"/); assert.match(schema[0], /tail="\}"/); assert.match(schema[0], /blocks=1/)
+    const syntax = []; const truncated = JSON.stringify({ private_note: secret, action: 'send' }).slice(0, -1)
+    assert.throws(() => parseReply(truncated, { blocks: 2, diagnose: line => syntax.push(line) }), e => e.code === 'INVALID_REPLY_ENVELOPE')
+    assert.equal(syntax.length, 1); assert.match(syntax[0], /category=expected-token/); assert.match(syntax[0], /position=\d+/); assert.match(syntax[0], /head="\{"/); assert.match(syntax[0], /blocks=2/)
+    const fenced = []; const badFence = '```json\n' + JSON.stringify({ private_note: secret, action: 'send', bubbles: [] }) + '\n```'
+    assert.throws(() => parseReply(badFence, { diagnose: line => fenced.push(line) }), e => e.code === 'INVALID_REPLY_ENVELOPE')
+    assert.equal(fenced.length, 1); assert.match(fenced[0], /category=unexpected-token/); assert.match(fenced[0], /head="`"/); assert.match(fenced[0], /tail="`"/)
+    for (const line of [...schema, ...syntax, ...fenced]) { assert.ok(!line.includes(secret)); assert.ok(!line.includes('私密心情')) }
   })
   await check('each bubble validates independently while newlines, quotes and emoji survive projection', async () => {
     const bubbles = ['第一行\n\n第二行「引号」🧠', '她说："好呀" 💭\n再见。']

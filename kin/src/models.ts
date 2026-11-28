@@ -234,6 +234,7 @@ export class KinModel extends LlmAdapter {
         }
         const output = target ? replyWithCorrection(source, {
           rejected: reason => { failed.push({ route, reason: 'INVALID_REPLY_ENVELOPE: ' + reason }) },
+          diagnose: message => { try { this.ctx.logger('kin').warn('%s', message) } catch {} },
           signal: attempt.signal, accepted: empty => { acceptedEmpty = empty },
           save: async (note, reply) => {
             const { channel: _channel, ...scope } = this.ctx.kin.scopeOf(target.sessionId)

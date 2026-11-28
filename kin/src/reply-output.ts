@@ -25,9 +25,33 @@ export interface ReplyTarget { id: string; sessionId: string; inputId?: string; 
 export interface ReplyEnvelope { private_note: string; action: 'send' | 'silent'; bubbles: { text: string }[] }
 const invalid = (reason: string): never => { throw LlmError.fromFailure({ message: '公开回复封套无效：' + reason, code: 'INVALID_REPLY_ENVELOPE' }) }
 
-export function parseReply(text: string): ReplyEnvelope {
+/** Shape facts about a rejected payload for the log; the text itself never leaves this function. */
+export interface ReplyParseOptions {
+  /** Number of text blocks joined into `text` (1 when sampled directly). */
+  blocks?: number
+  /** Each non-empty text block, tried on its own besides the joined text. */
+  alternatives?: string[]
+  /** Existing plugin log, for a one-line, body-free failure shape. */
+  diagnose?(message: string): void
+}
+
+/** Map V8's syntax error to a category and position without echoing the offending token. */
+const syntaxFailure = (error: unknown): { category: string; position?: number } => {
+  const message = error instanceof Error ? error.message : String(error)
+  const position = /position\s+(\d+)/i.exec(message)?.[1]
+  const category = /Unexpected end/i.test(message) ? 'unexpected-end'
+    : /Unexpected (?:token|non-whitespace)/i.test(message) ? 'unexpected-token'
+    : /Bad control character/i.test(message) ? 'control-character'
+    : /Bad escaped character/i.test(message) ? 'bad-escape'
+    : /[Pp]roperty name|Expected/i.test(message) ? 'expected-token'
+    : 'syntax'
+  return position === undefined ? { category } : { category, position: Number(position) }
+}
+
+/** The exact pre-existing contract: one whole JSON value, then every field and bubble check. */
+function strictReply(text: string, onSyntax?: (failure: { category: string; position?: number }) => void): ReplyEnvelope {
   let value: unknown
-  try { value = JSON.parse(text) } catch { return invalid('必须是完整 JSON，且没有额外文字') }
+  try { value = JSON.parse(text) } catch (error) { onSyntax?.(syntaxFailure(error)); return invalid('必须是完整 JSON，且没有额外文字') }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('需要一个对象')
   const v = value as Record<string, unknown>
   if (Object.keys(v).length !== 3 || !['private_note', 'action', 'bubbles'].every(k => Object.hasOwn(v, k))) return invalid('字段不匹配')
@@ -38,11 +62,75 @@ export function parseReply(text: string): ReplyEnvelope {
   return invalid('send 须有气泡，silent 须为空数组')
 }
 
+const FENCED = /^```[ \t]*(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?[ \t]*```$/i
+
+/** Every top-level, brace-balanced `{...}`, honoring string quotes and escapes. */
+const balancedObjects = (text: string): string[] => {
+  const found: string[] = []
+  let from = 0
+  while (from < text.length) {
+    const start = text.indexOf('{', from)
+    if (start < 0) break
+    let depth = 0, quoted = false, escaped = false, end = -1
+    for (let i = start; i < text.length; i++) {
+      const char = text[i]
+      if (quoted) {
+        if (escaped) escaped = false
+        else if (char === '\\') escaped = true
+        else if (char === '"') quoted = false
+      } else if (char === '"') quoted = true
+      else if (char === '{') depth++
+      else if (char === '}' && --depth === 0) { end = i; break }
+    }
+    if (end < 0) break
+    found.push(text.slice(start, end + 1))
+    from = end + 1
+  }
+  return found
+}
+
+/** Trimmed text, its single fence layer, and every balanced object; each must pass the full schema. */
+const replyCandidates = (text: string, alternatives: string[]): string[] => {
+  const candidates = new Set<string>()
+  for (const source of [text, ...alternatives]) {
+    const trimmed = source.trim()
+    if (!trimmed) continue
+    candidates.add(trimmed)
+    const fenced = FENCED.exec(trimmed)?.[1]?.trim()
+    if (fenced) candidates.add(fenced)
+    for (const object of balancedObjects(trimmed)) candidates.add(object)
+  }
+  return [...candidates]
+}
+
+/**
+ * Strict JSON first; only when that fails, accept exactly one distinct envelope recovered from a single
+ * fence/balanced object or one text block. Two different valid envelopes stay ambiguous and are rejected.
+ */
+export function parseReply(text: string, options: ReplyParseOptions = {}): ReplyEnvelope {
+  let syntax: { category: string; position?: number } | undefined
+  try { return strictReply(text.trim(), failure => { syntax = failure }) } catch {}
+  const passing = new Map<string, ReplyEnvelope>()
+  for (const candidate of replyCandidates(text, options.alternatives ?? [])) {
+    try {
+      const envelope = strictReply(candidate)
+      passing.set(JSON.stringify(envelope), envelope)
+    } catch {}
+  }
+  if (passing.size === 1) return [...passing.values()][0]
+  options.diagnose?.('reply: invalid envelope (category=' + (syntax?.category ?? 'schema')
+    + (syntax?.position === undefined ? '' : ' position=' + syntax.position)
+    + ' length=' + text.length + ' head=' + JSON.stringify(text.slice(0, 1)) + ' tail=' + JSON.stringify(text.slice(-1))
+    + ' blocks=' + (options.blocks ?? 1) + ' candidates=' + passing.size + ')')
+  return invalid('必须是完整 JSON，且没有额外文字')
+}
+
 /** Buffer through the successful terminal event, then save the note before releasing any public text or tool. */
 export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: {
   signal?: AbortSignal
   save(note: string, reply: string): Promise<void>
   accepted(empty: boolean): void
+  diagnose?(message: string): void
 }): AsyncIterable<StreamChunk> {
   const assembled = new BlockAssembler()
   let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
@@ -65,8 +153,11 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   if (new Set(calls.map(c => c.id)).size !== calls.length) return invalid('工具调用编号重复')
   const replay = assembled.replayState
   if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配')
-  const raw = blocks.filter(b => b.type === 'text').map(b => b.text).join('')
-  const envelope = raw.trim() ? parseReply(raw) : calls.length ? undefined : invalid('缺少回复封套')
+  const textBlocks = blocks.filter(b => b.type === 'text').map(b => b.text)
+  const raw = textBlocks.join('')
+  const envelope = raw.trim()
+    ? parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], diagnose: options.diagnose })
+    : calls.length ? undefined : invalid('缺少回复封套')
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
   if (envelope?.private_note.trim()) {
     try { await options.save(envelope.private_note, publicText) }
