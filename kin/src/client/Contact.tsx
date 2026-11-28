@@ -54,7 +54,8 @@ export function Contact() {
       <ul className="kin-list kin-list-scroll" tabIndex={0}>
         {targets.map(([id, { name, group }]) => {
           const status = data.status[id]
-          const last = data.activity[id]?.reached?.at(-1)
+          const reached = data.activity[id]?.reached
+          const last = reached?.[reached.length - 1]
           // A wait they asked of her themselves (kin_quiet); the owner can take it back here.
           const until = data.activity[id]?.quietUntil
           const wait = until && Date.parse(until) > Date.now() ? until : undefined

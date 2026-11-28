@@ -37,7 +37,7 @@ const FEATURES: { key: Feature; title: string; hint: string }[] = [
   { key: 'recall_admission', title: '记忆精准把关', hint: '用本地向量与精排模型筛掉不沾边的旧事，每轮只带最相关的几条' },
 ]
 
-export function Settings() {
+export function Settings({ decor, setDecor }: { decor: boolean; setDecor: (next: boolean) => void }) {
   const { data, error, reload } = useApi<Data>('api/kin/settings')
   const [tab, setTab] = useState<SettingsTab>('her')
   const [refreshing, setRefreshing] = useState(false)
@@ -82,6 +82,7 @@ export function Settings() {
         <>
           <Persona text={data.persona} />
           <SelfPortrait />
+          <DecorSwitch on={decor} set={setDecor} />
           <Features features={data.features} onSaved={reload} />
           <TalkSettings />
         </>
@@ -433,6 +434,19 @@ function Effort({ lane, route, catalog, onChange }: {
       <option value="">{light ? '默认 · 少想' : '默认'}</option>
       {efforts.map((e) => <option key={e.id} value={e.id}>{EFFORTS[e.id] ?? e.name}</option>)}
     </select>
+  )
+}
+
+/** Her sky and its motion: off by default, because those blurred layers are the page's heaviest paint. */
+function DecorSwitch({ on, set }: { on: boolean; set: (next: boolean) => void }) {
+  return (
+    <section className="kin-card">
+      <h3 className="kin-card-title">她的天空</h3>
+      <div className="kin-switch-row">
+        <div><p>装饰与动效</p><span className="kin-dim">飘动的光、呼吸的光球和玻璃反光都收起来；关着最省电，旧手机上也顺</span></div>
+        <button type="button" role="switch" aria-checked={on} aria-label="装饰与动效" className="kin-switch" onClick={() => set(!on)} />
+      </div>
+    </section>
   )
 }
 

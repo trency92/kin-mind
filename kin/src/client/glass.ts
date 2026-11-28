@@ -2,9 +2,10 @@
 import { useEffect, useLayoutEffect, useState, type RefObject } from 'react'
 import { flushSync } from 'react-dom'
 
-/** Every glass surface under `root` lights up where the pointer is (`--kin-px`, `--kin-py`). */
-export function useSheen(root: RefObject<HTMLElement | null>) {
+/** Every glass surface under `root` lights up where the pointer is (`--kin-px`, `--kin-py`); still while decorations rest. */
+export function useSheen(root: RefObject<HTMLElement | null>, on = true) {
   useEffect(() => {
+    if (!on) return
     const element = root.current
     if (!element) return
     let frame = 0
@@ -23,7 +24,7 @@ export function useSheen(root: RefObject<HTMLElement | null>) {
       element.removeEventListener('pointermove', move)
       cancelAnimationFrame(frame)
     }
-  }, [root])
+  }, [root, on])
 }
 
 type Transitioning = Document & { startViewTransition?: (update: () => void) => unknown }

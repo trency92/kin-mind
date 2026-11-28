@@ -7,6 +7,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { api, useApi, type Home } from './api.js'
 import { createChat } from './Chat.js'
+import { useDecor } from './decor.js'
 import { glide, useNarrow, useSheen, useWindowActive } from './glass.js'
 import { Bento, Bubble, Pulse, Sliders } from './icons.js'
 import { Now } from './Now.js'
@@ -34,28 +35,55 @@ export function createPage(ctx: Context) {
     const [section, setSection] = useState<Section>('chat')
     const [place, setPlace] = useState<Place>()
     const [chatId, setChatId] = useState<string>()
+    const [chatError, setChatError] = useState<string>()
+    const [chatAttempt, setChatAttempt] = useState(0)
     // A line for her composer to start with (the calendar's 和她说说); a new id each time, so the same line can come again.
     const [seed, setSeed] = useState<{ text: string; id: number }>()
     const [speaking, setSpeaking] = useState(false)
-    useSheen(root)
+    const [decor, setDecor] = useDecor()
+    useSheen(root, decor)
     const active = useWindowActive()
 
-    // Decouple desktop chat startup from slow home state reads.
+    // Decouple desktop chat startup from slow home state reads, and keep trying: a route that is still
+    // waking (or one bad answer) used to leave her chat on its skeletons until the page was reloaded.
     useEffect(() => {
       if (chatId) return
       let cancelled = false
-      void api<{ sessionId: string }>('api/kin/chat')
-        .then((chat) => { if (!cancelled && chat?.sessionId) setChatId((prev) => prev ?? chat.sessionId) })
-        .catch(() => {})
-      return () => { cancelled = true }
-    }, [])
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const open = (attempt: number) => {
+        void api<{ sessionId: string }>('api/kin/chat')
+          .then((chat) => {
+            if (cancelled) return
+            if (chat?.sessionId) {
+              setChatId((prev) => prev ?? chat.sessionId)
+              setChatError(undefined)
+              return
+            }
+            if (attempt < 4) timer = setTimeout(() => open(attempt + 1), 1_000 * 2 ** attempt)
+          })
+          .catch((error: Error) => {
+            if (cancelled) return
+            setChatError(error.message)
+            if (attempt < 4) timer = setTimeout(() => open(attempt + 1), 1_000 * 2 ** attempt)
+          })
+      }
+      open(0)
+      return () => { cancelled = true; if (timer) clearTimeout(timer) }
+    }, [chatId, chatAttempt])
 
     // Her desktop conversation exists from the first visit on.
     useEffect(() => {
       if (!home.data || chatId) return
-      if (home.data.chat) setChatId(home.data.chat.sessionId)
-      else void api<{ sessionId: string }>('api/kin/chat', {}).then((chat) => setChatId(chat.sessionId))
+      if (home.data.chat) return setChatId(home.data.chat.sessionId)
+      void api<{ sessionId: string }>('api/kin/chat', {})
+        .then((chat) => { if (chat?.sessionId) setChatId(chat.sessionId) })
+        .catch((error: Error) => setChatError(error.message))
     }, [home.data, chatId])
+
+    const retryChat = () => {
+      setChatError(undefined)
+      setChatAttempt((attempt) => attempt + 1)
+    }
 
     const warmth = warmthOf(home.data?.state.dimensions)
     const feeling = home.data?.overview.affect_layers?.feeling ?? home.data?.state.affect_layers?.feeling?.text
@@ -73,8 +101,8 @@ export function createPage(ctx: Context) {
     const dock = <Dock sections={narrow ? SECTIONS : SECTIONS.slice(1)} current={shown} onPick={open} />
 
     return (
-      <div className="kin" ref={root} data-section={shown} data-inactive={active ? undefined : ''} data-narrow={narrow ? '' : undefined}>
-        <Sky warmth={warmth} />
+      <div className="kin" ref={root} data-section={shown} data-decor={decor ? 'on' : 'off'} data-inactive={active ? undefined : ''} data-narrow={narrow ? '' : undefined}>
+        {decor ? <Sky warmth={warmth} /> : null}
         <div className="kin-stage">
           <section className="kin-chat-col kin-glass" aria-label="和 KIN 聊天">
             <header className="kin-chat-head">
@@ -84,10 +112,11 @@ export function createPage(ctx: Context) {
                 <span>{status}</span>
               </div>
             </header>
-            <Chat sessionId={chatId} warmth={warmth} seed={seed} onSpeakingChange={setSpeaking} />
+            <Chat sessionId={chatId} warmth={warmth} seed={seed} onSpeakingChange={setSpeaking}
+              openError={chatError} onRetry={retryChat} />
           </section>
           <main className="kin-right">
-            {shown === 'settings' ? <Settings />
+            {shown === 'settings' ? <Settings decor={decor} setDecor={setDecor} />
               : shown === 'world' ? <World home={home.data} place={place} go={(next) => glide(() => setPlace(next))} openSettings={() => open('settings')} talk={talk} />
               : <Now home={home.data} error={home.error} go={visit} talk={talk} />}
             {narrow ? null : dock}

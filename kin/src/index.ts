@@ -268,20 +268,40 @@ export function apply(ctx: Context, config: Config) {
   }
 
   let dimensions: Record<string, Dimension> = {}
-  const initMind = mind.gateInit(async () => {
+  const awaken = () => mind.gateInit(async () => {
     writeModelFile(mind.modelFile, await bridge.url, bridge.key)
     // A fresh mind's first memory is its own awakening, so it is true when recalled.
     await mind.call('ensure-initialized', { text: '我在这台电脑上醒来了。从今天起，我住在这里。' })
   })
   const ready = (async () => {
-    await initMind
-    await syncPersona()
+    // Waking is retried: one provider that is not reachable at boot used to reject this gate for the
+    // life of the process, and every route — her page included — waited on it until a restart.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await awaken()
+        break
+      } catch (error) {
+        if (attempt >= 3) {
+          log(`mind did not wake after ${attempt} tries: ${(error as Error).message}`)
+          break
+        }
+        log(`mind did not wake (try ${attempt}): ${(error as Error).message}; trying again`)
+        await new Promise((settle) => setTimeout(settle, attempt * 2_000))
+      }
+    }
+    // Past the model config the rest only makes her richer, so none of it may shut her page.
+    await syncPersona().catch((error: Error) => ctx.logger('kin').warn('persona sync failed: %s', error.message))
     // DSH compacts KIN's conversations itself and the preset tells Core when it does, so Core need
     // not ration recall over a conversation's whole life (its 12K-token cap would end recall for good).
     await mind.call('configure-memory', { native_window_context: true })
+      .catch((error: Error) => ctx.logger('kin').warn('memory config failed: %s', error.message))
     // Restore the addresses of established chats before her first contact round; no old message is replayed.
-    for (const [key, entry] of Object.entries(load<Record<string, Omit<Conversation, 'sessionId'> & { title: string }>>('conversation-import.json', {}))) {
-      if (!sessions[key]) await conversation(key, entry)
+    try {
+      for (const [key, entry] of Object.entries(load<Record<string, Omit<Conversation, 'sessionId'> & { title: string }>>('conversation-import.json', {}))) {
+        if (!sessions[key]) await conversation(key, entry)
+      }
+    } catch (error) {
+      ctx.logger('kin').warn('conversation import failed: %s', (error as Error).message)
     }
     // What a previous run left half done is settled before her state is read and her minute starts.
     const loadDimensions = async () => {
@@ -289,10 +309,10 @@ export function apply(ctx: Context, config: Config) {
       dimensions = Object.fromEntries(Object.entries(state.dimensions as Record<string, Dimension>)
         .map(([key, value]) => [key, { label: value.label, baseline: value.baseline }]))
     }
-    let loadedDimensions = false
-    await heartbeat.start(async () => { await loadDimensions(); loadedDimensions = true })
-      .catch((error: Error) => ctx.logger('kin').warn('heartbeat did not start: %s', error.message))
-    if (!loadedDimensions) await loadDimensions()
+    // Her first state is read now rather than after recovery: a recovery pass takes seconds and used to
+    // hold every route — her chat included — behind it after each restart. The minute starts when it is done.
+    await loadDimensions().catch((error: Error) => ctx.logger('kin').warn('state read failed: %s', error.message))
+    void heartbeat.start(loadDimensions).catch((error: Error) => ctx.logger('kin').warn('heartbeat did not start: %s', error.message))
     void getCatalog().catch(() => {})
   })()
   ready.catch((error) => ctx.logger('kin').warn('mind is not ready: %s', error.message))

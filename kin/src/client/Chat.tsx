@@ -93,6 +93,8 @@ const REFUSED: Record<string, string> = { MODEL_DOES_NOT_SUPPORT_IMAGES: '她现
 let drafted = 0
 /** Longest a recording runs before it stops by itself and is heard: a couple of MB, far inside a route's body cap. */
 const LONGEST = 120_000
+/** How long her chat sits on its skeletons before it says the opening is slow and offers another try. */
+const LATE_OPENING = 15_000
 
 interface Observable<T> { getSnapshot(): T; subscribe(fn: () => void): () => void }
 /** The parts of the session's client snapshots the chat reads. */
@@ -118,6 +120,8 @@ export function createChat(ctx: Context) {
   /** The session's shared client binding, held while the chat is on screen. */
   function useBinding(sessionId: string | undefined) {
     const [binding, setBinding] = useState<SessionBinding>()
+    const [failed, setFailed] = useState<string>()
+    const [attempt, setAttempt] = useState(0)
     useEffect(() => {
       if (!sessionId) return
       const controller = new AbortController()
@@ -125,27 +129,30 @@ export function createChat(ctx: Context) {
       const sessions = ctx.sessions as unknown as ISessions
       const reference = sessions.retain(sessionId as SessionId, { source: 'kin', signal: controller.signal })
       let held = true
-      reference.ready.then((value) => { if (held) setBinding(value) }, () => {})
+      // A refused open used to be swallowed here, leaving the skeletons up for as long as the page lived.
+      reference.ready.then((value) => { if (held) { setBinding(value); setFailed(undefined) } },
+        (error: Error) => { if (held) setFailed(error?.message || '没有打开') })
       return () => {
         held = false
         controller.abort()
         reference.release()
         setBinding(undefined)
       }
-    }, [sessionId])
-    return binding
+    }, [sessionId, attempt])
+    return { binding, failed, retry: () => { setFailed(undefined); setAttempt((now) => now + 1) } }
   }
 
-  return function Chat({ sessionId, warmth, seed, onSpeakingChange }: {
-    sessionId: string | undefined; warmth: number; seed?: Seed; onSpeakingChange?: (speaking: boolean) => void
+  return function Chat({ sessionId, warmth, seed, openError, onRetry, onSpeakingChange }: {
+    sessionId: string | undefined; warmth: number; seed?: Seed; openError?: string; onRetry?: () => void
+    onSpeakingChange?: (speaking: boolean) => void
   }) {
-    const binding = useBinding(sessionId)
+    const { binding, failed, retry } = useBinding(sessionId)
     const events = useObservable(binding?.eventSource as Observable<EventWindow> | undefined)
     const session = useObservable(binding?.session as Observable<SessionView> | undefined)
     const items = useMemo(() => assemble(events?.entries ?? [], session?.pendingSubmissions ?? []), [events, session?.pendingSubmissions])
     const rows = useMemo(() => groupRows(items), [items])
     const running = session?.running ?? false
-    const typing = running && items.at(-1)?.kind !== 'kin'
+    const typing = running && items[items.length - 1]?.kind !== 'kin'
 
     const [drafts, setDrafts] = useState<Draft[]>([])
     const [notice, setNotice] = useState<string>()
@@ -278,6 +285,16 @@ export function createChat(ctx: Context) {
     }
 
     const ready = binding && session?.openState === 'open'
+    // Opening is bounded: a session that never reports itself open shows why and a way to try again,
+    // instead of skeletons that would stay up for the life of the page.
+    const [late, setLate] = useState(false)
+    useEffect(() => {
+      if (ready) { setLate(false); return }
+      const timer = setTimeout(() => setLate(true), LATE_OPENING)
+      return () => clearTimeout(timer)
+    }, [ready, sessionId])
+    const refused = failed ?? (session?.openState === 'error' ? '没有打开' : undefined)
+    const retryOpen = () => { retry(); onRetry?.() }
     const refusal = session?.promptError?.error
 
     // Unfocused desktop notification when a new non-streaming message from KIN arrives.
@@ -353,9 +370,12 @@ export function createChat(ctx: Context) {
             </button>
           ) : null}
           {ready && items.length === 0 ? <Hello warmth={warmth} onPick={send} /> : null}
-          {!ready ? (session?.openState === 'error'
-            ? <div className="kin-chat-wait">聊天记录没打开，稍后再试试</div>
-            : (
+          {!ready ? (refused || late ? (
+            <div className="kin-chat-wait" role="status">
+              <span>{openError ?? refused ?? '聊天记录打开得有点慢'}</span>
+              <button type="button" className="kin-chat-retry" onClick={retryOpen}>再试一次</button>
+            </div>
+          ) : (
               <div className="kin-chat-skeletons" aria-label="正在打开和她的聊天">
                 <span className="kin-skel-bubble" data-from="kin" style={{ width: '58%' }} />
                 <span className="kin-skel-bubble" data-from="me" style={{ width: '42%' }} />
@@ -370,7 +390,7 @@ export function createChat(ctx: Context) {
             }
             if (row.kind === 'act-group') {
               const open = Boolean(expandedActs[row.key])
-              const latest = row.acts.at(-1)!
+              const latest = row.acts[row.acts.length - 1]!
               return (
                 <div key={row.key} className="kin-act-group">
                   <button type="button" className="kin-act-toggle" aria-expanded={open}

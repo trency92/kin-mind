@@ -693,3 +693,68 @@ body[data-ds-dark-theme] .kin-sky-stars { opacity: .75; }
 .kin-msg[data-from="me"] .kin-rt-pre { background: rgb(0 0 0 / .16); }
 .kin-rt-lang { display: block; margin-bottom: 4px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; opacity: .65; }
 .kin-rt-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; word-break: break-all; }
+
+/* Her decorations are opt-in (the settings switch): the sky, the drifting light, the breathing orb and the
+   sheen are the page's heaviest paint, and a phone without a strong GPU feels them. */
+.kin[data-decor="off"] .kin-sky { display: none; }
+.kin[data-decor="off"] .kin-orb,
+.kin[data-decor="off"] .kin-orb::before,
+.kin[data-decor="off"] .kin-orb::after,
+.kin[data-decor="off"] .kin-msg { animation: none !important; }
+.kin[data-decor="off"] .kin-glass,
+.kin[data-decor="off"] .kin-card,
+.kin[data-decor="off"] .kin-tile {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: linear-gradient(155deg, var(--kin-fill-3), var(--kin-fill-2) 50%);
+}
+.kin[data-decor="off"] .kin-glass::after,
+.kin[data-decor="off"] .kin-card::after,
+.kin[data-decor="off"] .kin-tile::after { display: none; }
+
+/* A chat that will not open says so, and can be tried again */
+.kin-chat-wait { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 0 16px; }
+.kin-chat-retry, .kin-boot-retry, .kin-boot-reload {
+  border: 0; cursor: pointer; font: inherit; font-size: 12.5px; padding: 7px 18px; border-radius: 999px;
+  color: var(--kin-ink); background: var(--kin-fill-3); box-shadow: inset 0 1px 0 var(--kin-rim), 0 8px 18px -14px rgb(80 40 90 / .55);
+}
+.kin-boot-reload { background: var(--kin-me); color: #fff; }
+
+/* The page did not draw: what went wrong, in her own colours, with a way back */
+.kin-boot-fail { display: grid; place-items: center; height: 100%; min-height: 100%; padding: 18px; box-sizing: border-box; background: var(--kin-sky-2); }
+.kin-boot-panel { width: min(420px, 100%); padding: 22px; display: flex; flex-direction: column; gap: 10px; }
+.kin-boot-panel strong { font-size: 16px; }
+.kin-boot-panel p { margin: 0; font-size: 13px; line-height: 1.6; color: var(--kin-ink-2); overflow-wrap: anywhere; }
+.kin-boot-hint { color: var(--kin-ink-3) !important; font-size: 12px !important; }
+.kin-boot-actions { display: flex; gap: 10px; margin-top: 4px; }
+.kin-boot-note {
+  position: fixed; left: 50%; bottom: 16px; z-index: 40; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 24px));
+  padding: 8px 10px 8px 16px; border-radius: 999px; font-size: 12.5px;
+  color: var(--kin-ink); background: var(--kin-fill-3); box-shadow: var(--kin-shadow), inset 0 1px 0 var(--kin-rim);
+}
+.kin-boot-note span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kin-boot-note button { flex: none; width: 22px; height: 22px; border: 0; border-radius: 50%; cursor: pointer; color: inherit; background: var(--kin-fill-2); }
+
+/* Narrow panes without container queries (older phone browsers) still get one column, not a squeezed one */
+@media (max-width: 860px) {
+  .kin-stage { grid-template-columns: minmax(0, 1fr); padding: 12px; }
+  .kin[data-section="chat"] .kin-right, .kin:not([data-section="chat"]) .kin-chat-col { display: none; }
+  .kin-chat-col { margin-bottom: 74px; }
+}
+
+/* Phones */
+@media (max-width: 420px) {
+  .kin-stage { padding: 8px; gap: 10px; }
+  .kin-chat-col { --kin-r: 22px; }
+  .kin-chat-head { padding: 12px 14px 8px; gap: 10px; }
+  .kin-who strong { font-size: 20px; letter-spacing: .12em; }
+  .kin-chat-list { padding: 8px 10px 6px; }
+  .kin-bubble { max-width: 86%; padding: 8px 12px; }
+  .kin-rt { font-size: 13.5px; }
+  .kin-scroll { padding: 8px 4px 96px; }
+  .kin-dock { bottom: 10px; left: 8px; right: 8px; transform: none; grid-template-columns: repeat(var(--kin-n), minmax(0, 1fr)); }
+  .kin-dock-item { min-width: 0; font-size: 10px; }
+  .kin-settings .kin-card { padding: 14px 12px; }
+  .kin-boot-panel { padding: 18px; }
+}

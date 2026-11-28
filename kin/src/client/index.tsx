@@ -8,6 +8,7 @@ import contactCss from './contact.css'
 import css from './kin.css'
 import stewardCss from './steward.css'
 import talkCss from './talk.css'
+import { Boundary } from './Boundary.js'
 import { createPage } from './Page.js'
 
 /** Her stylesheets: the page's own, then one per feature (each feature imports its own .css and adds it here). */
@@ -27,8 +28,10 @@ export function apply(ctx: Context) {
 
   const Page = createPage(ctx)
   const slots = (ctx as any).slots
+  /** Her page behind a panel that says what went wrong, instead of the blank screen a thrown render leaves. */
+  const Shown = () => <Boundary><Page /></Boundary>
 
-  ctx.effect(() => slots.inject('main', () => slots.register({ name: 'main', key: 'kin' }, Page)), 'kin page')
+  ctx.effect(() => slots.inject('main', () => slots.register({ name: 'main', key: 'kin' }, Shown)), 'kin page')
 
   ctx.effect(() => slots.inject('sidebar.panellist', () => slots.register({
     name: 'sidebar.panellist', id: 'kin', label: 'KIN', order: 5,
