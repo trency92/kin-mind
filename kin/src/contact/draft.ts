@@ -6,7 +6,7 @@
  */
 import { BlockAssembler, ReasoningEffortId, type RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { Host, Scope } from '../index.js'
-import { PROVIDER, type Lane, type Route } from '../models.js'
+import { opencodeSession, PROVIDER, type Lane, type Route } from '../models.js'
 import { renderContext, stamp } from '../render.js'
 import { PLATFORMS } from './conversations.js'
 import { OWNER } from './people.js'
@@ -99,6 +99,7 @@ async function ask(host: Host, route: { provider: string; model: string; effort?
   for await (const chunk of host.ctx.llm.stream({
     provider: route.provider,
     model: route.model,
+    sessionId: opencodeSession(route.provider),
     ...(route.effort ? { reasoningEffort: ReasoningEffortId(route.effort) } : {}),
     system,
     messages,

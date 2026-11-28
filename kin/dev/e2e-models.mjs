@@ -314,7 +314,7 @@ try {
   let reply = 'text'
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk
-    const body = JSON.parse(raw); wires.push({ path: req.url, body })
+    const body = JSON.parse(raw); wires.push({ path: req.url, body, headers: req.headers })
     const send = event => res.write('data: ' + JSON.stringify(event) + '\n\n')
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     if (req.url.endsWith('/messages')) {
@@ -350,8 +350,12 @@ try {
   process.env.KIN_MODEL_TEST_KEY = 'synthetic-key'
   try {
     await ctx.plugin(LlmRuntime)
-    await ctx.plugin(PiAi, { providers: { 'kin-relay': { api: 'openai-responses', baseURL, apiKeyEnv: 'KIN_MODEL_TEST_KEY',
-      models: ['gemini-test', 'claude-test'].map(id => ({ id, contextWindow: 200000, maxTokens: 2000, reasoningEfforts: { medium: 'medium' } })) } } })
+    await ctx.plugin(PiAi, { providers: {
+      'kin-relay': { api: 'openai-responses', baseURL, apiKeyEnv: 'KIN_MODEL_TEST_KEY',
+        models: ['gemini-test', 'claude-test'].map(id => ({ id, contextWindow: 200000, maxTokens: 2000, reasoningEfforts: { medium: 'medium' } })) },
+      'opencode-go': { api: 'openai-responses', baseURL, apiKeyEnv: 'KIN_MODEL_TEST_KEY',
+        models: [{ id: 'opencode-test', contextWindow: 200000, maxTokens: 2000, reasoningEfforts: { medium: 'medium' } }] },
+    } })
     const deepseek = new DeepSeekAdapter({ options: () => resolveAdapterOptions({ baseURL, models: [{ id: 'deepseek-test', contextWindow: 200000, maxTokens: 2000 }] }),
       resolveAuth: async () => ({ headers: { authorization: 'Bearer synthetic-key' } }), resolveUserId: () => '00000000-0000-4000-8000-000000000001',
       prepareExtensions: async () => ({ fields: {}, accepted: () => {} }) })
@@ -365,6 +369,19 @@ try {
       assert.ok(!['error', 'aborted'].includes(a.finish.kind), JSON.stringify(a.finish))
       return { content: a.blocks(), source: { provider: 'kin', model: 'task', replayState: a.replayState }, finish: a.finish }
     }
+    await check('opencode routes send one stable x-opencode-session, including probes and calls without a conversation', async () => {
+      selected = { provider: 'opencode-go', model: 'opencode-test' }; reply = 'text'
+      assert.equal((await probe(ctx, selected)).ok, true)
+      const synthetic = wires.at(-1).headers['x-opencode-session']
+      assert.match(synthetic, /^ses_[0-9a-f]{32}$/)
+      assert.equal((await probe(ctx, selected)).ok, true)
+      assert.equal(wires.at(-1).headers['x-opencode-session'], synthetic, 'probe keeps one synthetic session per route')
+      await run([user('opencode synthetic')])
+      assert.equal(wires.at(-1).headers['x-opencode-session'], synthetic, 'KIN relay reuses the route synthetic session')
+      const assembled = new BlockAssembler()
+      for await (const chunk of ctx.llm.stream({ provider: 'kin', model: 'task', sessionId: 'session-opencode', purpose: 'test', messages: [user()] })) assembled.push(chunk)
+      assert.equal(wires.at(-1).headers['x-opencode-session'], 'session-opencode', 'an existing conversation id wins')
+    })
     await check('real Gemini Responses adapter sends nullable wire schema and completes a model tool/result round trip', async () => {
       selected = route('gemini-test'); reply = 'tool'
       const initial = user('Use lookup once.'), answer = await run([initial])

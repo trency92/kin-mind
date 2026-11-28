@@ -8,11 +8,13 @@
  * after the others for a few minutes, so a route that is down does not cost every reply its wait.
  * An empty lane speaks with DSH's default model. Credentials stay in DSH.
  */
+import { randomUUID } from 'node:crypto'
 import { CONTEXT_WINDOW, OUTPUT_BUDGET, estimateRequestTokens, requestThreshold } from './model-budget.js'
 import { answerText, modelOutput } from './model-output.js'
 import { replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   LlmAdapter, LlmError, ReasoningEffortId, type GenerateOptions, type LlmFailure, type LlmResolvedModelInfo, type StreamChunk,
@@ -29,6 +31,26 @@ const CHAT_FIRST_CHUNK_MS = 60_000
 const IDLE_CHUNK_MS = 120_000
 const LONG_INPUT_TOKENS = 128_000
 const COOL_MS = 5 * 60_000
+const OPENCODE_ROUTE = /^opencode(?:-go)?$/i
+/** One stable synthetic conversation per OpenCode route, for KIN calls that have no session. */
+const opencodeFallback = new Map<string, ReturnType<typeof SessionId>>()
+
+/**
+ * OpenCode asks every request to carry a stable `x-opencode-session` per conversation; its
+ * adapter builds that header from DSH's session id. A settings probe, Core's task relay and a
+ * contact draft are not conversations and carry no session id, so give their route a stable
+ * synthetic id instead of letting OpenCode reject the request with `MissingSessionID`.
+ */
+export function opencodeSession(provider: string, sessionId?: GenerateOptions['sessionId']): GenerateOptions['sessionId'] | undefined {
+  if (!OPENCODE_ROUTE.test(provider)) return sessionId
+  if (sessionId) return sessionId
+  let id = opencodeFallback.get(provider)
+  if (!id) {
+    id = SessionId('ses_' + randomUUID().replaceAll('-', ''))
+    opencodeFallback.set(provider, id)
+  }
+  return id
+}
 
 export interface Route {
   provider: string
@@ -228,7 +250,8 @@ export class KinModel extends LlmAdapter {
             timer = setTimeout(() => { timedOut = 'first'; stop() }, patience)
           }
           return modelOutput(observe(this.ctx.llm.stream(modelRequest({
-            ...options, messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
+            ...options, sessionId: opencodeSession(route.provider, options.sessionId),
+            messages: feedback ? [...messages, { role: 'user', content: [{ type: 'text', text: feedback }] }] : messages, maxTokens, provider: route.provider, model: route.model, signal: attempt.signal,
             reasoningEffort: effort ? ReasoningEffortId(effort) : undefined,
           }, route))))
         }
@@ -326,7 +349,8 @@ export async function probe(ctx: Context, route: Route): Promise<{ ok: boolean; 
   let visible = false
   try {
     for await (const chunk of modelOutput(ctx.llm.stream({
-      provider: route.provider, model: route.model, reasoningEffort: route.effort ? ReasoningEffortId(route.effort) : undefined,
+      provider: route.provider, model: route.model, sessionId: opencodeSession(route.provider),
+      reasoningEffort: route.effort ? ReasoningEffortId(route.effort) : undefined,
       messages: [{ role: 'user', content: [{ type: 'text', text: '只回复：连通成功' }] }], maxTokens: 4096, signal: AbortSignal.timeout(FIRST_CHUNK_MS),
     }))) {
       if ((chunk.type === 'text-delta' && chunk.text.trim())
