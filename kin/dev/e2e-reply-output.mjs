@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 const dir = mkdtempSync(resolve('.reply-regression-'))
 await build({ stdin: { contents: "export * from './reply-output.ts'; export * from './models.ts'", resolveDir: resolve('src') }, outfile: join(dir, 'bundle.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
-const { parseReply, replyOutput, KinModel } = await import(join(dir, 'bundle.mjs'))
+const { parseReply, replyOutput, replyWithCorrection, KinModel } = await import(join(dir, 'bundle.mjs'))
 let failed = 0
 const check = async (name, test) => { try { await test(); console.log('✓ ' + name) } catch (e) { failed++; console.error('✗ ' + name + '\n' + e.stack) } }
 const envelope = (note = '我有点想笑，先把这份开心留着。', texts = ['来啦。', '一起看看。']) => JSON.stringify({ private_note: note, action: texts.length ? 'send' : 'silent', bubbles: texts.map(text => ({ text })) })
@@ -158,6 +158,56 @@ try {
     assert.ok(!JSON.stringify(output).includes('must-not-execute')); assert.equal(notes.length, 1)
     assert.equal(model.last.chat.failed.length, 1); assert.match(model.last.chat.failed[0].reason, /INVALID_REPLY_ENVELOPE/)
   })
+  await check('raw control characters and trailing commas are repaired without relaxing schema or swallowing a later envelope', async () => {
+    const raw = '{"private_note":"第一行\n第二行","action":"send","bubbles":[{"text":"公开。"},],}'
+    const parsed = parseReply(raw)
+    assert.equal(parsed.private_note, '第一行\n第二行'); assert.equal(parsed.bubbles[0].text, '公开。')
+    assert.throws(() => parseReply('{"private_note":"x","action":"send","bubbles":[],}'), e => e.code === 'INVALID_REPLY_ENVELOPE')
+    const good = envelope('后面的封套。', ['成功。'])
+    assert.equal(parseReply('前文 { 没闭合\n' + good, { blocks: 2 }).bubbles[0].text, '成功。')
+  })
+  await check('a structural retry recovers a malformed first attempt and saves the repaired note once', async () => {
+    const feedbacks = [], notes = []
+    const retrySource = feedback => {
+      feedbacks.push(feedback)
+      return source(feedback === undefined
+        ? [...text('先解释一下，这不是 JSON。'), stop]
+        : [...text(envelope('改好后的札记。', ['改好了。'])), stop])
+    }
+    const out = []
+    for await (const c of replyWithCorrection(retrySource, { rejected() {}, save: async (...args) => { notes.push(args) }, accepted() {} })) out.push(c)
+    assert.equal(feedbacks.length, 2); assert.equal(feedbacks[0], undefined)
+    assert.match(feedbacks[1], /category=unexpected-token/); assert.match(feedbacks[1], /必须是完整 JSON/)
+    assert.equal(notes.length, 1); assert.equal(notes[0][0], '改好后的札记。')
+    const a = new BlockAssembler(); for (const c of out) a.push(c)
+    assert.equal(a.blocks()[0].text, '改好了。')
+  })
+  await check('two failed repairs reach the cap, still INVALID_REPLY_ENVELOPE, and log attempts=2', async () => {
+    let calls = 0; const feedbacks = [], diagnostics = [], rejected = []
+    const retrySource = feedback => { feedbacks.push(feedback); calls++; return source([...text('坏掉的第 ' + calls + ' 次'), stop]) }
+    await assert.rejects(async () => {
+      for await (const _ of replyWithCorrection(retrySource, {
+        rejected: reason => rejected.push(reason), diagnose: line => diagnostics.push(line), save: async () => { throw Error('must not save') }, accepted() {},
+      })) { void _ }
+    }, e => e.code === 'INVALID_REPLY_ENVELOPE')
+    assert.equal(calls, 3); assert.equal(feedbacks.length, 3); assert.equal(rejected.length, 3)
+    assert.ok(diagnostics.some(line => /attempts=2/.test(line)))
+    assert.ok(diagnostics.some(line => /categories=unexpected-token,unexpected-token,unexpected-token/.test(line)))
+  })
+  await check('repair feedback never echoes the rejected private body', async () => {
+    const secret = 'SYNTHETIC_SECRET_这一段不能回灌'
+    const feedbacks = []; let notes = 0
+    const retrySource = feedback => {
+      feedbacks.push(feedback)
+      return source(feedback === undefined
+        ? [...text(JSON.stringify({ private_note: secret, action: 'send', bubbles: [] })), stop]
+        : [...text(envelope('重写好了。', ['重写好了。'])), stop])
+    }
+    for await (const _ of replyWithCorrection(retrySource, { rejected() {}, save: async () => { notes++ }, accepted() {} })) { void _ }
+    assert.equal(feedbacks.length, 2); assert.match(feedbacks[1], /category=schema/)
+    assert.ok(!feedbacks[1].includes(secret)); assert.ok(!feedbacks[1].includes('SYNTHETIC_SECRET'))
+    assert.equal(notes, 1)
+  })
   await check('KIN fails over invalid output before exposure but never regenerates after a storage failure', async () => {
     for (const failSave of [false, true]) {
       const calls = [], saved = new Map(); let writes = 0
@@ -178,7 +228,7 @@ try {
         assert.equal(calls.length, 1); assert.equal(out.length, 0); assert.equal(model.last.chat.answered, null)
       } else {
         for await (const c of model.stream(request)) out.push(c)
-        assert.deepEqual(calls, ['bad', 'bad', 'good']); assert.equal(model.last.chat.answered.model, 'good')
+        assert.deepEqual(calls, ['bad', 'bad', 'bad', 'good']); assert.equal(model.last.chat.answered.model, 'good')
         assert.ok(!JSON.stringify(out).includes('private synthetic analysis'))
         for await (const _ of model.stream(request)) {}
         assert.equal(writes, 1); assert.equal(saved.get('note:synthetic:1:1').input_id, 'input-one')

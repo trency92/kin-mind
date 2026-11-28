@@ -1,4 +1,5 @@
 /** Public conversation output has an explicit boundary; no ordinary model text bypasses it. */
+import { appendFileSync, accessSync, constants } from 'node:fs'
 import { BlockAssembler, LlmError, type ReplayEnvelope, type StreamChunk } from '@deepseek-ai/dsh-llm'
 
 export const REPLY_INSTRUCTION = '写给对方看的普通文字，只交一个完整的 JSON 对象，包含 private_note、action、bubbles 三个字段，像这样：'
@@ -23,7 +24,43 @@ export const REPLY_SCHEMA = {
 
 export interface ReplyTarget { id: string; sessionId: string; inputId?: string; sourceIds?: string[] }
 export interface ReplyEnvelope { private_note: string; action: 'send' | 'silent'; bubbles: { text: string }[] }
-const invalid = (reason: string): never => { throw LlmError.fromFailure({ message: '公开回复封套无效：' + reason, code: 'INVALID_REPLY_ENVELOPE' }) }
+
+/** Body-free facts about a rejected envelope, enough to tell the model how its structure failed. */
+export interface ReplyFailure {
+  category: string
+  position?: number
+  length?: number
+  blocks?: number
+  candidates?: number
+  finish?: string
+  /** First/last character only; never any prose. */
+  head?: string
+  tail?: string
+}
+
+const invalid = (reason: string, failure?: ReplyFailure): never => {
+  const error = LlmError.fromFailure({ message: '公开回复封套无效：' + reason, code: 'INVALID_REPLY_ENVELOPE' }) as LlmError & { replyFailure?: ReplyFailure }
+  if (failure) error.replyFailure = failure
+  throw error
+}
+
+let diagnosticFile: string | undefined
+/** The plugin logger has no exporter in this deployment, so failures also go to an append-only file. */
+const replyDiagnosticFile = (): string => {
+  if (diagnosticFile) return diagnosticFile
+  for (const dir of ['/root/kin-mind/logs', '/var/log']) {
+    try { accessSync(dir, constants.W_OK); return diagnosticFile = dir + '/kin-reply-diag.log' } catch {}
+  }
+  return diagnosticFile = '/tmp/kin-reply-diag.log'
+}
+
+/** One JSON line per rejected payload; shape only, never the text itself. */
+const logReplyFailure = (record: Record<string, unknown>): void => {
+  const line = JSON.stringify({ time: new Date().toISOString(), ...record }) + '\n'
+  for (const path of [replyDiagnosticFile(), '/tmp/kin-reply-diag.log']) {
+    try { appendFileSync(path, line); return } catch {}
+  }
+}
 
 /** Shape facts about a rejected payload for the log; the text itself never leaves this function. */
 export interface ReplyParseOptions {
@@ -84,11 +121,35 @@ const balancedObjects = (text: string): string[] => {
       else if (char === '{') depth++
       else if (char === '}' && --depth === 0) { end = i; break }
     }
-    if (end < 0) break
+    if (end < 0) { from = start + 1; continue }
     found.push(text.slice(start, end + 1))
     from = end + 1
   }
   return found
+}
+
+/** Repair only shapes a JSON parser rejects: raw control characters inside strings and trailing commas. */
+const repairJsonBody = (text: string): string => {
+  let out = '', quoted = false, escaped = false
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]
+    if (quoted) {
+      if (escaped) { out += char; escaped = false; continue }
+      if (char === '\\') { out += char; escaped = true; continue }
+      if (char === '"') { out += char; quoted = false; continue }
+      if (char.charCodeAt(0) < 0x20) { out += '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'); continue }
+      out += char
+      continue
+    }
+    if (char === '"') { out += char; quoted = true; continue }
+    if (char === ',') {
+      let next = index + 1
+      while (next < text.length && /\s/.test(text[next])) next++
+      if (text[next] === '}' || text[next] === ']') continue
+    }
+    out += char
+  }
+  return out
 }
 
 /** Trimmed text, its single fence layer, and every balanced object; each must pass the full schema. */
@@ -97,10 +158,12 @@ const replyCandidates = (text: string, alternatives: string[]): string[] => {
   for (const source of [text, ...alternatives]) {
     const trimmed = source.trim()
     if (!trimmed) continue
-    candidates.add(trimmed)
-    const fenced = FENCED.exec(trimmed)?.[1]?.trim()
-    if (fenced) candidates.add(fenced)
-    for (const object of balancedObjects(trimmed)) candidates.add(object)
+    for (const variant of new Set([trimmed, repairJsonBody(trimmed)])) {
+      candidates.add(variant)
+      const fenced = FENCED.exec(variant)?.[1]?.trim()
+      if (fenced) candidates.add(fenced)
+      for (const object of balancedObjects(variant)) candidates.add(object)
+    }
   }
   return [...candidates]
 }
@@ -120,12 +183,19 @@ export function parseReply(text: string, options: ReplyParseOptions = {}): Reply
     } catch {}
   }
   if (passing.size === 1) return [...passing.values()][0]
-  options.diagnose?.('reply: invalid envelope (category=' + (syntax?.category ?? 'schema')
-    + (syntax?.position === undefined ? '' : ' position=' + syntax.position)
-    + ' length=' + text.length + ' head=' + JSON.stringify(text.slice(0, 1)) + ' tail=' + JSON.stringify(text.slice(-1))
+  const failure: ReplyFailure = {
+    category: passing.size > 1 ? 'ambiguous' : syntax?.category ?? 'schema',
+    ...(syntax?.position === undefined ? {} : { position: syntax.position }),
+    length: text.length, blocks: options.blocks ?? 1, candidates: passing.size,
+    ...(options.finish === undefined ? {} : { finish: options.finish }),
+    head: text.slice(0, 1), tail: text.slice(-1),
+  }
+  options.diagnose?.('reply: invalid envelope (category=' + failure.category
+    + (failure.position === undefined ? '' : ' position=' + failure.position)
+    + ' length=' + text.length + ' head=' + JSON.stringify(failure.head) + ' tail=' + JSON.stringify(failure.tail)
     + ' blocks=' + (options.blocks ?? 1) + ' candidates=' + passing.size
     + ' finish=' + (options.finish ?? 'unknown') + ')')
-  return invalid('必须是完整 JSON，且没有额外文字')
+  return invalid('必须是完整 JSON，且没有额外文字', failure)
 }
 
 /** Buffer through the successful terminal event, then save the note before releasing any public text or tool. */
@@ -139,28 +209,28 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined
   let bytes = 0
   for await (const chunk of source) {
-    if (terminal) return invalid('结束事件之后仍有内容')
+    if (terminal) return invalid('结束事件之后仍有内容', { category: 'trailing-content' })
     bytes += Buffer.byteLength(JSON.stringify(chunk))
-    if (bytes > 16 * 1024 * 1024) return invalid('响应超过缓冲上限')
+    if (bytes > 16 * 1024 * 1024) return invalid('响应超过缓冲上限', { category: 'too-large' })
     assembled.push(chunk)
     if (chunk.type === 'finish') terminal = chunk
   }
   if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
-  if (!terminal) return invalid('缺少结束确认')
+  if (!terminal) return invalid('缺少结束确认', { category: 'missing-finish' })
   if (terminal.reason.kind === 'error' || terminal.reason.kind === 'aborted') { yield terminal; return }
-  if (!['stop', 'tool-calls'].includes(terminal.reason.kind)) return invalid('响应未完整完成')
+  if (!['stop', 'tool-calls'].includes(terminal.reason.kind)) return invalid('响应未完整完成', { category: 'incomplete-finish', finish: terminal.reason.kind })
   const blocks = assembled.blocks()
-  if (blocks.some(b => !['text', 'reasoning', 'tool-call'].includes(b.type))) return invalid('不支持的输出块')
+  if (blocks.some(b => !['text', 'reasoning', 'tool-call'].includes(b.type))) return invalid('不支持的输出块', { category: 'unsupported-block', finish: terminal.reason.kind })
   const calls = blocks.filter(b => b.type === 'tool-call')
-  if ((terminal.reason.kind === 'tool-calls') !== Boolean(calls.length)) return invalid('工具调用与结束类型不一致')
-  if (new Set(calls.map(c => c.id)).size !== calls.length) return invalid('工具调用编号重复')
+  if ((terminal.reason.kind === 'tool-calls') !== Boolean(calls.length)) return invalid('工具调用与结束类型不一致', { category: 'tool-finish-mismatch', finish: terminal.reason.kind })
+  if (new Set(calls.map(c => c.id)).size !== calls.length) return invalid('工具调用编号重复', { category: 'duplicate-tool-call', finish: terminal.reason.kind })
   const replay = assembled.replayState
-  if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配')
+  if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配', { category: 'replay-mismatch', finish: terminal.reason.kind })
   const textBlocks = blocks.filter(b => b.type === 'text').map(b => b.text)
   const raw = textBlocks.join('')
   const envelope = raw.trim()
     ? parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], finish: terminal.reason.kind, diagnose: options.diagnose })
-    : calls.length ? undefined : invalid('缺少回复封套')
+    : calls.length ? undefined : invalid('缺少回复封套', { category: 'missing-envelope', blocks: textBlocks.length, finish: terminal.reason.kind })
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
   if (envelope?.private_note.trim()) {
     try { await options.save(envelope.private_note, publicText) }
@@ -190,23 +260,73 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   yield replayState ? { ...terminal, replayState } : terminal
 }
 
-/** One same-route format repair, with no rejected text or calls added to conversation history. */
+const MAX_REPAIRS = 2
+const REPAIR_EXAMPLE = '{"private_note":"此刻的一点心情","action":"send","bubbles":[{"text":"想说的话"}]}'
+
+/** A structural hint chosen from the shape only; the rejected text and every message stay out. */
+const repairHint = (category: string): string => {
+  switch (category) {
+    case 'unexpected-end':
+    case 'expected-token':
+      return '这次 JSON 没写完或少了标点。'
+    case 'unexpected-token':
+    case 'control-character':
+    case 'bad-escape':
+    case 'syntax':
+      return '这次 JSON 有语法错误，可能是字符串里夹了裸换行/控制字符、尾逗号或没转义的引号。'
+    case 'schema':
+      return '这次 JSON 能解析，但字段不符合要求。'
+    case 'ambiguous':
+      return '这次出现了不止一个 JSON 对象，无法判断该用哪个。'
+    case 'missing-envelope':
+      return '这次完全没有给出 JSON 对象。'
+    case 'too-large':
+      return '这次输出超出了缓冲上限。'
+    case 'unsupported-block':
+    case 'trailing-content':
+      return '这次在结束之后还有多余内容。'
+    default:
+      return '这次回复的结构或结束状态不符合要求。'
+  }
+}
+
+/** Repair feedback carries shape facts only: no rejected prose, and the original turn is never replayed. */
+const repairFeedback = (failure: ReplyFailure): string => {
+  const facts = ['category=' + failure.category,
+    ...(failure.position === undefined ? [] : ['position=' + failure.position]),
+    ...(failure.length === undefined ? [] : ['length=' + failure.length]),
+    ...(failure.blocks === undefined ? [] : ['blocks=' + failure.blocks]),
+    ...(failure.finish === undefined ? [] : ['finish=' + failure.finish])].join(' ')
+  return '刚才这条回复没通过结构校验，整条作废了（' + facts + '），没有保存札记，也没有执行任何工具。' + repairHint(failure.category)
+    + '请照原来的意图把这一步重说一遍：必须是完整 JSON，只输出一个裸 JSON 对象，不要代码块围栏，JSON 前后不要旁白、解释或分析。'
+    + '对象必须恰好有 private_note（字符串）、action（"send" 或 "silent"）、bubbles（数组）三个字段；bubbles 每项只能是 {"text":"公开正文"}。'
+    + 'action 为 send 时 private_note 不能为空且至少一个气泡；action 为 silent 时 bubbles 必须是空数组。'
+    + '示例：' + REPAIR_EXAMPLE + '。'
+    + '上一段整段丢掉，不要复述或引用它；不用解释这次出错；还要调工具就直接调，不要重做历史中已经完成的工具。'
+}
+
+/** Up to two same-route structural repairs; every retry passes the same strict validation. */
 export async function* replyWithCorrection(
   source: (feedback?: string) => AsyncIterable<StreamChunk>,
   options: Parameters<typeof replyOutput>[1] & { rejected(message: string): void },
 ): AsyncIterable<StreamChunk> {
   let feedback: string | undefined
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const categories: string[] = []
+  for (let attempt = 0; attempt <= MAX_REPAIRS; attempt++) {
     try { yield* replyOutput(source(feedback), options); return }
     catch (error) {
       if (options.signal?.aborted || (error as { code?: string }).code !== 'INVALID_REPLY_ENVELOPE') throw error
       const message = (error as Error).message
+      const failure = (error as { replyFailure?: ReplyFailure }).replyFailure ?? { category: 'unknown' }
+      categories.push(failure.category)
+      logReplyFailure({ event: 'invalid-envelope', attempt: attempt + 1, attempts: MAX_REPAIRS + 1, ...failure })
       options.rejected(message)
-      if (attempt) throw error
-      feedback = '刚才这段没发出去（' + message
-        + '），也没有保存札记或跑任何工具。请只把这一步重说一遍，照原来的 {"private_note","action","bubbles"} 格式交一个完整 JSON：'
-        + 'bubbles 每项是 {"text":"公开正文"}，action 为 send 时 private_note 不能为空。不要重做历史中已经完成的工具。'
-        + '也不用解释这次出错，JSON 外面别加字；还要调工具就直接调。'
+      if (attempt === MAX_REPAIRS) {
+        logReplyFailure({ event: 'retry-exhausted', attempts: MAX_REPAIRS, categories })
+        options.diagnose?.('reply: gave up after attempts=' + MAX_REPAIRS + ' (categories=' + categories.join(',') + ')')
+        throw error
+      }
+      feedback = repairFeedback(failure)
     }
   }
 }
