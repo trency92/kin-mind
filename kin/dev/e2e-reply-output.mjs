@@ -61,14 +61,14 @@ try {
       { save: async () => { saves++ }, accepted() {}, diagnose: line => diagnostics.push(line) })) { visible++; void chunk }
     }, e => e.code === 'INVALID_REPLY_ENVELOPE')
     assert.equal(saves, 0); assert.equal(visible, 0); assert.equal(diagnostics.length, 1)
-    assert.match(diagnostics[0], /blocks=2/); assert.match(diagnostics[0], /candidates=2/)
+    assert.match(diagnostics[0], /blocks=2/); assert.match(diagnostics[0], /candidates=2/); assert.match(diagnostics[0], /finish=stop/)
     assert.throws(() => parseReply(good + '\n' + other), e => e.code === 'INVALID_REPLY_ENVELOPE')
   })
   await check('a rejected payload logs only its shape, never the private text', async () => {
     const secret = '这一段私密心情不能进日志。'
     const schema = []; const badSchema = JSON.stringify({ private_note: secret, action: 'send', bubbles: [] })
     assert.throws(() => parseReply(badSchema, { diagnose: line => schema.push(line) }), e => e.code === 'INVALID_REPLY_ENVELOPE')
-    assert.equal(schema.length, 1); assert.match(schema[0], /category=schema/); assert.match(schema[0], /head="\{"/); assert.match(schema[0], /tail="\}"/); assert.match(schema[0], /blocks=1/)
+    assert.equal(schema.length, 1); assert.match(schema[0], /category=schema/); assert.match(schema[0], /head="\{"/); assert.match(schema[0], /tail="\}"/); assert.match(schema[0], /blocks=1/); assert.match(schema[0], /finish=unknown/)
     const syntax = []; const truncated = JSON.stringify({ private_note: secret, action: 'send' }).slice(0, -1)
     assert.throws(() => parseReply(truncated, { blocks: 2, diagnose: line => syntax.push(line) }), e => e.code === 'INVALID_REPLY_ENVELOPE')
     assert.equal(syntax.length, 1); assert.match(syntax[0], /category=expected-token/); assert.match(syntax[0], /position=\d+/); assert.match(syntax[0], /head="\{"/); assert.match(syntax[0], /blocks=2/)

@@ -31,6 +31,8 @@ export interface ReplyParseOptions {
   blocks?: number
   /** Each non-empty text block, tried on its own besides the joined text. */
   alternatives?: string[]
+  /** Terminal finish kind, so a failure shape says whether the model stopped or called tools. */
+  finish?: string
   /** Existing plugin log, for a one-line, body-free failure shape. */
   diagnose?(message: string): void
 }
@@ -121,7 +123,8 @@ export function parseReply(text: string, options: ReplyParseOptions = {}): Reply
   options.diagnose?.('reply: invalid envelope (category=' + (syntax?.category ?? 'schema')
     + (syntax?.position === undefined ? '' : ' position=' + syntax.position)
     + ' length=' + text.length + ' head=' + JSON.stringify(text.slice(0, 1)) + ' tail=' + JSON.stringify(text.slice(-1))
-    + ' blocks=' + (options.blocks ?? 1) + ' candidates=' + passing.size + ')')
+    + ' blocks=' + (options.blocks ?? 1) + ' candidates=' + passing.size
+    + ' finish=' + (options.finish ?? 'unknown') + ')')
   return invalid('必须是完整 JSON，且没有额外文字')
 }
 
@@ -156,7 +159,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   const textBlocks = blocks.filter(b => b.type === 'text').map(b => b.text)
   const raw = textBlocks.join('')
   const envelope = raw.trim()
-    ? parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], diagnose: options.diagnose })
+    ? parseReply(raw, { blocks: textBlocks.length, alternatives: textBlocks.length > 1 ? textBlocks : [], finish: terminal.reason.kind, diagnose: options.diagnose })
     : calls.length ? undefined : invalid('缺少回复封套')
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
   if (envelope?.private_note.trim()) {
