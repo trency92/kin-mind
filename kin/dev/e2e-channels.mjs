@@ -252,6 +252,7 @@ try {
   })
   checks['in DSH: saved accounts start; the page shows Feishu connected and WeChat\'s QR, then the login'] = page.wechat.status.state === 'login-required'
     && loggedIn.wechat.userId === 'wx-owner'
+  checks['in DSH: a channels save goes through a temporary file and leaves none behind'] = !readdirSync(dsh.dataDir).some((name) => name.startsWith('channels.json.tmp'))
   checks['in DSH: secrets stay in channels.json (owner-only), never on the page'] = (statSync(join(dsh.dataDir, 'channels.json')).mode & 0o777) === 0o600
     && readFileSync(join(dsh.dataDir, 'channels.json'), 'utf8').includes('fake-bot-token')
     && ![page, loggedIn].some((view) => /fake-secret|fake-bot-token/.test(JSON.stringify(view)))

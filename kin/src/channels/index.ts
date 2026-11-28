@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
@@ -39,7 +39,11 @@ export function channels(host: Host) {
   const accounts = host.load<Accounts>('channels.json', {})
   const save = () => {
     const file = host.file('channels.json')
-    writeFileSync(file, JSON.stringify(accounts, null, 2) + '\n', { mode: 0o600 })
+    // Through a temporary file: this is the only copy of the Feishu secret and the WeChat login, and a
+    // write cut short (a crash, a full disk) would otherwise leave a file that keeps the plugin from starting.
+    const tmp = `${file}.tmp.${process.pid}`
+    writeFileSync(tmp, JSON.stringify(accounts, null, 2) + '\n', { mode: 0o600 })
+    renameSync(tmp, file)
     chmodSync(file, 0o600)
   }
 
