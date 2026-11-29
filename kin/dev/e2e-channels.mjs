@@ -4,6 +4,7 @@
 // Usage: node dev/e2e-channels.mjs        (run `npm run build` first for the DSH part)
 import { build } from 'esbuild'
 import { createDecipheriv, randomBytes } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -14,12 +15,13 @@ const root = join(repo, '.dev', 'channels-test')
 rmSync(root, { recursive: true, force: true })
 mkdirSync(join(root, 'files'), { recursive: true })
 await build({
-  entryPoints: ['feishu', 'wechat', 'voice', 'stickers', 'feishu-socket'].map((name) => join(kinDir, 'src/channels', name + '.ts')),
+  entryPoints: ['feishu', 'wechat', 'quoted', 'voice', 'stickers', 'feishu-socket'].map((name) => join(kinDir, 'src/channels', name + '.ts')),
   outdir: join(root, 'lib'), bundle: true, splitting: true, format: 'esm', platform: 'node', target: 'node24', packages: 'external', logLevel: 'warning',
 })
 const lib = async (name) => import(pathToFileURL(join(root, 'lib', name + '.js')).href)
 const { Feishu } = await lib('feishu')
 const { WeChat } = await lib('wechat')
+const { quoteFinder } = await lib('quoted')
 const { Voice, sweepVoice, oggDuration } = await lib('voice')
 const { stickers } = await lib('stickers')
 const { headersOf } = await lib('feishu-socket')
@@ -114,7 +116,27 @@ const ilink = await fakeWeChat()
 const account = { baseUrl: ilink.base, cdnBaseUrl: ilink.base + '/cdn' }
 let savedLogins = 0
 const fromWeChat = []
-const wechat = new WeChat(account, join(root, 'data/channels/wechat'), () => savedLogins++, log)
+// Synthetic memory and deliveries for quoted messages: one arrival with text, one image, one message she sent.
+const dataDir = join(root, 'data')
+const quotedIds = {
+  said: '7000000000000000101', image: '7000000000000000102', missing: '7999999999999999999', sent: '7000000000000000201',
+}
+mkdirSync(join(dataDir, 'db/blobs'), { recursive: true })
+const mindDb = new DatabaseSync(join(dataDir, 'db/memory.sqlite3'))
+mindDb.exec('CREATE TABLE sources (source_key TEXT NOT NULL, namespace TEXT NOT NULL, received_at INTEGER, blob TEXT, deleted INTEGER NOT NULL DEFAULT 0)')
+for (const [id, text] of [[quotedIds.said, '被引用的原话'], [quotedIds.image, '[图片] /synthetic/photo.jpg']]) {
+  const blob = `blob_${id}`
+  writeFileSync(join(dataDir, 'db/blobs', blob), text)
+  mindDb.prepare("INSERT INTO sources (source_key, namespace, received_at, blob) VALUES (?, 'kin-owner-input', ?, ?)").run(`wechat:${id}`, Date.now(), blob)
+}
+mindDb.close()
+writeFileSync(join(dataDir, 'deliveries.json'), JSON.stringify({
+  'reply:synthetic': {
+    parts: [{ text: '我先前提过的那句话' }, { file: '/synthetic/voice.silk', kind: 'voice' }],
+    sent: [{ platformId: quotedIds.sent }, { platformId: '7000000000000000202' }],
+  },
+}))
+const wechat = new WeChat(account, join(root, 'data/channels/wechat'), () => savedLogins++, log, quoteFinder({ root: join(dataDir, 'db'), dataDir }))
 await wechat.start((message) => fromWeChat.push(message))
 const waiting = wechat.status()
 ilink.state.scanned = true
@@ -135,6 +157,23 @@ const [hello, photo, spoken] = fromWeChat
 checks['wechat: text, image and voice (with its transcript) arrive, media decrypted, nothing twice'] = fromWeChat.length === 3
   && hello.text === '在吗' && hello.id === '7000000000000000001' && readFileSync(photo.files[0].path).equals(PNG)
   && spoken.files[0].kind === 'voice' && spoken.files[0].transcript === '今天好累呀' && readFileSync(spoken.files[0].path).equals(OGG)
+
+// A quote arrives as a shell: only the quoted message's platform id. The words come from her own store.
+const quoteAt = now - 60_000
+ilink.state.queue.push(
+  { message_id: 11, from_user_id: 'wx-owner', message_type: 1, create_time_ms: now, item_list: [{ type: 1, text_item: { text: '你说的这个' }, ref_msg: { message_item: { msg_id: quotedIds.said, create_time_ms: quoteAt } } }] },
+  { message_id: 12, from_user_id: 'wx-owner', message_type: 1, create_time_ms: now, item_list: [{ type: 1, text_item: { text: '找不到也别卡住' }, ref_msg: { message_item: { msg_id: quotedIds.missing } } }] },
+  { message_id: 13, from_user_id: 'wx-owner', message_type: 1, create_time_ms: now, item_list: [{ type: 1, text_item: { text: '这张图' }, ref_msg: { message_item: { msg_id: quotedIds.image } } }] },
+  { message_id: 14, from_user_id: 'wx-owner', message_type: 1, create_time_ms: now, item_list: [{ type: 1, text_item: { text: '你之前说的' }, ref_msg: { message_item: { msg_id: quotedIds.sent } } }] },
+)
+await until('four quoted messages', () => fromWeChat.length >= 7)
+const [saidQuote, missingQuote, imageQuote, sentQuote] = fromWeChat.slice(3)
+checks['wechat: a quote brings back the words kept for that message id'] = saidQuote.text === '[引用: 被引用的原话]\n你说的这个'
+  && saidQuote.quoted?.id === quotedIds.said && saidQuote.quoted?.at === quoteAt
+checks['wechat: a quote whose original is gone still arrives, with its id kept'] = missingQuote.text === '找不到也别卡住'
+  && missingQuote.quoted?.id === quotedIds.missing
+checks['wechat: quoting a media message shows its kind, not a local path'] = imageQuote.text === '[引用: 图片]\n这张图'
+checks['wechat: quoting something she sent uses the delivery it went out as'] = sentQuote.text === '[引用: 我先前提过的那句话]\n你之前说的'
 
 const me = { chat: 'wx-owner', kind: 'direct' }
 const text = await wechat.send(me, { text: '收到啦' }, 'w-text')

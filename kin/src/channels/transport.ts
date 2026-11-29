@@ -20,6 +20,8 @@ export interface Inbound extends Address {
   /** In a group: whether she was @-mentioned. */
   mentioned?: boolean
   text?: string
+  /** The message this one answers, when the platform only hands over its id (WeChat's ref_msg). */
+  quoted?: { id: string; at?: number }
   files?: {
     path: string
     kind: 'image' | 'voice' | 'video' | 'file'

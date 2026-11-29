@@ -9,8 +9,8 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
-import { mkdirSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { call, hash, imageType, keep, outcome, preview, sent, Store, type State } from './store.js'
 import type { Address, Inbound, Part, Sent, Transport } from './transport.js'
 
@@ -34,6 +34,8 @@ interface WeChatState extends State {
 interface Media { encrypt_query_param?: string; aes_key?: string }
 interface Item {
   type?: number
+  msg_id?: string | number
+  create_time_ms?: number
   text_item?: { text?: string }
   image_item?: { media?: Media }
   voice_item?: { media?: Media; text?: string }
@@ -60,6 +62,27 @@ const LABELS = { image: '图片', voice: '语音', video: '视频', file: '文�
 /** iLink's own code for a session it has paused. */
 const SESSION_EXPIRED = -14
 
+/** Set to a path (or `1` for the default) to record each inbound message before parsing; off unless set. */
+const RAW_LOG_DEFAULT = '/var/log/kin-wechat-raw.jsonl'
+/** A single debug line is cut here: one huge message must not fill the file by itself. */
+const RAW_LOG_MAX = 64 * 1024
+
+/** Where raw inbound messages go, or undefined when that debug switch is off. */
+function rawLogPath(): string | undefined {
+  const value = process.env.KIN_WECHAT_RAW_LOG?.trim()
+  return value ? (value === '1' ? RAW_LOG_DEFAULT : value) : undefined
+}
+
+/** Masks the media secrets wherever they appear in a received message. */
+function redact(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redact)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    const name = key.toLowerCase()
+    return [key, name === 'aes_key' || name === 'aeskey' || name === 'encrypt_query_param' ? '[redacted]' : redact(item)]
+  }))
+}
+
 export class WeChat implements Transport {
   readonly id = 'wechat'
   private readonly store: Store<WeChatState>
@@ -78,6 +101,8 @@ export class WeChat implements Transport {
     /** Keeps the account (now holding the login) in her data dir. */
     private readonly saveAccount: () => void,
     private readonly log: (message: string) => void,
+    /** What a quoted message said, by its platform id; a quote must never keep an arrival waiting. */
+    private readonly quote?: (id: string) => string | undefined,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.store = new Store(join(dir, 'state.json'), { seen: {}, sent: {}, cursor: '', contexts: {} })
@@ -249,16 +274,22 @@ export class WeChat implements Transport {
 
   private async take(message: Message) {
     if (this.closed || message.message_type === BOT) return
+    this.debugRaw(message)
     const id = String(message.message_id ?? message.client_id ?? '')
     if (!id || !this.store.fresh(id)) return
     const chat = message.group_id || message.from_user_id || ''
     if (message.context_token) this.store.value.contexts[chat] = message.context_token
     const texts: string[] = []
     const files: NonNullable<Inbound['files']> = []
+    let reply: Inbound['quoted']
     for (const [index, item] of (message.item_list ?? []).entries()) {
       if (item.type === TEXT) {
-        const quoted = [item.ref_msg?.title, item.ref_msg?.message_item?.text_item?.text].filter(Boolean).join(' | ')
+        const ref = item.ref_msg?.message_item
+        const refId = ref?.msg_id !== undefined ? String(ref.msg_id) : undefined
+        const said = [item.ref_msg?.title, ref?.text_item?.text].filter(Boolean).join(' | ')
+        const quoted = said || (refId ? this.quoted(refId) : undefined)
         texts.push((quoted ? `[引用: ${quoted}]\n` : '') + (item.text_item?.text ?? ''))
+        if (refId && !reply) reply = typeof ref?.create_time_ms === 'number' ? { id: refId, at: ref.create_time_ms } : { id: refId }
         continue
       }
       const kind = KINDS[item.type ?? 0]
@@ -283,9 +314,36 @@ export class WeChat implements Transport {
     if (this.closed) return
     this.inbound({
       transport: this.id, id, chat, kind: message.group_id ? 'group' : 'direct', sender: message.from_user_id ?? '',
-      ...(text ? { text } : {}), ...(files.length ? { files } : {}), at: new Date(message.create_time_ms ?? Date.now()).toISOString(),
+      ...(text ? { text } : {}), ...(files.length ? { files } : {}), ...(reply ? { quoted: reply } : {}),
+      at: new Date(message.create_time_ms ?? Date.now()).toISOString(),
     })
     this.store.save()
+  }
+
+  /** The words of a quoted message, if they can still be found. A failed lookup only means no prefix. */
+  private quoted(id: string): string | undefined {
+    try {
+      return this.quote?.(id) || undefined
+    } catch (error) {
+      this.log(`wechat quote ${id} not looked up: ${(error as Error).message}`)
+      return undefined
+    }
+  }
+
+  /** One received message as a JSON line, before parsing, when KIN_WECHAT_RAW_LOG turns this on. */
+  private debugRaw(message: Message) {
+    const path = rawLogPath()
+    if (!path) return
+    try {
+      let line = JSON.stringify({ time: new Date().toISOString(), event: 'wechat-raw', message: redact(message) })
+      if (line.length > RAW_LOG_MAX) line = line.slice(0, RAW_LOG_MAX) + '…[truncated]'
+      try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }) } catch { /* the append below reports it */ }
+      try { chmodSync(path, 0o600) } catch { /* a new file is created 0600 by the append */ }
+      appendFileSync(path, line + '\n', { mode: 0o600 })
+    } catch (error) {
+      // A debug switch must never stop a message from coming in.
+      this.log(`wechat raw debug not written: ${(error as Error).message}`)
+    }
   }
 
   private async download(media: Media) {

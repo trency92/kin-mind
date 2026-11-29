@@ -14,6 +14,7 @@ import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
 import { appendLog, fileLogExporter, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
+import { quoteFinder } from './quoted.js'
 import { markUsed, stickers } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
 import { hearDeepSeek, resolveFfmpeg, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
@@ -75,7 +76,7 @@ export function channels(host: Host) {
     running.delete(id)
     const dir = host.file(join('channels', id))
     const transport = id === 'wechat'
-      ? accounts.wechat && new WeChat(accounts.wechat, dir, save, host.log)
+      ? accounts.wechat && new WeChat(accounts.wechat, dir, save, host.log, quoteFinder({ root: host.mind.root, dataDir: host.config.dataDir }))
       : accounts.feishu && new Feishu(accounts.feishu, dir, host.log)
     if (!transport) return
     running.set(id, transport)
