@@ -553,6 +553,11 @@ body[data-ds-dark-theme] .kin-sky-stars { opacity: .75; }
   color: inherit; font: inherit; font-size: 13.5px; line-height: 1.75;
 }
 .kin-persona:focus { box-shadow: var(--kin-ring); }
+/* Her name: a single short line, not the persona's page-sized box. */
+.kin-name {
+  min-height: 0; height: 40px; max-width: 320px; padding: 8px 14px; border-radius: 14px;
+  font-size: 15px; line-height: 1.2; letter-spacing: .02em;
+}
 .kin-row-end { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 10px; }
 .kin-energy-presets { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
 .kin-energy-presets .kin-btn { flex: 1 1 0; justify-content: center; }
