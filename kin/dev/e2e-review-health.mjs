@@ -83,13 +83,20 @@ const dailyHost = { config: { dataDir: scratch }, mind: { run: async () => ({ at
 let summary = await daily(dailyHost)
 assert.deepEqual(summary.reviews, { waiting: 50 })
 assert(!summary.found.some((p) => p.key === 'reviews'))
-attempts.push({ outcome: 'failed', finished_at, error: 'deepseek-model-unavailable' })
+// A queue waiting out background capacity is a wait too: it spent no model call, so a day of it is
+// not "she did no review at all". Both wait kinds share the one counter.
+attempts.push(...Array.from({ length: 7 }, () => ({ outcome: 'failed', finished_at, charged: false, waiting_reason: 'deepseek-background-capacity' })))
+summary = await daily(dailyHost)
+assert.deepEqual(summary.reviews, { waiting: 57 })
+assert(!summary.found.some((p) => p.key === 'reviews'))
+attempts.push({ outcome: 'failed', finished_at, charged: true, error: 'deepseek-model-unavailable' })
 summary = await daily(dailyHost)
 assert.equal(summary.reviews.failed, 1)
+assert.equal(summary.reviews.waiting, 57)
 assert(summary.found.some((p) => p.key === 'reviews'))
 attempts.push({ outcome: 'committed', finished_at })
 assert(!(await daily(dailyHost)).found.some((p) => p.key === 'reviews'))
-console.log('✓ foreground yields count as waiting without hiding real failures')
+console.log('✓ foreground and capacity yields count as waiting without hiding real failures')
 const pytest = join(scratch, 'test_core_boundaries.py')
 writeFileSync(pytest, `import json
 from pathlib import Path

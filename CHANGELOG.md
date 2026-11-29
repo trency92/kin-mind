@@ -1,3 +1,9 @@
+## 2026-11-29 — Count every uncharged wait as a wait in the daily review
+
+- Treat any attempt that ended `failed` uncharged and named a `waiting_reason` as `waiting` in the twice-daily review count, not only the foreground-yield code: a queue parked on background capacity, a pending compression or a preparation conflict spent no model call. The "this day she did not finish one review" alarm now needs a charged failure or a quarantine.
+- Extend `kin/dev/e2e-review-health.mjs` with seven background-capacity waits beside a charged failure: the waits stay waiting, the failure still raises the alarm.
+- Add `docs/METRICS.md` (how the 28 dimensions, drives, energy and rhythm are written and read) and `docs/HANDOFF.md` (failure taxonomy, what this release changed, what is next, and what is deliberately not being done).
+
 ## 2026-11-29 — Strip stray tool-call markup from reply text
 
 - Remove leaked `<｜DSML｜ invoke>` / `calls` / `parameter` shell fragments from every bubble before projection; full/half-width bars, stray spaces and marker-only lines are handled, while prose beside a marker stays.

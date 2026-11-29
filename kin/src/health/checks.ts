@@ -160,8 +160,13 @@ export async function daily({ mind, config }: Host): Promise<{ found: Finding[];
   const reviews: Record<string, number> = {}
   for (const attempt of attempts) {
     const { finished_at } = attempt
-    const outcome = [attempt.error, attempt.error_detail?.code, attempt.waiting_reason].includes('deepseek-foreground-priority')
-      && attempt.outcome === 'failed' && attempt.charged !== true ? 'waiting' : attempt.outcome
+    // An uncharged attempt that ended with a waiting reason spent no model call: a foreground yield,
+    // a background-capacity wait, a pending compression or a preparation conflict is a wait, not a
+    // failure. Only a charged attempt (it made the appraisal call) or a quarantined row counts
+    // against today's reviews -- otherwise a queue simply waiting for capacity reads as an outage.
+    const waited = attempt.outcome === 'failed' && attempt.charged !== true
+      && (Boolean(attempt.waiting_reason) || [attempt.error, attempt.error_detail?.code].includes('deepseek-foreground-priority'))
+    const outcome = waited ? 'waiting' : attempt.outcome
     if (Date.parse(finished_at ?? '') >= since) reviews[outcome] = (reviews[outcome] ?? 0) + 1
   }
   const failed = (reviews.failed ?? 0) + (reviews.quarantined ?? 0) + (reviews.abandoned ?? 0)
