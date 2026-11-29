@@ -171,9 +171,9 @@ def _dispatch(config, action, request):
         if action == "chat-tools":
             return {"tools": chat_tools.tools(engine)}
         return chat_tools.call(engine, config["scope"], request["name"], request.get("arguments"))
-    if action in {"energy-configure", "energy-activity"}:
-        from .energy import configure, activity
-        return (configure if action == "energy-configure" else activity)(mind, request)
+    if action in {"energy-read", "energy-configure", "energy-activity"}:
+        from .energy import read, configure, activity
+        return {"energy-read": read, "energy-configure": configure, "energy-activity": activity}[action](mind, request)
     if action == "drives-configure":
         from .drives import configure
         return configure(mind, request)
@@ -999,7 +999,7 @@ UNDO_ACTIONS = (MIGRATION_ACTION, "slim-evidence-refs")
 RESIDENT_ACTIONS = frozenset({
     "private-note-save", "private-notes",
     "reply-status", "reply-choices", "ingest", "runtime-event", "observe", "read", "candidate", "contact-gate", "reconsider", "claim",
-    "check", "settle", "energy-configure", "energy-activity", "plan-started", "plan-claim", "plan-renew", "plan-interrupt", "plan-deferral", "model-lease",
+    "check", "settle", "energy-read", "energy-configure", "energy-activity", "plan-started", "plan-claim", "plan-renew", "plan-interrupt", "plan-deferral", "model-lease",
     "memory-compact-ack", "memory-injection-ack", "operational-status", "session-review", "session-snapshot",
     "context-delivery-begin", "context-delivery-ack", "context-delivery-uncertain", "context-delivery-pending",
     "context-delivery-metrics", "configure-habits", "reply-choice", "review-due", "liveness-facts",

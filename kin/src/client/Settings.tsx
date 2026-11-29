@@ -6,7 +6,7 @@ import { Health } from './Health.js'
 import { Bell, Close, Grip } from './icons.js'
 import { ContactRules, People } from './People.js'
 import { Permission } from './steward/Permission.js'
-import { TalkSettings } from './Talk.js'
+import { EnergySettings, TalkSettings } from './Talk.js'
 import { ago } from './time.js'
 
 type Lane = keyof Data['models']['lanes']
@@ -85,6 +85,7 @@ export function Settings({ decor, setDecor }: { decor: boolean; setDecor: (next:
           <DecorSwitch on={decor} set={setDecor} />
           <Features features={data.features} onSaved={reload} />
           <TalkSettings />
+          <EnergySettings />
         </>
       ) : null}
       {tab === 'models' ? (

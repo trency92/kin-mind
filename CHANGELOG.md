@@ -1,3 +1,9 @@
+## 2026-11-29 — Give energy eight dials on the settings page
+
+- Add `GET/POST /api/kin/energy`: read the five action costs, three recovery rates, `config_version` and her current energy; validate each dial on write (costs 0.1–10, recovery 0.1–30), write through `energy-configure` into `mind_energy_state` with `config_version` moving only on a real change, and return the resulting values.
+- Add an Energy card under 她自己 with 轻度 / 中等 (the current P2) / 耐熬 presets, eight number inputs, and an in-place 已生效 + current value after save; reuse the existing card, switch-row, button, hint and error styles.
+- Add `kin/dev/e2e-energy.mjs` for defaults, round-trip, version stability, and rejected invalid, missing or unknown dials.
+
 ## 2026-11-29 — Give a failed short reply repair its final structural attempt
 
 - After a deliverable plain-prose first attempt and a still-undeliverable short retry, run the bounded final structural repair instead of throwing `INVALID_REPLY_ENVELOPE`; allow clean prose from that third attempt to degrade like the second, so a transient model miss no longer loses the turn.

@@ -160,6 +160,35 @@ export const inject = ['connection', 'llm', 'workspaceRegistry']
 /** The inner-life switches the settings page offers; each is a Core memory setting. */
 const FEATURES = ['dreams', 'diary_replies', 'sealed_entries', 'anniversaries', 'window_notes', 'recall_admission'] as const
 
+/** The eight energy dials the settings page offers: what five kinds of action cost, and how fast she comes back. */
+const ENERGY_COSTS = ['reply', 'explore', 'work', 'contact', 'play'] as const
+const ENERGY_RECOVERY = ['recovery_per_hour', 'settling_recovery_per_hour', 'rest_recovery_per_hour'] as const
+type EnergyCost = (typeof ENERGY_COSTS)[number]
+type EnergyRecovery = (typeof ENERGY_RECOVERY)[number]
+
+interface EnergyContext {
+  enabled?: boolean
+  value?: number
+  tier?: 'low' | 'normal' | 'high'
+  config_version?: number
+  costs?: Partial<Record<EnergyCost, number>>
+  recovery_per_hour?: number
+  settling_recovery_per_hour?: number
+  rest_recovery_per_hour?: number
+}
+
+/** The page only needs the dials and her current reading, not Core's whole projection. */
+const energyOf = (context: EnergyContext) => ({
+  enabled: context.enabled === true,
+  value: context.value ?? 0,
+  tier: context.tier ?? 'normal',
+  config_version: context.config_version ?? 0,
+  costs: Object.fromEntries(ENERGY_COSTS.map((key) => [key, context.costs?.[key] ?? 0])) as Record<EnergyCost, number>,
+  recovery_per_hour: context.recovery_per_hour ?? 0,
+  settling_recovery_per_hour: context.settling_recovery_per_hour ?? 0,
+  rest_recovery_per_hour: context.rest_recovery_per_hour ?? 0,
+})
+
 export function apply(ctx: Context, config: Config) {
   const log = (message: string) => ctx.logger('kin').info(message)
   mkdirSync(config.dataDir, { recursive: true })
@@ -577,6 +606,38 @@ export function apply(ctx: Context, config: Config) {
       }
       await mind.call('configure-memory', allowed)
       return { saved: true }
+    },
+  })
+  // 精力: the same eight dials Core reads from mind_energy_state before every reply, so saving here needs no restart.
+  route('/api/kin/energy', {
+    GET: async () => {
+      const answer = await mind.call('energy-read')
+      return { energy: energyOf(answer.energy_context) }
+    },
+    POST: async (request) => {
+      const input = await body<{ costs?: Record<string, unknown> } & Partial<Record<EnergyRecovery, unknown>>>(request)
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('精力设置有认不出的项')
+      const extra = Object.keys(input).filter((key) => key !== 'costs' && !(ENERGY_RECOVERY as readonly string[]).includes(key))
+      if (extra.length) throw new Error('精力设置有认不出的项')
+      if (!input.costs || typeof input.costs !== 'object' || Array.isArray(input.costs)) throw new Error('精力消耗要按类别填')
+      const unknown = Object.keys(input.costs).filter((key) => !(ENERGY_COSTS as readonly string[]).includes(key))
+      if (unknown.length) throw new Error('精力消耗里有不认识的类别')
+      const costs = {} as Record<EnergyCost, number>
+      for (const key of ENERGY_COSTS) {
+        const value = input.costs[key]
+        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('精力消耗要填数字')
+        if (value < 0.1 || value > 10) throw new Error('精力消耗要在 0.1 到 10 之间')
+        costs[key] = value
+      }
+      const recovery = {} as Record<EnergyRecovery, number>
+      for (const key of ENERGY_RECOVERY) {
+        const value = input[key]
+        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('精力恢复要填数字')
+        if (value < 0.1 || value > 30) throw new Error('精力恢复要在 0.1 到 30 之间')
+        recovery[key] = value
+      }
+      const answer = await mind.call('energy-configure', { costs, ...recovery })
+      return { saved: true, energy: energyOf(answer.energy_context) }
     },
   })
   route('/api/kin/models', {

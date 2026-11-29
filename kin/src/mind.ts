@@ -131,7 +131,7 @@ class ResidentPipe {
 
 const FAST_ACTIONS = new Set([
   'ensure-initialized', 'memory-context', 'context-delivery-begin', 'deleted-sources', 'ingest', 'private-notes', 'private-note-save',
-  'state-overview', 'liveness-facts', 'creations', 'traits', 'letters', 'letter-read', 'autonomous-plans',
+  'state-overview', 'energy-read', 'liveness-facts', 'creations', 'traits', 'letters', 'letter-read', 'autonomous-plans',
 ])
 
 export class Mind {

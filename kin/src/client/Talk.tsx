@@ -55,3 +55,191 @@ function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
     </section>
   )
 }
+
+type EnergyCost = 'reply' | 'explore' | 'work' | 'contact' | 'play'
+type EnergyRecovery = 'recovery_per_hour' | 'settling_recovery_per_hour' | 'rest_recovery_per_hour'
+type EnergyField = EnergyCost | EnergyRecovery
+
+interface EnergyDials {
+  costs: Record<EnergyCost, number>
+  recovery_per_hour: number
+  settling_recovery_per_hour: number
+  rest_recovery_per_hour: number
+}
+
+interface Energy extends EnergyDials {
+  enabled: boolean
+  value: number
+  tier: 'low' | 'normal' | 'high'
+  config_version: number
+}
+
+interface EnergyAnswer {
+  energy: Energy
+}
+
+type EnergyForm = Record<EnergyField, string>
+
+const ENERGY_FIELDS: { key: EnergyField; label: string; hint: string; min: number; max: number; step: number }[] = [
+  { key: 'reply', label: '回你一句', hint: '每回一次用掉多少', min: 0.1, max: 10, step: 0.005 },
+  { key: 'explore', label: '出去看看', hint: '探索一次用掉多少', min: 0.1, max: 10, step: 0.005 },
+  { key: 'work', label: '动手做事', hint: '做一件事用掉多少', min: 0.1, max: 10, step: 0.005 },
+  { key: 'contact', label: '主动找你说话', hint: '开口一次用掉多少', min: 0.1, max: 10, step: 0.005 },
+  { key: 'play', label: '自己玩一会儿', hint: '玩一次用掉多少', min: 0.1, max: 10, step: 0.005 },
+  { key: 'recovery_per_hour', label: '平常恢复', hint: '醒着的时候，每小时回来多少', min: 0.1, max: 30, step: 0.1 },
+  { key: 'settling_recovery_per_hour', label: '忙完缓一缓', hint: '刚忙完，每小时回来多少', min: 0.1, max: 30, step: 0.1 },
+  { key: 'rest_recovery_per_hour', label: '睡着了', hint: '睡着的时候，每小时回来多少', min: 0.1, max: 30, step: 0.1 },
+]
+
+const ENERGY_PRESETS: { key: string; label: string; note: string; values: EnergyForm }[] = [
+  {
+    key: 'light', label: '轻度', note: '花得少，回得慢一点，安静的日子刚好',
+    values: {
+      reply: '1.2', explore: '3.2', work: '4.8', contact: '1.6', play: '1.6',
+      recovery_per_hour: '1.2', settling_recovery_per_hour: '2.4', rest_recovery_per_hour: '9.6',
+    },
+  },
+  {
+    key: 'medium', label: '中等', note: '现在这样：花得有数，歇一歇就回来',
+    values: {
+      reply: '0.975', explore: '2.6', work: '3.9', contact: '1.3', play: '1.3',
+      recovery_per_hour: '1.5', settling_recovery_per_hour: '3.0', rest_recovery_per_hour: '12.0',
+    },
+  },
+  {
+    key: 'enduring', label: '耐熬', note: '花得慢，回得快，忙起来也扛得住',
+    values: {
+      reply: '0.75', explore: '2.0', work: '3.0', contact: '1.0', play: '1.0',
+      recovery_per_hour: '1.75', settling_recovery_per_hour: '3.5', rest_recovery_per_hour: '14.0',
+    },
+  },
+]
+
+const energyForm = (dials: EnergyDials): EnergyForm => ({
+  reply: String(dials.costs.reply),
+  explore: String(dials.costs.explore),
+  work: String(dials.costs.work),
+  contact: String(dials.costs.contact),
+  play: String(dials.costs.play),
+  recovery_per_hour: String(dials.recovery_per_hour),
+  settling_recovery_per_hour: String(dials.settling_recovery_per_hour),
+  rest_recovery_per_hour: String(dials.rest_recovery_per_hour),
+})
+
+const energyDials = (form: EnergyForm): EnergyDials => {
+  const read = (key: EnergyField) => {
+    const field = ENERGY_FIELDS.find((item) => item.key === key)
+    if (!field) throw new Error('精力设置有认不出的项')
+    const raw = form[key].trim()
+    if (!raw) throw new Error(`${field.label}还没填`)
+    const value = Number(raw)
+    if (!Number.isFinite(value)) throw new Error(`${field.label}要填数字`)
+    if (value < field.min || value > field.max) throw new Error(`${field.label}要在 ${field.min} 到 ${field.max} 之间`)
+    return value
+  }
+  return {
+    costs: { reply: read('reply'), explore: read('explore'), work: read('work'), contact: read('contact'), play: read('play') },
+    recovery_per_hour: read('recovery_per_hour'),
+    settling_recovery_per_hour: read('settling_recovery_per_hour'),
+    rest_recovery_per_hour: read('rest_recovery_per_hour'),
+  }
+}
+
+/** The eight numbers behind 「会累」, on the same page as its switch. */
+export function EnergySettings() {
+  const { data, error } = useApi<EnergyAnswer>('api/kin/energy')
+  const [saved, setSaved] = useState<Energy>()
+  if (error) {
+    return (
+      <section className="kin-card">
+        <h3 className="kin-card-title">精力</h3>
+        <p className="kin-error">精力没读出来：{error}</p>
+      </section>
+    )
+  }
+  if (!data) return null
+  return <EnergyCard initial={saved ?? data.energy} onSaved={setSaved} />
+}
+
+function EnergyCard({ initial, onSaved }: { initial: Energy; onSaved: (energy: Energy) => void }) {
+  const [energy, setEnergy] = useState(initial)
+  const [form, setForm] = useState<EnergyForm>(() => energyForm(initial))
+  const [state, setState] = useState<'idle' | 'saving' | 'saved'>('idle')
+  const [problem, setProblem] = useState<string>()
+  useEffect(() => {
+    setEnergy(initial)
+    setForm(energyForm(initial))
+  }, [initial])
+  const selected = ENERGY_PRESETS.find((preset) => ENERGY_FIELDS.every((field) => Math.abs(Number(form[field.key]) - Number(preset.values[field.key])) < 0.0001))
+  const applyPreset = (preset: (typeof ENERGY_PRESETS)[number]) => {
+    setForm(preset.values)
+    setState('idle')
+    setProblem(undefined)
+  }
+  const change = (key: EnergyField, value: string) => {
+    setForm((current) => ({ ...current, [key]: value }))
+    setState('idle')
+    setProblem(undefined)
+  }
+  const save = () => {
+    let dials: EnergyDials
+    try {
+      dials = energyDials(form)
+    } catch (reason) {
+      setProblem((reason as Error).message)
+      setState('idle')
+      return
+    }
+    setState('saving')
+    setProblem(undefined)
+    api<EnergyAnswer>('api/kin/energy', dials)
+      .then((answer) => {
+        setEnergy(answer.energy)
+        setForm(energyForm(answer.energy))
+        onSaved(answer.energy)
+        setState('saved')
+      })
+      .catch((reason: Error) => {
+        setProblem(reason.message)
+        setState('idle')
+      })
+  }
+  return (
+    <section className="kin-card">
+      <div className="kin-card-bar">
+        <h3 className="kin-card-title">精力</h3>
+        <span className="kin-energy"><b className="kin-numeral">{Math.round(energy.value)}</b> 精力</span>
+      </div>
+      <p className="kin-hint">
+        她累得快不快、歇过来要多久。选一档，也可以自己细调；保存后下一次回复就用新的
+        {energy.enabled ? '' : '；「会累」还关着，打开后才按这些来'}。
+      </p>
+      <div className="kin-energy-presets" role="group" aria-label="精力预设">
+        {ENERGY_PRESETS.map((preset) => (
+          <button key={preset.key} type="button" className="kin-btn" aria-pressed={selected?.key === preset.key}
+            data-primary={selected?.key === preset.key ? '' : undefined} onClick={() => applyPreset(preset)}>
+            {preset.label}
+          </button>
+        ))}
+      </div>
+      <p className="kin-hint">{selected ? selected.note : '现在的数不在任何一档里，就按你调的来。'}</p>
+      {ENERGY_FIELDS.map((field) => (
+        <div className="kin-switch-row" key={field.key}>
+          <div>
+            <p>{field.label}</p>
+            <span className="kin-dim">{field.hint}</span>
+          </div>
+          <input className="kin-energy-input" type="number" inputMode="decimal" min={field.min} max={field.max}
+            step={field.step} value={form[field.key]} aria-label={`${field.label}（${field.min} 到 ${field.max}）`}
+            onChange={(event) => change(field.key, event.target.value)} />
+        </div>
+      ))}
+      <div className="kin-row-end">
+        {state === 'saving' ? <span className="kin-dim">保存中…</span> : null}
+        {state === 'saved' ? <span className="kin-dim">已生效 · 现在是 {Math.round(energy.value)} 精力</span> : null}
+        <button type="button" className="kin-btn" data-primary="" disabled={state === 'saving'} onClick={save}>保存</button>
+      </div>
+      {problem ? <p className="kin-error">{problem}</p> : null}
+    </section>
+  )
+}

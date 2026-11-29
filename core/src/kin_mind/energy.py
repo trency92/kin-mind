@@ -149,6 +149,26 @@ def view(conn, scope, at):
             "expression_preferences": cfg["expression_preferences"]}
 
 
+def read(mind, request=None):
+    """The settings page reads the eight dials even before energy has ever been configured."""
+    with mind.engine.db.connect() as conn:
+        _, data = _load(conn, mind.scope.key())
+        context = view(conn, mind.scope.key(), mind.clock())
+        cfg = data["config"] if data else DEFAULTS
+        value = context.get("value", cfg["initial"])
+        context.update({
+            "enabled": cfg["enabled"],
+            "value": round(value, 2),
+            "tier": tier(value, cfg),
+            "config_version": data["config_version"] if data else 0,
+            "costs": cfg["costs"],
+            "recovery_per_hour": cfg["recovery_per_hour"],
+            "settling_recovery_per_hour": cfg["settling_recovery_per_hour"],
+            "rest_recovery_per_hour": cfg["rest_recovery_per_hour"],
+        })
+        return {"energy_context": context}
+
+
 def configure(mind, request):
     if not isinstance(request, dict) or set(request) - set(DEFAULTS):
         raise ValueError("Unknown energy configuration")
