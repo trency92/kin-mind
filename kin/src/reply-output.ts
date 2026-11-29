@@ -431,7 +431,7 @@ export async function* replyWithCorrection(
   let shortRetry = false
   const categories: string[] = []
   for (let attempt = 0; attempt <= MAX_REPAIRS; attempt++) {
-    const fallback = shortRetry && attempt === 1
+    const fallback = shortRetry && attempt >= 1
     try {
       yield* replyOutput(source(feedback), {
         ...options, ...(fallback ? { plainTextFallback: true, fallbackAttempt: attempt + 1 } : {}),
@@ -447,11 +447,10 @@ export async function* replyWithCorrection(
       logReplyFailure({ event: 'invalid-envelope', attempt: attempt + 1, attempts: MAX_REPAIRS + 1, ...failure, ...fingerprint })
       options.rejected(message)
       // A no-envelope first attempt gets one short retry. If that retry is still not deliverable,
-      // stop here instead of making the user wait for a third attempt; the caller sees the error.
+      // give the ordinary structural repair its final attempt instead of losing the turn.
       if (shortRetry && attempt === 1) {
-        logReplyFailure({ event: 'retry-exhausted', attempts: attempt, categories, ...fingerprint })
-        options.diagnose?.('reply: gave up after attempts=' + attempt + ' (categories=' + categories.join(',') + ')')
-        throw error
+        feedback = repairFeedback(failure)
+        continue
       }
       if (attempt === 0 && failure.candidates === 0 && text !== undefined && (isThinkingText(text) || fallbackableText(text))) {
         shortRetry = true

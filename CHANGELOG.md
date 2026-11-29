@@ -1,3 +1,8 @@
+## 2026-11-29 — Give a failed short reply repair its final structural attempt
+
+- After a deliverable plain-prose first attempt and a still-undeliverable short retry, run the bounded final structural repair instead of throwing `INVALID_REPLY_ENVELOPE`; allow clean prose from that third attempt to degrade like the second, so a transient model miss no longer loses the turn.
+- Cover both third-attempt success and third-attempt prose fallback in `kin/dev/e2e-reply-output.mjs`.
+
 ## 2026-11-29 — Embed a record in windows the model accepts, and report a parked queue
 
 - Cut a record longer than the embedding window into overlapping 4,800-character windows (sentence-end preferred, 24-window cap), send at most eight inputs / 16k characters per request, and pool a record's window vectors into its single vector-table row so `merge_insert`/purge keep working per record.

@@ -196,6 +196,38 @@ try {
     assert.ok(diagnostics.some(line => /attempts=2/.test(line)))
     assert.ok(diagnostics.some(line => /categories=unexpected-token,unexpected-token,unexpected-token/.test(line)))
   })
+  await check('short retry fails; the final structural repair still delivers', async () => {
+    let calls = 0
+    const feedbacks = [], notes = [], rejected = [], out = []
+    for await (const chunk of replyWithCorrection(feedback => {
+      feedbacks.push(feedback); calls++
+      const value = calls === 1 ? '第一次是可降级的散文。'
+        : calls === 2 ? '第二次坏掉了 {'
+        : envelope('改好了。', ['第三次成功。'])
+      return source([...text(value), stop])
+    }, { rejected: reason => rejected.push(reason), save: async (...args) => { notes.push(args) }, accepted() {} })) out.push(chunk)
+    assert.equal(calls, 3); assert.equal(feedbacks.length, 3)
+    assert.equal(feedbacks[0], undefined); assert.match(feedbacks[1], /裸 JSON/)
+    assert.match(feedbacks[2], /category=unexpected-token/); assert.equal(notes.length, 1)
+    assert.equal(rejected.length, 2)
+    const assembled = new BlockAssembler(); for (const chunk of out) assembled.push(chunk)
+    assert.equal(assembled.blocks()[0].text, '第三次成功。')
+  })
+  await check('short retry fails; clean prose from the final attempt is delivered', async () => {
+    let calls = 0
+    const feedbacks = [], notes = [], out = []
+    for await (const chunk of replyWithCorrection(feedback => {
+      feedbacks.push(feedback); calls++
+      const value = calls === 1 ? '第一次是可降级的散文。'
+        : calls === 2 ? '第二次坏掉了 {'
+        : '第三次是干净的正文。'
+      return source([...text(value), stop])
+    }, { rejected() {}, save: async (...args) => { notes.push(args) }, accepted() {} })) out.push(chunk)
+    assert.equal(calls, 3); assert.equal(feedbacks.length, 3)
+    assert.match(feedbacks[2], /category=unexpected-token/); assert.equal(notes.length, 0)
+    const assembled = new BlockAssembler(); for (const chunk of out) assembled.push(chunk)
+    assert.equal(assembled.blocks()[0].text, '第三次是干净的正文。')
+  })
   await check('plain prose without an envelope is delivered after one short repair', async () => {
     const prose = '今晚有点累，但我还是想和你说一声晚安。'
     const feedbacks = [], notes = [], rejected = [], out = []
