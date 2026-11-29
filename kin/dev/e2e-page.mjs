@@ -38,6 +38,16 @@ try {
   const again = await time('api/kin/home')
   check('her state carries the conversation once it exists', Boolean(again.body?.chat?.sessionId), `${again.ms}ms`)
 
+  // Her name is the owner's: kept beside the persona, filled into `{{name}}` at read time, and left raw
+  // in the text the editor saves -- so renaming her never rewrites the owner's own words.
+  const renamed = await fetch(new URL('api/kin/identity', at), {
+    method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ name: '小测试' }),
+  })
+  const named = await time('api/kin/home')
+  const edited = await time('api/kin/settings')
+  check('her name comes from the owner, not the source', renamed.status === 200 && named.body?.name === '小测试', `${renamed.status}, ${named.body?.name}`)
+  check('the persona keeps {{name}} for the editor', Boolean(edited.body?.persona?.includes('{{name}}')) && edited.body?.name === '小测试', `name ${edited.body?.name}`)
+
   // Her bundle is one script of the shell: find it, weigh it, and look for what keeps a phone from a blank page.
   // The shell preloads the plugin bundles by href (the module loader takes them from there).
   const scripts = [...html.matchAll(/(?:src|href)="([^"]+)"/g)].map((match) => match[1].replaceAll('&amp;', '&'))

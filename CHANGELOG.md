@@ -1,3 +1,9 @@
+## 2026-11-30 — Keep her name beside the persona
+
+- Read her name from `<dataDir>/identity.json` (default `KIN`) and fill `{{name}}` in the persona at read time, so renaming her leaves the owner's text untouched; `POST /api/kin/identity` validates one to twenty-four characters and resyncs Core's copy at once.
+- Show the name in the page header, the composer's placeholder and labels, desktop notifications, and a new desktop conversation's title; the settings page gets a "她叫什么" card above the persona editor, which keeps the raw text so `{{name}}` survives a save.
+- Cover the route, the filled home payload and the raw editor text in `kin/dev/e2e-page.mjs` (14 checks).
+
 ## 2026-11-29 — Count every uncharged wait as a wait in the daily review
 
 - Treat any attempt that ended `failed` uncharged and named a `waiting_reason` as `waiting` in the twice-daily review count, not only the foreground-yield code: a queue parked on background capacity, a pending compression or a preparation conflict spent no model call. The "this day she did not finish one review" alarm now needs a charged failure or a quarantine.

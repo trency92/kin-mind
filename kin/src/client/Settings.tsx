@@ -80,6 +80,7 @@ export function Settings({ decor, setDecor }: { decor: boolean; setDecor: (next:
       </div>
       {tab === 'her' ? (
         <>
+          <Name name={data.name} />
           <Persona text={data.persona} />
           <SelfPortrait />
           <DecorSwitch on={decor} set={setDecor} />
@@ -255,11 +256,33 @@ function Persona({ text: loaded }: { text: string }) {
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">她是谁</h3>
-      <textarea className="kin-persona" value={text} rows={10} aria-label="KIN 的人设"
+      <textarea className="kin-persona" value={text} rows={14} aria-label="她的人设"
         onChange={(event) => { setText(event.target.value); setState('idle') }} />
       <div className="kin-row-end">
-        <span className="kin-dim">{state === 'saved' ? '记住啦，从她的下一句话开始' : state !== 'idle' ? state : ''}</span>
+        <span className="kin-dim">{state === 'saved' ? '记住啦，从她的下一句话开始' : state !== 'idle' ? state : '{{name}} 会换成上面那个名字'}</span>
         <button type="button" className="kin-btn" data-primary="" onClick={save} disabled={text.trim() === saved.trim()}>保存</button>
+      </div>
+    </section>
+  )
+}
+
+/** Her name: one word, kept beside the persona so renaming her never rewrites the owner's text. */
+function Name({ name }: { name: string }) {
+  const [value, setValue] = useState(name)
+  const [state, setState] = useState<'idle' | 'saved' | string>('idle')
+  useEffect(() => { setValue(name) }, [name])
+  const save = () => api<{ name: string }>('api/kin/identity', { name: value })
+    .then((answer) => { setValue(answer.name); setState('saved'); invalidateApi() })
+    .catch((reason: Error) => setState(reason.message))
+  return (
+    <section className="kin-card">
+      <h3 className="kin-card-title">她叫什么</h3>
+      <input className="kin-persona kin-name" value={value} aria-label="她的名字" maxLength={24}
+        onChange={(event) => { setValue(event.target.value); setState('idle') }} />
+      <div className="kin-row-end">
+        <span className="kin-dim">{state === 'saved' ? '换好啦，从她的下一句话开始' : state !== 'idle' ? state : ''}</span>
+        <button type="button" className="kin-btn" data-primary="" onClick={save}
+          disabled={!value.trim() || value.trim() === name}>保存</button>
       </div>
     </section>
   )

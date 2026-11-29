@@ -67,6 +67,8 @@ export interface Concern { id: string; status?: string; kind?: string; content?:
 export interface Plan { id: string; title?: string; goal?: string; status: string; updated_at?: string; steps?: { id: string; goal: string; state: string; not_before?: string | null; execution?: { host_gate?: { state: string; reason: string | null; max_per_day: number; sent_today: number } | null } }[] }
 
 export interface Home {
+  /** Her name, from the owner's settings (`identity.json`), default KIN. */
+  name: string
   overview: { affect_layers?: { feeling?: string; undertone?: { text?: string } } }
   state: {
     dimensions: Record<string, Dimension>
@@ -207,6 +209,8 @@ export interface LaneState {
 }
 export interface Settings {
   persona: string
+  /** Her name, set by the owner; the persona's `{{name}}` is filled with it. */
+  name: string
   features: Record<Feature, boolean>
   models: {
     budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }

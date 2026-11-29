@@ -206,6 +206,11 @@ export function apply(ctx: Context, config: Config) {
 
   if (!existsSync(file('persona.md'))) writeFileSync(file('persona.md'), DEFAULT_PERSONA)
   let persona = readFileSync(file('persona.md'), 'utf8')
+  // Her name is the owner's: `identity.json`, not the source. The persona writes `{{name}}` and the
+  // host fills it at read time, so renaming her does not require editing the file.
+  let identity = load<{ name?: string }>('identity.json', {})
+  const nameOf = () => (typeof identity.name === 'string' ? identity.name.trim() : '') || 'KIN'
+  const withName = (text: string) => personaText(text).replaceAll('{{name}}', nameOf())
   const sessions = load<Record<string, Conversation>>('sessions.json', {})
   const recorded = load<Record<string, number>>('recorded.json', {})
   const routes = load<Record<Lane, Route[]>>('models.json', { chat: [], task: [] })
@@ -230,7 +235,7 @@ export function apply(ctx: Context, config: Config) {
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids
   // her memories carry (who said it, in whose conversation) as the people they are.
   let people: People = EMPTY
-  const knowing = () => personaText(persona) + '\n\n' + rosterOf(people)
+  const knowing = () => withName(persona) + '\n\n' + rosterOf(people)
 
   // Core's reviews, diary pages and dreams are written in her voice: Core reads the persona from its own store.
   const syncPersona = async () => {
@@ -405,7 +410,7 @@ export function apply(ctx: Context, config: Config) {
         mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page' }), mind.call('liveness-facts'), mind.call('autonomous-plans', { status: 'active' }),
       ])
       return {
-        overview, state: read.state, drives: read.drives, liveness, plans: plans.plans,
+        overview, state: read.state, drives: read.drives, liveness, plans: plans.plans, name: nameOf(),
         // When she means to think things over again: her own choice in her last review.
         heartbeat: heartbeat.beats, nextReview: read.memory?.review ?? null, chat: sessions['app'] ?? null,
       }
@@ -414,8 +419,8 @@ export function apply(ctx: Context, config: Config) {
 
   // The desktop conversation with KIN, talked to in KIN's own chat box (decoupled from slow home state reads).
   route('/api/kin/chat', {
-    GET: () => (sessions['app'] ? Promise.resolve(sessions['app']) : conversation('app', { channel: 'app', title: '和 KIN 的聊天' })),
-    POST: () => conversation('app', { channel: 'app', title: '和 KIN 的聊天' }),
+    GET: () => (sessions['app'] ? Promise.resolve(sessions['app']) : conversation('app', { channel: 'app', title: `和 ${nameOf()} 的聊天` })),
+    POST: () => conversation('app', { channel: 'app', title: `和 ${nameOf()} 的聊天` }),
   })
 
   // Her inner world. Diary replies and sealed letters are the owner's own words, kept as such.
@@ -556,7 +561,9 @@ export function apply(ctx: Context, config: Config) {
       ])
       const settings = (read.memory?.settings ?? {}) as Record<string, unknown>
       return {
+        // Raw, placeholder and all: the editor saves what it shows, and `{{name}}` must survive a save.
         persona: personaText(persona),
+        name: nameOf(),
         features: Object.fromEntries(FEATURES.map((key) => [key, key === 'recall_admission' ? settings[key] === 'on' : settings[key] === true])),
         models: {
           budget: {
@@ -579,6 +586,19 @@ export function apply(ctx: Context, config: Config) {
     writeFileSync(file('persona.md'), persona)
     await syncPersona()
   }
+  // Her name, kept beside the persona rather than inside it: renaming her rewrites one line of the
+  // known roster, not the owner's text. Applies from her next reply.
+  route('/api/kin/identity', {
+    POST: async (request) => {
+      const { name } = await body<{ name: string }>(request)
+      const wanted = typeof name === 'string' ? name.trim() : ''
+      if (!wanted || wanted.length > 24 || /[\r\n]/.test(wanted)) throw new Error('名字要在一到二十四个字之间')
+      identity = { name: wanted }
+      save('identity.json', identity)
+      await syncPersona()
+      return { name: nameOf() }
+    },
+  })
   route('/api/kin/persona', {
     POST: async (request) => {
       const { text } = await body<{ text: string }>(request)

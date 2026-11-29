@@ -86,6 +86,7 @@ export function createPage(ctx: Context) {
     }
 
     const warmth = warmthOf(home.data?.state.dimensions)
+    const name = home.data?.name ?? 'KIN'
     const feeling = home.data?.overview.affect_layers?.feeling ?? home.data?.state.affect_layers?.feeling?.text
     const status = home.error ? '她的心智还没醒来：' + home.error : feeling ? `此刻：${feeling}` : '正在醒来…'
     // Side by side, the chat is always there and the dock picks what sits beside it.
@@ -104,15 +105,15 @@ export function createPage(ctx: Context) {
       <div className="kin" ref={root} data-section={shown} data-decor={decor ? 'on' : 'off'} data-inactive={active ? undefined : ''} data-narrow={narrow ? '' : undefined}>
         {decor ? <Sky warmth={warmth} /> : null}
         <div className="kin-stage">
-          <section className="kin-chat-col kin-glass" aria-label="和 KIN 聊天">
+          <section className="kin-chat-col kin-glass" aria-label={`和 ${name} 聊天`}>
             <header className="kin-chat-head">
               <Orb size={38} warmth={warmth} speaking={speaking} />
               <div className="kin-who">
-                <strong>KIN</strong>
+                <strong>{name}</strong>
                 <span>{status}</span>
               </div>
             </header>
-            <Chat sessionId={chatId} warmth={warmth} seed={seed} onSpeakingChange={setSpeaking}
+            <Chat sessionId={chatId} name={name} warmth={warmth} seed={seed} onSpeakingChange={setSpeaking}
               openError={chatError} onRetry={retryChat} />
           </section>
           <main className="kin-right">

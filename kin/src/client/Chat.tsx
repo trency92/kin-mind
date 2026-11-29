@@ -142,8 +142,8 @@ export function createChat(ctx: Context) {
     return { binding, failed, retry: () => { setFailed(undefined); setAttempt((now) => now + 1) } }
   }
 
-  return function Chat({ sessionId, warmth, seed, openError, onRetry, onSpeakingChange }: {
-    sessionId: string | undefined; warmth: number; seed?: Seed; openError?: string; onRetry?: () => void
+  return function Chat({ sessionId, name, warmth, seed, openError, onRetry, onSpeakingChange }: {
+    sessionId: string | undefined; name: string; warmth: number; seed?: Seed; openError?: string; onRetry?: () => void
     onSpeakingChange?: (speaking: boolean) => void
   }) {
     const { binding, failed, retry } = useBinding(sessionId)
@@ -315,7 +315,7 @@ export function createChat(ctx: Context) {
       if (!latestCommittedKin || latestCommittedKin.key === seenKinRef.current) return
       seenKinRef.current = latestCommittedKin.key
       if ((document.hidden || !document.hasFocus()) && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        const note = new Notification('KIN', { body: latestCommittedKin.text.slice(0, 140), tag: 'kin-chat' })
+        const note = new Notification(name, { body: latestCommittedKin.text.slice(0, 140), tag: 'kin-chat' })
         note.onclick = () => { window.focus(); note.close() }
       }
     }, [ready, sessionId, latestCommittedKin?.key])
@@ -534,7 +534,7 @@ function Composer({ running, drafts, waiting, picturesOnly, hearing, seed, onAtt
             onAttach([...(event.target.files ?? [])])
             event.target.value = ''
           }} />
-        <textarea ref={box} rows={1} value={text} placeholder="和 KIN 说点什么…" aria-label="给 KIN 的消息"
+        <textarea ref={box} rows={1} value={text} placeholder={`和 ${name} 说点什么…`} aria-label={`给 ${name} 的消息`}
           onChange={(event) => setText(event.target.value)} onKeyDown={onKeyDown}
           onPaste={(event) => onAttach([...event.clipboardData.files])} />
         {hearing ? <Mic onHeard={heard} onNotice={onNotice} /> : null}
