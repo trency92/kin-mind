@@ -79,8 +79,8 @@ interface EnergyAnswer {
 
 type EnergyForm = Record<EnergyField, string>
 
-/** 0.005 keeps 0.825 exact; 0.05 and 0.1 both reject it as a step mismatch. */
-const ENERGY_STEP = 0.005
+/** 0.05 is the coarsest step that still accepts 0.25 without a step mismatch. */
+const ENERGY_STEP = 0.05
 
 const ENERGY_FIELDS: { key: EnergyField; label: string; hint: string; min: number; max: number; step: number }[] = [
   { key: 'reply', label: '回你一句', hint: '每回一次用掉多少', min: 0.1, max: 10, step: ENERGY_STEP },
@@ -93,44 +93,36 @@ const ENERGY_FIELDS: { key: EnergyField; label: string; hint: string; min: numbe
   { key: 'rest_recovery_per_hour', label: '睡着了', hint: '睡着的时候，每小时回来多少', min: 0.1, max: 30, step: ENERGY_STEP },
 ]
 
-/** The original defaults every preset scales from. */
-const ENERGY_BASE = {
-  costs: { reply: 1.5, explore: 4, work: 6, contact: 2, play: 2 },
-  recovery: { recovery_per_hour: 1, settling_recovery_per_hour: 2, rest_recovery_per_hour: 8 },
-} as const
-
 // Round for display only: 1.5 × 0.55 must read 0.825, not 0.8250000000000001. Saves still send the raw number.
 const dialValue = (value: number) => String(Number(value.toFixed(3)))
 
-const presetValues = (costScale: number, recoveryScale: number): EnergyForm => ({
-  reply: dialValue(ENERGY_BASE.costs.reply * costScale),
-  explore: dialValue(ENERGY_BASE.costs.explore * costScale),
-  work: dialValue(ENERGY_BASE.costs.work * costScale),
-  contact: dialValue(ENERGY_BASE.costs.contact * costScale),
-  play: dialValue(ENERGY_BASE.costs.play * costScale),
-  recovery_per_hour: dialValue(ENERGY_BASE.recovery.recovery_per_hour * recoveryScale),
-  settling_recovery_per_hour: dialValue(ENERGY_BASE.recovery.settling_recovery_per_hour * recoveryScale),
-  rest_recovery_per_hour: dialValue(ENERGY_BASE.recovery.rest_recovery_per_hour * recoveryScale),
-})
-
 /**
- * Presets are percentages of ENERGY_BASE, kept here so the three tables are easy to retune.
- * 轻度 costs ×0.8 (−20%), recovery ×1.2 (+20%).
- * 中等 costs ×0.55 (−45%), recovery ×1.7 (+70%).
- * 耐熬 costs ×0.4 (−60%), recovery ×2 (+100%).
+ * 「重度使用」三档，顺序固定 reply / explore / work / contact / play / 恢复 / 静置 / 休息。
+ * 消耗按倍率拉开而不是挤小数点：轻度除 1.25、中等除 2、耐熬除 4；
+ * 「说话」单独压得更低（1.5 的 ÷1.5 / ÷2.5 / ÷6 = 1.0 / 0.6 / 0.25），因为聊天是主场、干活才该费。
+ * 满电 100 按耐熬每句 0.25 约 400 句，中等每句 0.6 约 166 句。
  */
 const ENERGY_PRESETS: { key: string; label: string; note: string; values: EnergyForm }[] = [
   {
     key: 'light', label: '轻度', note: '花得少，回得慢一点，安静的日子刚好',
-    values: presetValues(0.8, 1.2),
+    values: {
+      reply: '1', explore: '3.2', work: '4.8', contact: '1.6', play: '1.6',
+      recovery_per_hour: '1.5', settling_recovery_per_hour: '3', rest_recovery_per_hour: '12',
+    },
   },
   {
     key: 'medium', label: '中等', note: '花得省一些，回得更快，日常够用',
-    values: presetValues(0.55, 1.7),
+    values: {
+      reply: '0.6', explore: '2', work: '3', contact: '1', play: '1',
+      recovery_per_hour: '2', settling_recovery_per_hour: '4', rest_recovery_per_hour: '16',
+    },
   },
   {
     key: 'enduring', label: '耐熬', note: '花得最少，回得最快，忙起来也扛得住',
-    values: presetValues(0.4, 2),
+    values: {
+      reply: '0.25', explore: '1', work: '1.5', contact: '0.5', play: '0.5',
+      recovery_per_hour: '3', settling_recovery_per_hour: '6', rest_recovery_per_hour: '24',
+    },
   },
 ]
 

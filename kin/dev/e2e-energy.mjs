@@ -23,9 +23,9 @@ const dials = (values, recovery, settling, rest) => ({
   costs: values, recovery_per_hour: recovery, settling_recovery_per_hour: settling, rest_recovery_per_hour: rest,
 })
 // Keep these three tables in sync with ENERGY_PRESETS in src/client/Talk.tsx.
-const light = dials(costs(1.2, 3.2, 4.8, 1.6, 1.6), 1.2, 2.4, 9.6)
-const medium = dials(costs(0.825, 2.2, 3.3, 1.1, 1.1), 1.7, 3.4, 13.6)
-const enduring = dials(costs(0.6, 1.6, 2.4, 0.8, 0.8), 2, 4, 16)
+const light = dials(costs(1, 3.2, 4.8, 1.6, 1.6), 1.5, 3, 12)
+const medium = dials(costs(0.6, 2, 3, 1, 1), 2, 4, 16)
+const enduring = dials(costs(0.25, 1, 1.5, 0.5, 0.5), 3, 6, 24)
 const custom = dials(costs(1.1, 2.2, 4.4, 1.4, 1.4), 1.4, 2.8, 11.0)
 const presets = [{ label: '轻度', values: light }, { label: '中等', values: medium }, { label: '耐熬', values: enduring }]
 const sameDials = (energy, values) => Boolean(energy?.costs)

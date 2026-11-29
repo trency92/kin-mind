@@ -1,3 +1,9 @@
+## 2026-11-29 — Rebase the three energy presets on heavy use
+
+- Retune 轻度 / 中等 / 耐熬 to 1.0/3.2/4.8/1.6/1.6/1.5/3.0/12.0, 0.6/2.0/3.0/1.0/1.0/2.0/4.0/16.0 and 0.25/1.0/1.5/0.5/0.5/3.0/6.0/24.0 (reply / explore / work / contact / play / recovery / settling / rest).
+- Space consumption by multiplier instead of decimal points: 轻度 ÷1.25, 中等 ÷2, 耐熬 ÷4; 说话 drops further (1.5 ÷1.5 / ÷2.5 / ÷6 = 1.0 / 0.6 / 0.25) because chatting is the home ground and work should cost. A full 100 is about 400 replies on 耐熬 and 166 on 中等 — enough for the out-of-conversation-budget case.
+- Move the three tables to literal values in one place, use a 0.05 input step that still accommodates 0.25, and update the three preset assertions in `kin/dev/e2e-energy.mjs`.
+
 ## 2026-11-29 — Give energy eight dials on the settings page
 
 - Add `GET/POST /api/kin/energy`: read the five action costs, three recovery rates, `config_version` and her current energy; validate each dial on write (costs 0.1–10, recovery 0.1–30), write through `energy-configure` into `mind_energy_state` with `config_version` moving only on a real change, and return the resulting values.
