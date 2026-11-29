@@ -208,14 +208,23 @@ def test_a_failure_never_becomes_admission(system):
     assert {d["reason"] for d in row["dropped"]} == {"no_score"}
 
 
-def test_a_remote_embedding_role_is_never_asked_on_the_reply_path(system):
+def test_a_remote_embedding_role_is_asked_when_it_is_configured(system):
     mind, memory, source, service, sources, records = system
     mind.engine.settings("models", {"embedding": {"endpoint": "https://embeddings.example/v1", "model": "remote",
-                                                  "dimensions": 9}})
+                                                  "dimensions": len(VOCAB) + 1}})
     admission(memory, "on")
     packed = build(mind, automatic=True)
-    assert service.calls == 0 and recall_ids(packed, records) == set()
-    assert observations(mind)[-1]["reason"] == "embedding-not-local"
+    assert service.calls == 1 and recall_ids(packed, records) == {"planned", "lantern"}
+    assert observations(mind)[-1]["state"] == "scored"
+
+
+def test_a_missing_credential_file_is_not_configured(system):
+    mind, memory, *_ = system
+    mind.engine.settings("models", {"embedding": {"endpoint": "https://embeddings.example/v1", "model": "remote",
+                                                  "api_key_file": str(mind.engine.db.root / "missing.key")}})
+    admission(memory, "on")
+    build(mind, automatic=True)
+    assert observations(mind)[-1]["reason"] == "embedding-not-configured"
 
 
 def test_a_look_asks_for_no_embedding_and_keeps_nothing(system):
@@ -549,6 +558,45 @@ def test_two_stage_reranker_scores_and_gracefully_falls_back(system, monkeypatch
     assert recall_ids(fallback, records) == {"planned", "lantern"}
     row_fb = observations(mind)[-1]
     assert row_fb["timings"]["rerank_fallback"] == "rerank:ProviderError"
+
+
+def test_a_remote_reranker_is_named_by_the_role_and_takes_its_key_file(system, monkeypatch):
+    mind, memory, source, _, sources, records = system
+    seen = []
+
+    class RemoteTransport:
+        def __call__(self, *args, **kwargs):
+            parent = self
+
+            class Client:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def post(self, url, headers=None, json=None, **kwargs):
+                    if url.endswith("/rerank"):
+                        seen.append((url, headers.get("Authorization"), json["model"]))
+                        results = [{"index": i, "relevance_score": 0.91 if "cat" in doc else 0.15}
+                                   for i, doc in enumerate(json["documents"])]
+                        return httpx.Response(200, json={"results": results})
+                    return httpx.Response(200, json={"data": [{"index": i, "embedding": vector(t)}
+                                                              for i, t in enumerate(json["input"])]})
+
+            return Client()
+
+    monkeypatch.setattr(providers.httpx, "Client", RemoteTransport())
+    key_file = mind.engine.db.root / "remote.key"
+    key_file.write_text("synthetic-remote-key\n")
+    mind.engine.settings("models", {"embedding": {"endpoint": "https://api.example/v1", "model": "remote-embed",
+                                                  "dimensions": len(VOCAB) + 1,
+                                                  "api_key_file": str(key_file),
+                                                  "rerank_model": "remote-rerank"}})
+    admission(memory, "on", recall_reranker=True, recall_rerank_threshold=0.7)
+    packed = build(mind, automatic=True)
+    assert recall_ids(packed, records) == {"cat"}
+    assert seen == [("https://api.example/v1/rerank", "Bearer synthetic-remote-key", "remote-rerank")]
 
 
 def test_light_mode_uses_vector_index_for_semantic_recall(tmp_path, monkeypatch):

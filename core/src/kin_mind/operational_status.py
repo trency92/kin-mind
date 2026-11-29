@@ -221,7 +221,9 @@ def liveness(conn, scope, *, now=None):
             WAITING).fetchone()
         waiting_error = conn.execute(
             "SELECT error FROM jobs WHERE kind='embed' AND state='retry' AND error IS NOT NULL ORDER BY updated_at DESC LIMIT 1").fetchone()
-        unconfigured = conn.execute("SELECT COUNT(*) FROM jobs WHERE kind='embed' AND state='waiting_config'").fetchone()[0]
+        unconfigured = conn.execute(
+            "SELECT COUNT(*),MIN(created_at) FROM jobs WHERE kind='embed' AND state='waiting_config'"
+        ).fetchone()
         complete = conn.execute("SELECT MAX(updated_at) FROM jobs WHERE kind='embed' AND state='complete'").fetchone()[0]
         facts["embeddings"] = {
             "failed_total": len(failed), "failed_24h": len(recent), "failed_superseded_24h": len(day) - len(recent),
@@ -229,7 +231,8 @@ def liveness(conn, scope, *, now=None):
                              "error": (recent[0][0] or "")[:240]} if recent else None,
             "waiting": waiting, "oldest_waiting_hours": _hours(_seconds(oldest), now),
             "waiting_error": (waiting_error[0] or "")[:240] if waiting_error else None,
-            "waiting_config": unconfigured,
+            "waiting_config": unconfigured[0],
+            "oldest_waiting_config_hours": _hours(_seconds(unconfigured[1]), now),
             "last_complete_at": complete, "hours_since_last_complete": _hours(_seconds(complete), now),
         }
     if _table(conn, "mind_appraisals"):

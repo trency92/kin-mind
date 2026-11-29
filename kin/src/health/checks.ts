@@ -36,7 +36,10 @@ const laneName = (lane: string) => LANE_NAMES[lane] ?? lane
 
 /** The store's liveness facts (kin_mind.operational_status `liveness`), the parts read here. */
 interface Facts {
-  embeddings?: { failed_24h: number; last_failure: { error: string } | null; waiting: number; oldest_waiting_hours: number | null }
+  embeddings?: {
+    failed_24h: number; last_failure: { error: string } | null; waiting: number; oldest_waiting_hours: number | null
+    waiting_config?: number; oldest_waiting_config_hours?: number | null; hours_since_last_complete?: number | null
+  }
   quarantine?: {
     count: number; new_24h: number; recoverable: number; recoverable_new_24h: number
     hours_since_commit: number | null; reasons: Record<string, number>
@@ -238,10 +241,10 @@ function rounds(heartbeat: Heartbeat): Finding[] {
   return found
 }
 
-/** The store's own rules for work that does not move (the old host's OPS-02 limits). */
-function liveness({ embeddings, quarantine, contact_failures }: Facts, frozen: boolean): Finding[] {
+/** The store's own rules for work that does not move (the old host's OPS-02 limits). Exported for dev/e2e-embed-health.mjs. */
+export function liveness({ embeddings, quarantine, contact_failures }: Facts, frozen: boolean): Finding[] {
   const found: Finding[] = []
-  const embedTodo = '看看本地嵌入服务；没有它时她按字词回忆，聊天不受影响'
+  const embedTodo = '看看嵌入配置（地址、模型、密钥）和 core 的 vector 依赖；没有它时她按字词回忆，聊天不受影响'
   if (embeddings?.failed_24h) {
     found.push({
       key: 'embeddings-failed', level: 'warn', title: '有记忆没能向量化',
@@ -249,10 +252,26 @@ function liveness({ embeddings, quarantine, contact_failures }: Facts, frozen: b
     })
   }
   // Frozen, the memory worker rests and its jobs wait on purpose.
-  if (!frozen && embeddings?.waiting && (embeddings.oldest_waiting_hours ?? 0) >= 0.5) {
+  // Stalled is not "something waits": a worker that is still completing jobs is moving, however
+  // long its backlog. It is a backlog whose oldest piece has waited half an hour while no job
+  // completed in the last hour — or any job parked because its configuration or dependency is
+  // missing, which cannot clear by itself. The detail says both what waits and when the last
+  // success was, so a dead pipeline and a busy one read differently.
+  const waiting = embeddings?.waiting ?? 0
+  const unconfigured = embeddings?.waiting_config ?? 0
+  const oldestWaiting = embeddings?.oldest_waiting_hours ?? 0
+  const oldestConfig = embeddings?.oldest_waiting_config_hours ?? 0
+  const since = embeddings?.hours_since_last_complete
+  const moving = typeof since === 'number' && since < 1
+  if (!frozen && (waiting > 0 || unconfigured > 0) && Math.max(oldestWaiting, oldestConfig) >= 0.5 && (unconfigured > 0 || !moving)) {
+    const parts: string[] = []
+    if (waiting) parts.push(`${waiting} 条在等，最早的等了 ${oldestWaiting} 小时`)
+    if (unconfigured) parts.push(`${unconfigured} 条因缺配置或依赖没动${oldestConfig >= 0.5 ? `（最早 ${oldestConfig} 小时）` : ''}`)
+    parts.push(typeof since === 'number' ? `最近一次成功在 ${since} 小时前` : '还没有成功过')
+    if (embeddings?.failed_24h) parts.push(`24 小时失败 ${embeddings.failed_24h} 次`)
     found.push({
       key: 'embeddings-stalled', level: 'error', title: '记忆向量化卡住了',
-      detail: `${embeddings.waiting} 条在等，最早的等了 ${embeddings.oldest_waiting_hours} 小时`, todo: embedTodo,
+      detail: parts.join('；'), todo: embedTodo,
     })
   }
   if (quarantine?.count) {

@@ -2,13 +2,35 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import math
 import os
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import httpx
 
 from .models import ModelRole
+
+log = logging.getLogger("eventmem.providers")
+
+# An embedding endpoint rejects one input over the model's token window (bge-m3: 8192 tokens),
+# not the size of the batch: a whole 20k-character record went in as one input and every retry
+# got HTTP 400. Records are cut into windows that stay well inside the window, with an overlap
+# so a sentence on a boundary is still read in full; the windows of one record are pooled into
+# the single vector the vector table keeps for it.
+EMBED_CHUNK_CHARS = 4800
+EMBED_OVERLAP_CHARS = 400
+# A cap on what one very large record may cost: the tail past this is not embedded.
+EMBED_MAX_CHUNKS = 24
+# Conservative per-request batches: eight inputs, and no more than 16k characters of them.
+EMBED_BATCH = 8
+EMBED_BATCH_CHARS = 16000
+# A query is a short look, not a document: it is cut, never pooled window by window.
+EMBED_QUERY_CHARS = 1000
+# The smallest piece a rejected input is cut down to before the chunk is given up.
+EMBED_MIN_CHARS = 256
 
 
 class NotConfigured(Exception):
@@ -25,12 +47,102 @@ class ProviderError(RuntimeError):
     """Sanitized provider failure safe for durable job diagnostics."""
 
 
+class ProviderRejected(ProviderError):
+    """The endpoint refused this request's input (a 4xx such as an over-long embedding input).
+    Only this is retried piece by piece: a timeout or a dropped connection is the job's to
+    retry, and asking again here would multiply the paid calls."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+def chunk_text(text, size=None, overlap=None, limit=None):
+    """`(windows, cut_short)` for one record. Windows overlap so a sentence split by the cut is
+    still whole in one of them. A cut is made at a line break or Chinese sentence end when one
+    falls in the last fifth of the window, and at the window end otherwise. `cut_short` is true
+    when the record is longer than `limit` windows and its tail was left out."""
+    size = EMBED_CHUNK_CHARS if size is None else size
+    overlap = EMBED_OVERLAP_CHARS if overlap is None else overlap
+    limit = EMBED_MAX_CHUNKS if limit is None else limit
+    text = "" if text is None else str(text)
+    if len(text) <= size:
+        return [text], False
+    pieces = []
+    start = 0
+    while start < len(text) and len(pieces) < limit:
+        end = min(len(text), start + size)
+        if end < len(text):
+            floor = start + int(size * 0.8)
+            cut = max(
+                text.rfind("\n", floor, end),
+                text.rfind("。", floor, end),
+                text.rfind("！", floor, end),
+                text.rfind("？", floor, end),
+                text.rfind("；", floor, end),
+            )
+            if cut >= floor:
+                end = cut + 1
+        pieces.append(text[start:end])
+        if end >= len(text):
+            return pieces, False
+        start = max(start + 1, end - overlap)
+    return pieces, True
+
+
+def _batches(items):
+    """Inputs packed into conservative requests: at most EMBED_BATCH of them and
+    EMBED_BATCH_CHARS characters. One input longer than the character cap still travels alone."""
+    batch, chars = [], 0
+    for item in items:
+        length = len(item[2])
+        if batch and (len(batch) >= EMBED_BATCH or chars + length > EMBED_BATCH_CHARS):
+            yield batch
+            batch, chars = [], 0
+        batch.append(item)
+        chars += length
+    if batch:
+        yield batch
+
+
+def _pool(vectors, weights):
+    """One vector for one record from its windows: their weighted mean, normalized again.
+    A window that failed is simply not in the mean (its neighbours still carry the record)."""
+    if len(vectors) == 1:
+        return vectors[0]
+    dimensions = len(vectors[0])
+    total = sum(weights) or 1.0
+    pooled = [0.0] * dimensions
+    for vector, weight in zip(vectors, weights):
+        if len(vector) != dimensions:
+            raise ValueError("Embedding endpoint returned vectors of different sizes")
+        for index, value in enumerate(vector):
+            pooled[index] += value * weight
+    pooled = [value / total for value in pooled]
+    norm = math.sqrt(sum(value * value for value in pooled))
+    return [value / norm for value in pooled] if norm else pooled
+
+
 class ParseError(ValueError):
     """A reply came back and is not one JSON object. Only this is asked again in place."""
 
 
 # Compatibility for retired content-hash job answer reuse. Old rows are only purged.
 KEPT_PREFIX = "job-answer:"
+
+
+def credential(config):
+    """The bearer a role's endpoint expects: its credential file when it names one (read on
+    every request, so a rotated key needs no restart), else its environment variable."""
+    if config.api_key_file:
+        try:
+            key = Path(config.api_key_file).read_text(encoding="utf-8").strip()
+        except OSError:
+            raise NotConfigured("Read credential file for role") from None
+        if not key:
+            raise NotConfigured("Credential file for role is empty")
+        return key
+    return os.environ[config.api_key_env] if config.api_key_env else None
 
 
 @contextmanager
@@ -112,6 +224,8 @@ class Providers:
             role = role.model_copy(update={"timeout_seconds": seconds})
         if role.api_key_env and not os.environ.get(role.api_key_env):
             raise NotConfigured(f"Set environment variable for role: {name}")
+        if role.api_key_file and not Path(role.api_key_file).is_file():
+            raise NotConfigured(f"Set credential file for role: {name}")
         return role
 
     def thinks(self, name, config):
@@ -138,15 +252,12 @@ class Providers:
                 json_["messages"] = [{**m, "content": project_prompt("provider/" + role, m["content"], self.engine.db.root)}
                     if m.get("role") == "system" and isinstance(m.get("content"), str) else m for m in json_["messages"]]
         config = self.role(role)
-        headers = (
-            {"Authorization": "Bearer " + os.environ[config.api_key_env]}
-            if config.api_key_env
-            else {}
-        )
+        key = credential(config)
+        headers = {"Authorization": "Bearer " + key} if key else {}
         if config.protocol == "anthropic":
             headers = {"anthropic-version": "2023-06-01"}
-            if config.api_key_env:
-                headers["x-api-key"] = os.environ[config.api_key_env]
+            if key:
+                headers["x-api-key"] = key
         local = config.local_embedding
         if local:
             if role != "embedding" or route not in {"embeddings", "rerank"}:
@@ -174,7 +285,11 @@ class Providers:
                 self.engine.db.metric("model_usage_unknown", 1, {"role": role, "model": config.model,
                                                                  "outcome": outcome, "usage_status": "unknown"})
             self.engine.db.metric("model_ms", (time.perf_counter() - start) * 1000, {"role": role})
-        for attempt in range(2 if local else 1):
+        # An embedding is idempotent and is paid for by the recall that needs it: one retry is
+        # allowed for the local service and for a remote embedding role. Other remote model
+        # requests are never replayed here; their jobs retry with their own backoff.
+        attempts = 2 if (local or role == "embedding") else 1
+        for attempt in range(attempts):
             try:
                 # Jobs mark themselves background; anything else reaching a model here is a recall somebody waits for.
                 with (model_slot(self, role, default="foreground") if has_shared_slots and self.thinks(role, config) else nullcontext()), httpx.Client(
@@ -194,9 +309,15 @@ class Providers:
                         # The credential file changed since it was read: read it again, once.
                         headers = {"Authorization": "Bearer " + token(self.engine.db.root)}
                         continue
+                    if not local and attempt == 0 and response.status_code in {429, 500, 502, 503, 504}:
+                        time.sleep(.5)
+                        continue
                     unknown_usage("http-" + str(response.status_code))
-                    raise ProviderError(
+                    detail = (response.text or "").strip().replace("\n", " ")[:300]
+                    raise ProviderRejected(
                         f"Model role {role} returned HTTP {response.status_code}"
+                        + (f": {detail}" if detail else ""),
+                        response.status_code,
                     )
                 result = response.json()
                 break
@@ -204,6 +325,10 @@ class Providers:
                 unknown_usage("timeout")
                 raise
             except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                if not local and role == "embedding" and not attempt:
+                    # A remote embedding is idempotent too: one retry for a dropped connection.
+                    time.sleep(.5)
+                    continue
                 if not local or attempt:
                     unknown_usage("network-error")
                     raise
@@ -340,12 +465,7 @@ class Providers:
         )
         return json_object(response["choices"][0]["message"]["content"])
 
-    def embed(self, texts, role="embedding", *, input_type=None):
-        config = self.role(role)
-        if config.protocol != "openai":
-            raise NotConfigured(
-                "Embedding requires an OpenAI-compatible embeddings endpoint"
-            )
+    def _embed_request(self, role, config, texts, input_type):
         payload = {"model": config.model, "input": texts}
         if config.dimensions:
             payload["dimensions"] = config.dimensions
@@ -357,15 +477,134 @@ class Providers:
         ]
         if len(vectors) != len(texts):
             raise ValueError("Embedding endpoint returned an incomplete batch")
+        return vectors
+
+    def _embed_one(self, role, config, text, input_type):
+        """One input, cut down while the endpoint says it is too long. Returns the vector and
+        whether it had to be cut."""
+        shortened = False
+        last = None
+        for _ in range(4):
+            try:
+                return self._embed_request(role, config, [text], input_type)[0], shortened
+            except ProviderRejected as exc:
+                last = exc
+                if len(text) <= EMBED_MIN_CHARS:
+                    raise
+                text = text[: max(EMBED_MIN_CHARS, len(text) // 2)]
+                shortened = True
+        raise last
+
+    def embed(self, texts, role="embedding", *, input_type=None):
+        config = self.role(role)
+        if config.protocol != "openai":
+            raise NotConfigured(
+                "Embedding requires an OpenAI-compatible embeddings endpoint"
+            )
+        texts = ["" if text is None else str(text) for text in texts]
+        if not texts:
+            raise ValueError("No embedding input")
+
+        # One record's windows are separate inputs to the endpoint, but one row in the vector
+        # table: they are pooled below. A query is cut, not pooled: it is a look, not a document.
+        items, lengths, cut = [], {}, 0
+        for position, text in enumerate(texts):
+            if input_type == "query":
+                pieces = [text[:EMBED_QUERY_CHARS]]
+                cut += int(len(text) > EMBED_QUERY_CHARS)
+            else:
+                pieces, short = chunk_text(text)
+                cut += int(short)
+            for window, piece in enumerate(pieces):
+                items.append((position, window, piece))
+                lengths[(position, window)] = len(piece)
+
+        vectors, failed, split = {}, 0, 0
+        for batch in _batches(items):
+            try:
+                answer = self._embed_request(
+                    role, config, [item[2] for item in batch], input_type
+                )
+            except ProviderRejected as exc:
+                # One bad input must not lose the rest of the record. The batch is asked again
+                # one input at a time; only the window that is still refused is left out.
+                split += 1
+                log.warning(
+                    "embedding batch of %d rejected (%s); retrying one by one",
+                    len(batch),
+                    exc,
+                )
+                for item in batch:
+                    try:
+                        vector, shortened = self._embed_one(
+                            role, config, item[2], input_type
+                        )
+                    except ProviderRejected as item_exc:
+                        failed += 1
+                        log.warning(
+                            "embedding window of %d chars skipped: %s",
+                            len(item[2]),
+                            item_exc,
+                        )
+                        self.engine.db.metric(
+                            "embedding_chunk_failed",
+                            1,
+                            {
+                                "role": role,
+                                "model": config.model,
+                                "chars": len(item[2]),
+                            },
+                        )
+                        continue
+                    if shortened:
+                        cut += 1
+                        self.engine.db.metric(
+                            "embedding_truncated",
+                            1,
+                            {
+                                "role": role,
+                                "model": config.model,
+                                "chars": len(item[2]),
+                            },
+                        )
+                    vectors[(item[0], item[1])] = vector
+            else:
+                for item, vector in zip(batch, answer):
+                    vectors[(item[0], item[1])] = vector
+
+        if split:
+            self.engine.db.metric(
+                "embedding_batch_split", split, {"role": role, "model": config.model}
+            )
+        if cut:
+            self.engine.db.metric(
+                "embedding_inputs_cut", cut, {"role": role, "model": config.model}
+            )
+
+        pooled = []
+        for position in range(len(texts)):
+            windows = [window for (owner, window) in lengths if owner == position]
+            found = [
+                (vectors[(position, window)], lengths[(position, window)])
+                for window in windows
+                if (position, window) in vectors
+            ]
+            if not found:
+                raise ProviderError(
+                    f"Embedding failed for all {len(windows)} window(s); {failed} refused by the endpoint"
+                )
+            pooled.append(
+                _pool([vector for vector, _ in found], [weight for _, weight in found])
+            )
         from .vectors import VectorIndex
 
         index = VectorIndex.register(
             self.engine,
             config.model,
-            config.dimensions or len(vectors[0]),
+            config.dimensions or len(pooled[0]),
             config.preprocessing,
         )
-        return vectors, index
+        return pooled, index
 
     def visual_embed(self, *, image=None, text=None):
         """Jina-compatible multimodal /embeddings schema (single-vector output)."""

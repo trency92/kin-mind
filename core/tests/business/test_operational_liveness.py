@@ -48,6 +48,11 @@ def store(tmp_path):
                                                            iso(hours=50 - i), at))
         conn.execute("INSERT INTO jobs(id,kind,unique_key,payload,state,attempts,max_attempts,available,error,created_at,updated_at) "
                      "VALUES('job_x','extract','extract:x','{}','failed',5,5,0,'ValueError',?,?)", (iso(hours=1), iso(hours=1)))
+        # Parked because the vector extra was never installed: not an attempt, no older job, but
+        # the queue cannot move until someone acts, so its age is told apart from ordinary waiting.
+        conn.execute("INSERT INTO jobs(id,kind,unique_key,payload,state,attempts,max_attempts,available,error,created_at,updated_at) "
+                     "VALUES('job_cfg','embed','embed:cfg','{}','waiting_config',0,5,0,'ModuleNotFoundError',?,?)",
+                     (iso(hours=60), iso(hours=60)))
         for i, (hours, started) in enumerate([(238, iso(hours=238)), (30, iso(hours=30)), (2, iso(hours=2))]):
             conn.execute("INSERT INTO mind_appraisals(id,scope,state,available,data) VALUES(?,?,?,?,?)",
                          (f"app_{i}", scope.key(), "needs-repair", NOW.timestamp() - hours * 3600,
@@ -76,6 +81,7 @@ def test_the_store_says_whether_the_work_is_moving_through_a_connection_that_can
     assert embeddings["last_failure"]["error"] == "Local embedding service exited during startup (exit 1)"
     assert (embeddings["waiting"], embeddings["oldest_waiting_hours"]) == (2, 47.0)
     assert embeddings["waiting_error"] == "Local embedding service did not become ready within 30 s"
+    assert (embeddings["waiting_config"], embeddings["oldest_waiting_config_hours"]) == (1, 60.0)
     assert embeddings["hours_since_last_complete"] == 26.0
     assert facts["quarantine"] == {"count": 3, "oldest_hours": 238.0, "newest_hours": 2.0, "new_24h": 1,
                                    "reasons": {"compression-passes-exhausted:13": 3},

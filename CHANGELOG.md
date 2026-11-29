@@ -1,9 +1,29 @@
+## 2026-11-29 — Embed a record in windows the model accepts, and report a parked queue
+
+- Cut a record longer than the embedding window into overlapping 4,800-character windows (sentence-end preferred, 24-window cap), send at most eight inputs / 16k characters per request, and pool a record's window vectors into its single vector-table row so `merge_insert`/purge keep working per record.
+- When the endpoint refuses a batch, retry its inputs one at a time; a still-refused window is skipped and counted (`embedding_chunk_failed`, `embedding_truncated`, `embedding_batch_split`, `embedding_inputs_cut`) while the rest of the record still gets a vector. A query is cut to 1,000 characters, never pooled. Provider HTTP errors keep the endpoint's response text in the job error, and a remote embedding gets one retry on 429/5xx or a dropped connection.
+- Count `waiting_config` embed jobs and their age in `operational_status.liveness`; `embeddings-stalled` now errors on a backlog older than half an hour only when no job completed in the last hour, or when jobs are parked on missing configuration/dependencies, and its detail names the backlog, the parked count, the last success and the 24-hour failures.
+- Lower the recall-admission embedding batch from 16 to 8, add `core/tests/business/test_embedding_windows.py` and `kin/dev/e2e-embed-health.mjs`, and install the `vector` extra (`lancedb`, `numpy`, `pyarrow`) in the core venv.
+
 ## 2026-11-29 — Deliver replies through a `kin_reply` tool call with text-envelope fallback
 
 - Offer a `kin_reply` tool (`private_note`, `action`, `bubbles`) on reply turns; a valid tool call wins over simultaneous text, is validated with the same strict budget/schema checks, and is removed from projected output so it cannot surface as a tool result.
 - Keep the existing text-envelope parser and bounded repair as the fallback when no tool call arrives; two `kin_reply` calls reject before exposing anything, and `action=silent` still saves the note without sending.
 - Probe provider tool support on the first rejection: retry once without `kin_reply` (keeping caller tools), then once as plain text with no tool definitions; `KIN_REPLY_TOOL=0` disables the tool from the start. Cover the tool, text-precedence, duplicate-call, single- and all-tools fallback paths in `kin/dev/e2e-reply-output.mjs`.
 - Add the optional `hy4-flash-free` OpenCode Go entry (1M context, 65k output, `reasoning` wire field, zero cost) in the DSH profile and cover its `x-opencode-session` route in `kin/dev/e2e-models.mjs`.
+
+## 2026-11-28 — Let recall admission use a remote OpenAI-compatible embedding and reranker
+
+- Allow `recall_admission` to embed and rerank through a remote `embedding` role (`local_embedding: false`): the reply-path gates no longer refuse a non-local role, query/document instructions stay a local-service contract, and a remote reranker names its model with the new `ModelRole.rerank_model`.
+- Add `ModelRole.api_key_file` and read the bearer from that file on every request (validated when the role resolves), so a rotatable key file can hold the credential instead of a process environment variable.
+- Retry a remote embedding once on 429/5xx and dropped connections (idempotent, still bounded by the recall deadline); other remote roles keep their single attempt and job-level backoff.
+- Cover a configured remote role being asked, a missing credential file and a remote reranker model/key file in `core/tests/business/test_recall_admission.py`.
+
+## 2026-11-28 — Recover a unique reply envelope from fences, narration and split text blocks
+
+- Parse a reply envelope strictly first, then accept exactly one distinct schema-valid envelope recovered from a single code fence, a balanced `{...}` object, or one of multiple text blocks; two different valid envelopes still reject as `INVALID_REPLY_ENVELOPE`.
+- Log a body-free failure shape (syntax category and position when V8 provides it, text length, first/last character, text block count and candidate count) through the existing `kin` plugin log in `kin/src/reply-output.ts` and `kin/src/models.ts`.
+- Keep all field, bubble and `action` checks unchanged; add regression cases for fenced/narrated/split-block recovery, multi-block ambiguity and shape-only logging in `kin/dev/e2e-reply-output.mjs`.
 
 ## 2026-11-20 — Fast read projections, background task handoff, idle compaction, DeepSeek voice, and desktop UI upgrade
 

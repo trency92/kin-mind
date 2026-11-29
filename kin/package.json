@@ -40,7 +40,8 @@
     "e2e:world": "node dev/e2e-world.mjs",
     "e2e:memory": "node dev/e2e-memory.mjs",
     "e2e:all": "node build.mjs && node dev/e2e-all.mjs",
-    "dev": "node dev/serve.mjs"
+    "dev": "node dev/serve.mjs",
+    "e2e:embed-health": "node dev/e2e-embed-health.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",

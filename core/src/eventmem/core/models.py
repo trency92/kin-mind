@@ -283,6 +283,11 @@ class ModelRole(Model):
     model: str
     protocol: Literal["openai", "anthropic"] = "openai"
     api_key_env: str | None = None
+    # A file names the key directly, so a rotation needs no environment or restart. Only the
+    # embedding role reads `rerank_model`: a remote reranker is a second model name on the
+    # same endpoint, not a second role.
+    api_key_file: str | None = None
+    rerank_model: str | None = None
     timeout_seconds: float = Field(default=60, gt=0, le=600)
     dimensions: int | None = Field(default=None, ge=1, le=8192)
     preprocessing: str = "text-v1"

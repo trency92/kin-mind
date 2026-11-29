@@ -66,8 +66,9 @@ OBSERVATIONS_KEPT = 500
 SCORE_TOKENS = 200
 SCORE_CHARS = 600
 QUERY_CHARS = 1000
-# The embedding service takes 1-16 texts a request.
-BATCH = 16
+# The embedding service takes 1-16 texts a request; ask for half of that, so one refused or
+# slow batch never holds a whole recall's vectors.
+BATCH = 8
 # Item vectors kept per scope, newest first: about 4 KB each.
 VECTORS_KEPT = 4000
 # Reason codes an observation names a drop by.
@@ -185,8 +186,9 @@ def _cosine(left, right):
 
 
 def embed(engine, scope, entries, deadline):
-    """Vectors of `(item_id, text)` from the bounded local embedding service.
-    No content-hash cache is read or written; legacy vector rows remain erasable by item id.
+    """Vectors of `(item_id, text)` from the configured embedding role: the local service, or
+    the OpenAI-compatible provider its endpoint names. No content-hash cache is read or
+    written; legacy vector rows remain erasable by item id.
     """
     from eventmem.core.db import recording
     from eventmem.core.providers import NotConfigured, Providers
@@ -200,8 +202,6 @@ def embed(engine, scope, entries, deadline):
         config = Providers(engine).role("embedding")
     except NotConfigured:
         raise Unavailable("embedding-not-configured") from None
-    if not config.local_embedding:
-        raise Unavailable("embedding-not-local")
     out = [None] * len(entries)
     missing = list(range(len(entries)))
     for start in range(0, len(missing), BATCH):
@@ -213,7 +213,9 @@ def embed(engine, scope, entries, deadline):
         def call(page=page, remaining=remaining):
             types = ["query" if entries[i][0] in (None, "query") else "document" for i in page]
             payload = {"model": config.model, "input": [entries[i][1] for i in page]}
-            if "query" in types:
+            # Query/document instructions are the local service's contract; a remote
+            # OpenAI-compatible embedding takes the plain input it documents.
+            if config.local_embedding and "query" in types:
                 payload["input_types"] = types
             if config.dimensions:
                 payload["dimensions"] = config.dimensions
@@ -249,7 +251,8 @@ def _active_vector_index(engine, config):
 
 
 def embed_query(engine, scope, query, deadline):
-    """Query vector paired with a populated local vector index, or None if no local index has rows."""
+    """Query vector paired with a populated vector index of the role's model, or None if no
+    built index has rows for it."""
     from eventmem.core.db import recording
     from eventmem.core.providers import NotConfigured, Providers
 
@@ -259,8 +262,6 @@ def embed_query(engine, scope, query, deadline):
         config = Providers(engine).role("embedding")
     except NotConfigured:
         return None
-    if not config.local_embedding:
-        return None
     index_id = _active_vector_index(engine, config)
     if not index_id:
         return None
@@ -269,7 +270,8 @@ def embed_query(engine, scope, query, deadline):
 
 
 def rerank(engine, query, documents, deadline):
-    """Cross-encoder relevance probabilities from the local reranker endpoint."""
+    """Cross-encoder relevance probabilities: the local service's reranker, or the remote model
+    the embedding role names in `rerank_model`."""
     from eventmem.core.db import recording
     from eventmem.core.local_embedding import RERANKER_MODEL
     from eventmem.core.providers import NotConfigured, Providers
@@ -282,8 +284,12 @@ def rerank(engine, query, documents, deadline):
         config = Providers(engine).role("embedding")
     except NotConfigured:
         raise Unavailable("reranker-not-configured") from None
-    if not config.local_embedding:
-        raise Unavailable("reranker-not-local")
+    if config.local_embedding:
+        model = RERANKER_MODEL
+    elif config.rerank_model:
+        model = config.rerank_model
+    else:
+        raise Unavailable("reranker-not-configured")
     remaining = deadline - time.monotonic()
     if remaining <= .05:
         raise Unavailable("deadline")
@@ -292,7 +298,7 @@ def rerank(engine, query, documents, deadline):
         return Providers(engine, timeout=remaining).request(
             "embedding",
             "rerank",
-            json_={"model": RERANKER_MODEL, "query": query[:QUERY_CHARS], "documents": documents},
+            json_={"model": model, "query": query[:QUERY_CHARS], "documents": documents},
         )
 
     try:
@@ -300,7 +306,10 @@ def rerank(engine, query, documents, deadline):
     except TimeoutError as error:
         raise Unavailable("capacity" if "capacity" in str(error) else "deadline") from None
     except Exception as error:  # noqa: BLE001 - a code, never the provider's body
-        raise Unavailable("rerank:" + type(error).__name__) from None
+        from eventmem.core.providers import ProviderError
+        # A refusal is still a provider failure in the observation's code: keep that name.
+        name = "ProviderError" if isinstance(error, ProviderError) else type(error).__name__
+        raise Unavailable("rerank:" + name) from None
     rows = sorted(response.get("results") or [], key=lambda r: r.get("index", 0))
     if len(rows) != len(documents):
         raise Unavailable("rerank-incomplete")
