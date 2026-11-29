@@ -137,6 +137,28 @@ try {
       assert.equal(out.length, 0)
     }
   })
+  await check('a reply whose only bubble is tool-call markup becomes silent', async () => {
+    const result = await collect([...text(envelope('壳子不算话。', ['</｜DSML｜ invoke>\n</｜DSML｜ calls>'])), stop])
+    assert.equal(result.empty, true); assert.equal(result.blocks.length, 0)
+    assert.equal(result.notes.length, 1); assert.equal(result.notes[0][1], '')
+    assert.ok(!JSON.stringify(result.output).includes('DSML'))
+  })
+  await check('stray tool markup is removed from mixed prose and the prose survives', async () => {
+    const body = '这句要留着。\n<｜DSML｜ parameter name="text" string="true">\n</｜ DSML ｜ invoke >\n<|DSML|calls>\n这句也要留着。'
+    const result = await collect([...text(envelope('札记。', [body])), stop])
+    assert.equal(result.blocks[0].text, '这句要留着。\n这句也要留着。')
+    assert.equal(result.notes.length, 1); assert.equal(result.notes[0][1], '这句要留着。\n这句也要留着。')
+    assert.ok(!JSON.stringify(result.output).includes('DSML'))
+  })
+  await check('a bubble stripped to nothing is silent and never degrades to plain text', async () => {
+    const diagnostics = []
+    const result = await collect([...text(envelope('札记还在。', ['<｜DSML｜ invoke>'])), stop],
+      { plainTextFallback: true, fallbackAttempt: 2, diagnose: line => diagnostics.push(line) })
+    assert.equal(result.empty, true); assert.equal(result.blocks.length, 0)
+    assert.equal(result.notes.length, 1); assert.equal(result.notes[0][1], '')
+    assert.ok(diagnostics.some(line => /tool markup/.test(line)))
+    assert.ok(!diagnostics.some(line => /plain text/.test(line)))
+  })
   await check('one same-route repair sends validation feedback, keeps completed tools and never replays rejected calls', async () => {
     const requests = [], notes = []
     const completed = { role: 'tool', toolCallId: 'already-done', name: 'lookup', content: [{ type: 'text', text: 'Synthetic prior result' }] }

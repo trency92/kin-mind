@@ -102,6 +102,37 @@ const isThinkingText = (text: string): boolean => /^\s*(?:thinking(?:\s+process)
 /** Only prose with no envelope trace or JSON braces may be sent as its own bubble after the retries are spent. */
 const fallbackableText = (text: string): boolean => Boolean(text.trim()) && !hasEnvelopeField(text) && !/[{}]/.test(text)
 
+/** Provider tool-call shell tags that occasionally leak into public text; full/half-width bars and stray spaces included. */
+const TOOL_MARKUP = /<[ \t]*\/?[ \t]*[｜|][ \t]*DSML[ \t]*[｜|][ \t]*(?:invoke|calls|parameter)\b[^<>\r\n]*>/gi
+
+/** Remove tool-call shell fragments from bubble text; an all-markup reply is silent, never degraded prose. */
+const stripToolMarkup = (envelope: ReplyEnvelope, diagnose?: (message: string) => void): ReplyEnvelope => {
+  let stripped = 0, length = 0
+  const bubbles: { text: string }[] = []
+  for (const bubble of envelope.bubbles) {
+    length += bubble.text.length
+    const kept: string[] = []
+    for (const line of bubble.text.split('\n')) {
+      let removed = 0
+      const clean = line.replace(TOOL_MARKUP, () => { removed++; return '' })
+      stripped += removed
+      // A line holding nothing but markup disappears with its newline; prose beside a marker stays.
+      if (removed && !clean.trim()) continue
+      kept.push(clean)
+    }
+    const text = kept.join('\n').trim()
+    if (text) bubbles.push({ text })
+  }
+  if (!stripped) return envelope
+  logReplyFailure({
+    event: 'tool-markup-stripped', length, stripped,
+    bubbles: envelope.bubbles.length, remaining: bubbles.length,
+  })
+  diagnose?.('reply: stripped tool markup (stripped=' + stripped + ' length=' + length
+    + ' bubbles=' + envelope.bubbles.length + ' remaining=' + bubbles.length + ')')
+  return bubbles.length ? { ...envelope, bubbles } : { ...envelope, action: 'silent', bubbles: [] }
+}
+
 /** Keep the rejected text in memory for the caller's fallback decision, but never in logs or feedback. */
 const attachReplyText = (error: unknown, text: string): never => {
   if ((error as { code?: string }).code === 'INVALID_REPLY_ENVELOPE') {
@@ -332,6 +363,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   } else {
     envelope = calls.length ? undefined : invalid('缺少回复封套', { category: 'missing-envelope', blocks: textBlocks.length, finish: terminal.reason.kind })
   }
+  if (envelope) envelope = stripToolMarkup(envelope, options.diagnose)
   const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
   if (envelope?.private_note.trim()) {
     try { await options.save(envelope.private_note, publicText) }

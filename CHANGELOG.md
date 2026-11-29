@@ -1,3 +1,9 @@
+## 2026-11-29 — Strip stray tool-call markup from reply text
+
+- Remove leaked `<｜DSML｜ invoke>` / `calls` / `parameter` shell fragments from every bubble before projection; full/half-width bars, stray spaces and marker-only lines are handled, while prose beside a marker stays.
+- Drop a bubble that is only markup; if no bubble remains, treat the reply as silent instead of the plain-text fallback, and log `event=tool-markup-stripped` with length and count only.
+- Cover whole-shell silence, inline-marker prose, and the no-fallback path in `kin/dev/e2e-reply-output.mjs`.
+
 ## 2026-11-29 — Rebase the three energy presets on heavy use
 
 - Retune 轻度 / 中等 / 耐熬 to 1.0/3.2/4.8/1.6/1.6/1.5/3.0/12.0, 0.6/2.0/3.0/1.0/1.0/2.0/4.0/16.0 and 0.25/1.0/1.5/0.5/0.5/3.0/6.0/24.0 (reply / explore / work / contact / play / recovery / settling / rest).
