@@ -22,8 +22,17 @@ const costs = (reply, explore, work, contact, play) => ({ reply, explore, work, 
 const dials = (values, recovery, settling, rest) => ({
   costs: values, recovery_per_hour: recovery, settling_recovery_per_hour: settling, rest_recovery_per_hour: rest,
 })
-const medium = dials(costs(0.975, 2.6, 3.9, 1.3, 1.3), 1.5, 3.0, 12.0)
+// Keep these three tables in sync with ENERGY_PRESETS in src/client/Talk.tsx.
+const light = dials(costs(1.2, 3.2, 4.8, 1.6, 1.6), 1.2, 2.4, 9.6)
+const medium = dials(costs(0.825, 2.2, 3.3, 1.1, 1.1), 1.7, 3.4, 13.6)
+const enduring = dials(costs(0.6, 1.6, 2.4, 0.8, 0.8), 2, 4, 16)
 const custom = dials(costs(1.1, 2.2, 4.4, 1.4, 1.4), 1.4, 2.8, 11.0)
+const presets = [{ label: '轻度', values: light }, { label: '中等', values: medium }, { label: '耐熬', values: enduring }]
+const sameDials = (energy, values) => Boolean(energy?.costs)
+  && ['reply', 'explore', 'work', 'contact', 'play'].every((key) => energy.costs[key] === values.costs[key])
+  && energy.recovery_per_hour === values.recovery_per_hour
+  && energy.settling_recovery_per_hour === values.settling_recovery_per_hour
+  && energy.rest_recovery_per_hour === values.rest_recovery_per_hour
 
 try {
   // A fresh mind has never configured energy: the page must still get the eight defaults and a zero version.
@@ -49,15 +58,25 @@ try {
   const again = await page('energy', custom)
   check('saving the same values does not bump the version', again.status === 200 && again.body.energy.config_version === 1, `v${again.body.energy.config_version}`)
 
-  const preset = await page('energy', medium)
-  check('the 中等 preset values are accepted', preset.status === 200 && preset.body.energy.config_version === 2
-    && preset.body.energy.costs.reply === 0.975 && preset.body.energy.rest_recovery_per_hour === 12, `v${preset.body.energy.config_version}`)
+  // Every preset must come back exactly as its table says, and the next read must see the same live values.
+  let version = 1
+  for (const preset of presets) {
+    version += 1
+    const savedPreset = await page('energy', preset.values)
+    check(`${preset.label} preset values are correct`, savedPreset.status === 200
+      && sameDials(savedPreset.body.energy, preset.values) && savedPreset.body.energy.config_version === version,
+      `v${savedPreset.body.energy?.config_version}, ${JSON.stringify(savedPreset.body.energy?.costs)}`)
+    const rereadPreset = await page('energy')
+    check(`${preset.label} preset writes exactly its values`, rereadPreset.status === 200
+      && sameDials(rereadPreset.body.energy, preset.values),
+      `v${rereadPreset.body.energy?.config_version}, ${JSON.stringify(rereadPreset.body.energy?.costs)}`)
+  }
 
   // The existing 「会累」 switch and these dials share the same live state; turning it on keeps the saved numbers.
   const enabled = await page('talk/choices', { energy: true })
   const live = await page('energy')
   check('「会累」 turns on without losing the saved dials', enabled.status === 200 && live.body.energy.enabled === true
-    && live.body.energy.costs.reply === 0.975 && live.body.energy.config_version === 3,
+    && sameDials(live.body.energy, enduring) && live.body.energy.config_version === 5,
     `v${live.body.energy.config_version}`)
 
   const bad = [
@@ -75,11 +94,11 @@ try {
     check(`refuses ${name}`, refused.status === 500 && String(refused.body.error).includes(text), `${refused.status} ${refused.body.error ?? ''}`)
   }
   const still = await page('energy')
-  check('a refused save leaves the live state alone', still.body.energy.config_version === 3
-    && still.body.energy.costs.reply === 0.975, `v${still.body.energy.config_version}`)
+  check('a refused save leaves the live state alone', still.body.energy.config_version === 5
+    && sameDials(still.body.energy, enduring), `v${still.body.energy.config_version}`)
 
   const edges = await page('energy', dials(costs(0.1, 10, 0.1, 10, 0.1), 0.1, 30, 0.1))
-  check('the range edges are accepted', edges.status === 200 && edges.body.energy.config_version === 4, `v${edges.body.energy.config_version}`)
+  check('the range edges are accepted', edges.status === 200 && edges.body.energy.config_version === 6, `v${edges.body.energy.config_version}`)
 } finally {
   dsh.kill('SIGTERM')
   await Promise.race([new Promise((done) => dsh.once('exit', done)), new Promise((done) => setTimeout(done, 5000))])

@@ -30,7 +30,6 @@ function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
     api('api/kin/talk/choices', key === 'reply' ? { replyChoice: value ? 'autonomous' : 'always' } : { energy: value })
       .then(onSaved, () => setState(state))
   }
-  const energy = data.energy.enabled && typeof data.energy.value === 'number' ? data.energy.value : undefined
   return (
     <section className="kin-card">
       <h3 className="kin-card-title">她自己拿主意</h3>
@@ -47,7 +46,7 @@ function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
       </div>
       <div className="kin-switch-row">
         <div>
-          <p>会累{energy !== undefined ? <span className="kin-energy"><b className="kin-numeral">{Math.round(energy)}</b> 精力</span> : null}</p>
+          <p>会累</p>
           <span className="kin-dim">聊得多、做得多会累，歇一歇会回来；累的时候说话不太一样，也可能晚点再回你</span>
         </div>
         <button type="button" role="switch" aria-checked={state.energy} aria-label="会累" className="kin-switch" onClick={() => flip('energy')} />
@@ -80,50 +79,70 @@ interface EnergyAnswer {
 
 type EnergyForm = Record<EnergyField, string>
 
+/** 0.005 keeps 0.825 exact; 0.05 and 0.1 both reject it as a step mismatch. */
+const ENERGY_STEP = 0.005
+
 const ENERGY_FIELDS: { key: EnergyField; label: string; hint: string; min: number; max: number; step: number }[] = [
-  { key: 'reply', label: '回你一句', hint: '每回一次用掉多少', min: 0.1, max: 10, step: 0.005 },
-  { key: 'explore', label: '出去看看', hint: '探索一次用掉多少', min: 0.1, max: 10, step: 0.005 },
-  { key: 'work', label: '动手做事', hint: '做一件事用掉多少', min: 0.1, max: 10, step: 0.005 },
-  { key: 'contact', label: '主动找你说话', hint: '开口一次用掉多少', min: 0.1, max: 10, step: 0.005 },
-  { key: 'play', label: '自己玩一会儿', hint: '玩一次用掉多少', min: 0.1, max: 10, step: 0.005 },
-  { key: 'recovery_per_hour', label: '平常恢复', hint: '醒着的时候，每小时回来多少', min: 0.1, max: 30, step: 0.1 },
-  { key: 'settling_recovery_per_hour', label: '忙完缓一缓', hint: '刚忙完，每小时回来多少', min: 0.1, max: 30, step: 0.1 },
-  { key: 'rest_recovery_per_hour', label: '睡着了', hint: '睡着的时候，每小时回来多少', min: 0.1, max: 30, step: 0.1 },
+  { key: 'reply', label: '回你一句', hint: '每回一次用掉多少', min: 0.1, max: 10, step: ENERGY_STEP },
+  { key: 'explore', label: '出去看看', hint: '探索一次用掉多少', min: 0.1, max: 10, step: ENERGY_STEP },
+  { key: 'work', label: '动手做事', hint: '做一件事用掉多少', min: 0.1, max: 10, step: ENERGY_STEP },
+  { key: 'contact', label: '主动找你说话', hint: '开口一次用掉多少', min: 0.1, max: 10, step: ENERGY_STEP },
+  { key: 'play', label: '自己玩一会儿', hint: '玩一次用掉多少', min: 0.1, max: 10, step: ENERGY_STEP },
+  { key: 'recovery_per_hour', label: '平常恢复', hint: '醒着的时候，每小时回来多少', min: 0.1, max: 30, step: ENERGY_STEP },
+  { key: 'settling_recovery_per_hour', label: '忙完缓一缓', hint: '刚忙完，每小时回来多少', min: 0.1, max: 30, step: ENERGY_STEP },
+  { key: 'rest_recovery_per_hour', label: '睡着了', hint: '睡着的时候，每小时回来多少', min: 0.1, max: 30, step: ENERGY_STEP },
 ]
 
+/** The original defaults every preset scales from. */
+const ENERGY_BASE = {
+  costs: { reply: 1.5, explore: 4, work: 6, contact: 2, play: 2 },
+  recovery: { recovery_per_hour: 1, settling_recovery_per_hour: 2, rest_recovery_per_hour: 8 },
+} as const
+
+// Round for display only: 1.5 × 0.55 must read 0.825, not 0.8250000000000001. Saves still send the raw number.
+const dialValue = (value: number) => String(Number(value.toFixed(3)))
+
+const presetValues = (costScale: number, recoveryScale: number): EnergyForm => ({
+  reply: dialValue(ENERGY_BASE.costs.reply * costScale),
+  explore: dialValue(ENERGY_BASE.costs.explore * costScale),
+  work: dialValue(ENERGY_BASE.costs.work * costScale),
+  contact: dialValue(ENERGY_BASE.costs.contact * costScale),
+  play: dialValue(ENERGY_BASE.costs.play * costScale),
+  recovery_per_hour: dialValue(ENERGY_BASE.recovery.recovery_per_hour * recoveryScale),
+  settling_recovery_per_hour: dialValue(ENERGY_BASE.recovery.settling_recovery_per_hour * recoveryScale),
+  rest_recovery_per_hour: dialValue(ENERGY_BASE.recovery.rest_recovery_per_hour * recoveryScale),
+})
+
+/**
+ * Presets are percentages of ENERGY_BASE, kept here so the three tables are easy to retune.
+ * 轻度 costs ×0.8 (−20%), recovery ×1.2 (+20%).
+ * 中等 costs ×0.55 (−45%), recovery ×1.7 (+70%).
+ * 耐熬 costs ×0.4 (−60%), recovery ×2 (+100%).
+ */
 const ENERGY_PRESETS: { key: string; label: string; note: string; values: EnergyForm }[] = [
   {
     key: 'light', label: '轻度', note: '花得少，回得慢一点，安静的日子刚好',
-    values: {
-      reply: '1.2', explore: '3.2', work: '4.8', contact: '1.6', play: '1.6',
-      recovery_per_hour: '1.2', settling_recovery_per_hour: '2.4', rest_recovery_per_hour: '9.6',
-    },
+    values: presetValues(0.8, 1.2),
   },
   {
-    key: 'medium', label: '中等', note: '现在这样：花得有数，歇一歇就回来',
-    values: {
-      reply: '0.975', explore: '2.6', work: '3.9', contact: '1.3', play: '1.3',
-      recovery_per_hour: '1.5', settling_recovery_per_hour: '3.0', rest_recovery_per_hour: '12.0',
-    },
+    key: 'medium', label: '中等', note: '花得省一些，回得更快，日常够用',
+    values: presetValues(0.55, 1.7),
   },
   {
-    key: 'enduring', label: '耐熬', note: '花得慢，回得快，忙起来也扛得住',
-    values: {
-      reply: '0.75', explore: '2.0', work: '3.0', contact: '1.0', play: '1.0',
-      recovery_per_hour: '1.75', settling_recovery_per_hour: '3.5', rest_recovery_per_hour: '14.0',
-    },
+    key: 'enduring', label: '耐熬', note: '花得最少，回得最快，忙起来也扛得住',
+    values: presetValues(0.4, 2),
   },
 ]
 
 const energyForm = (dials: EnergyDials): EnergyForm => ({
-  reply: String(dials.costs.reply),
-  explore: String(dials.costs.explore),
-  work: String(dials.costs.work),
-  contact: String(dials.costs.contact),
-  play: String(dials.costs.play),
-  recovery_per_hour: String(dials.recovery_per_hour),
-  settling_recovery_per_hour: String(dials.settling_recovery_per_hour),
-  rest_recovery_per_hour: String(dials.rest_recovery_per_hour),
+  reply: dialValue(dials.costs.reply),
+  explore: dialValue(dials.costs.explore),
+  work: dialValue(dials.costs.work),
+  contact: dialValue(dials.costs.contact),
+  play: dialValue(dials.costs.play),
+  recovery_per_hour: dialValue(dials.recovery_per_hour),
+  settling_recovery_per_hour: dialValue(dials.settling_recovery_per_hour),
+  rest_recovery_per_hour: dialValue(dials.rest_recovery_per_hour),
 })
 
 const energyDials = (form: EnergyForm): EnergyDials => {
@@ -236,7 +255,7 @@ function EnergyCard({ initial, onSaved }: { initial: Energy; onSaved: (energy: E
       ))}
       <div className="kin-row-end">
         {state === 'saving' ? <span className="kin-dim">保存中…</span> : null}
-        {state === 'saved' ? <span className="kin-dim">已生效 · 现在是 {Math.round(energy.value)} 精力</span> : null}
+        {state === 'saved' ? <span className="kin-dim">已生效</span> : null}
         <button type="button" className="kin-btn" data-primary="" disabled={state === 'saving'} onClick={save}>保存</button>
       </div>
       {problem ? <p className="kin-error">{problem}</p> : null}
