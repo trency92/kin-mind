@@ -47,3 +47,19 @@ export function fileLogExporter(ctx: Context, dataDir: string): void {
   }
   try { ctx.logger.exporter(exporter) } catch { /* an old host without exporters keeps its in-memory log */ }
 }
+
+/**
+ * Keep one promise nobody awaited from taking the whole host down. Node ends the process on an unhandled
+ * rejection and this plugin shares that process with every other session DSH serves, so a single missed
+ * `.catch` inside her channels or steward would stop the harness rather than her step. The line is written to the
+ * deployment log instead — the bug stays visible, it just costs a log line rather than everyone's session.
+ * Uncaught exceptions are left alone: the process is in an unknown state there, and systemd restarts it.
+ */
+export function catchStrayRejections(ctx: Context, dataDir: string): void {
+  const path = logFile(dataDir)
+  process.on('unhandledRejection', (reason: unknown) => {
+    const message = reason instanceof Error ? `${reason.message}\n${reason.stack ?? ''}` : String(reason)
+    appendLog(path, 'stray', { kind: 'unhandledRejection', message: message.slice(0, 4000) })
+    try { ctx.logger('kin').error('unhandled rejection kept from stopping the host: %s', message.slice(0, 500)) } catch { /* see appendLog */ }
+  })
+}

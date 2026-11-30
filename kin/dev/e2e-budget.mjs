@@ -20,12 +20,12 @@ await build({ entryPoints: [process.env.KIN_COMPACTION_SOURCE || join(import.met
 const { default: KinCompaction } = await import(join(out, 'compaction.mjs'))
 const sections = ['Primary Request and Intent', 'Key Technical Concepts', 'Files and Code', 'Errors and Fixes', 'Pending Jobs', 'Current Work', 'Next Step', 'Critical Context']
 const summary = sections.map(s => `## ${s}\n- Synthetic retained fact.`).join('\n\n')
-let requests = [], partial = false
+let requests = [], partial = false, vandal = false
 class Synthetic extends LlmAdapter {
   async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 1048576 }, defaultMaxTokens: 128000 } }
   async *stream(options) {
     requests.push(options)
-    const text = options.purpose === 'compaction' ? summary : partial ? 'Synthetic paragraph.\n\nUnfinished' : 'Synthetic answer.'
+    const text = options.purpose === 'compaction' ? (vandal ? '## unrelated heading\n- not a checkpoint' : summary) : partial ? 'Synthetic paragraph.\n\nUnfinished' : 'Synthetic answer.'
     yield { type: 'text-delta', index: 0, text }
     yield { type: 'block-end', index: 0, block: { type: 'text', text } }
     yield { type: 'finish', reason: partial && options.purpose !== 'compaction' ? { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Synthetic late overflow' } } : { kind: 'stop' } }
@@ -91,4 +91,24 @@ try {
   assert.equal(tail.at(-1).data.reason.kind, 'error')
   assert.equal(tail.at(-1).data.reason.error.code, 'CONTEXT_WINDOW_EXCEEDED')
   console.log('✓ actual agent error boundary retains the original partial-output error and never compacts or retries')
+
+  // A summarizer that cannot write a checkpoint must not cost her the turn: the mechanical checkpoint keeps the
+  // history replaceable, so the reply still goes out and the session stays usable.
+  requests = []; partial = false; vandal = true
+  const vandalSeed = Session.create(SessionId('synthetic-seed-vandal'))
+  for (let turn = 1; turn <= 4; turn++) {
+    vandalSeed.append('turn/start', { turn })
+    vandalSeed.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '汉'.repeat(150000) }] }), { surfaceOp: 'append' })
+    vandalSeed.append('step/start', { turn, step: 1 })
+    vandalSeed.append('assistant/message', { turn, step: 1, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: 'Recorded synthetic answer.' }], source: { provider: 'kin', model: 'task' } }) }, { surfaceOp: 'append' })
+    vandalSeed.append('step/end', { turn, step: 1 }); vandalSeed.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const { agent: stubborn } = await ctx.agents.create({ sessionId: SessionId('synthetic-vandal'), seed: vandalSeed.snapshotEvents(), agentOptions: { provider: 'kin', model: 'task' } })
+  stubborn.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Synthetic request under a broken summarizer.' }] }))
+  await stubborn.whenIdle()
+  const stubbornEvents = stubborn.session.snapshotEvents()
+  assert.equal(stubbornEvents.at(-1).data.reason.kind, 'completed', JSON.stringify(stubbornEvents.at(-1).data.reason))
+  assert.equal(stubbornEvents.filter(e => e.type === 'compaction/end' && e.data.error).length, 0, 'compaction must not end in an error')
+  assert.ok(stubbornEvents.some(e => e.type === 'compaction/summary'), 'the mechanical checkpoint replaced the region')
+  console.log('✓ a summarizer that cannot write a checkpoint falls back to a mechanical one and the turn still completes')
 } finally { await ctx.fiber.dispose(); rmSync(out, { recursive: true, force: true }) }

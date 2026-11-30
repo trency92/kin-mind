@@ -82,8 +82,8 @@ export function channels(host: Host) {
     running.set(id, transport)
     await transport.start(arrive).catch((error: Error) => host.log(`${id} did not start: ${error.message}`))
   }
-  void open('wechat')
-  void open('feishu')
+  void open('wechat').catch((error: Error) => host.log(`wechat did not open: ${error.message}`))
+  void open('feishu').catch((error: Error) => host.log(`feishu did not open: ${error.message}`))
 
   const voiceDir = host.file('voice')
   let voice: Voice | undefined

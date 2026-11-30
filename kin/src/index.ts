@@ -18,6 +18,7 @@ import { callOf, EMPTY, OWNER, rosterOf, type People } from './contact/people.js
 import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
 import { Mind } from './mind.js'
+import { catchStrayRejections } from './log.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, MIN_DECLARED_WINDOW, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
@@ -197,11 +198,22 @@ export function energyOf(context: EnergyContext) {
 export function apply(ctx: Context, config: Config) {
   const log = (message: string) => ctx.logger('kin').info(message)
   mkdirSync(config.dataDir, { recursive: true })
+  // One promised step nobody awaited must not stop the harness that shares this process with every other session.
+  catchStrayRejections(ctx, config.dataDir)
   const mind = new Mind({ ...config, log })
   ctx.effect(() => () => mind.close(), 'kin mind process')
 
   const file = (name: string) => join(config.dataDir, name)
-  const load = <T>(name: string, empty: T): T => (existsSync(file(name)) ? JSON.parse(readFileSync(file(name), 'utf8')) : empty)
+  // A state file that cannot be read is one lost file, not a page that will not open: keep the default and say so.
+  const load = <T>(name: string, empty: T): T => {
+    if (!existsSync(file(name))) return empty
+    try {
+      return JSON.parse(readFileSync(file(name), 'utf8')) as T
+    } catch (error) {
+      try { ctx.logger('kin').warn('state file %s could not be read (%s); starting from the default', name, (error as Error).message) } catch { /* a logger without exporters must not stop the boot */ }
+      return empty
+    }
+  }
   const save = (name: string, value: unknown) => {
     const target = file(name)
     const tmp = `${target}.tmp.${process.pid}`

@@ -31,6 +31,26 @@ Critical Context includes personal and relational context, not just engineering.
 /** Characters one summary call should carry: this relay counted 279k tokens for 628k characters. */
 const SUMMARY_CHARS = 500_000
 
+/**
+ * The checkpoint of last resort: what the records themselves say, without a model. History can still be
+ * replaced, so a summarizer outage costs detail rather than the conversation.
+ */
+function mechanicalCheckpoint(records: readonly Message[]): string {
+  const recent = records.slice(-12).flatMap((record) => {
+    const text = record.content
+      .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text).join(' ').replace(/\s+/g, ' ').trim()
+    return text ? [text.slice(0, 160)] : []
+  })
+  const section = (name: string, bullets: string[]) =>
+    `## ${name}\n${bullets.length ? bullets.map((line) => `- ${line}`).join('\n') : '- (none)'}`
+  return [
+    section(SECTIONS[0]!, ['(mechanical checkpoint) the summarizer could not write one; the newest records are kept verbatim below.']),
+    ...SECTIONS.slice(1, 7).map((name) => section(name, [])),
+    section(SECTIONS[7]!, recent.length ? recent : ['(mechanical checkpoint) no record text was available.']),
+  ].join('\n\n')
+}
+
 /** The next part of the record set: as many records as fit, and at least one even when it alone is over the
  *  limit — a single record still has to reach the model, and the caller's cap is a target, not a promise. */
 function takeBatch(records: Message[], from: number, limit: number): [Message[], number] {
@@ -236,28 +256,39 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
         ...(carried === undefined ? [] : [createUserMessage({ source: { kind: 'kin-compaction' as const },
           content: [{ type: 'text' as const, text: `Checkpoint so far, to carry forward:\n\n${carried}` }] })]),
         ...batch, createUserMessage({ source: { kind: 'kin-compaction' as const }, content: [{ type: 'text' as const, text: closing }] })]
-      let reply = await assemble(asked)
-      usage = addUsage(usage, reply.usage)
-      let problem = checkpointProblem(reply.blocks)
-      if (problem) {
-        // A checkpoint that does not carry all eight sections cannot replace history, and a silent retry would
-        // hide why. Say in the log what the model actually returned, then ask once more with the rejection
-        // spelled out and the rejected answer in front of it: a long record set sometimes ends early.
-        this.reject(agent, problem, reply.blocks, asked)
-        const rejected = reply.blocks.filter(block => block.type === 'text')
-        const again = [...asked,
-          ...(rejected.length ? [createUserMessage({ source: { kind: 'kin-compaction' as const }, content: rejected })] : []),
-          createUserMessage({ source: { kind: 'kin-compaction' as const },
-            content: [{ type: 'text' as const, text: `That reply was rejected: ${problem}. Write the checkpoint again — all eight '## ' sections, in this order, each with '- ' bullets and nothing before the first heading.` }] })]
-        reply = await assemble(again)
+      let blocks: ReturnType<BlockAssembler['blocks']>
+      try {
+        let reply = await assemble(asked)
         usage = addUsage(usage, reply.usage)
-        problem = checkpointProblem(reply.blocks)
+        let problem = checkpointProblem(reply.blocks)
         if (problem) {
-          this.reject(agent, problem, reply.blocks, again)
-          throw new Error(`compaction returned ${problem}`)
+          // A checkpoint that does not carry all eight sections cannot replace history, and a silent retry would
+          // hide why. Say in the log what the model actually returned, then ask once more with the rejection
+          // spelled out and the rejected answer in front of it: a long record set sometimes ends early.
+          this.reject(agent, problem, reply.blocks, asked)
+          const rejected = reply.blocks.filter(block => block.type === 'text')
+          const again = [...asked,
+            ...(rejected.length ? [createUserMessage({ source: { kind: 'kin-compaction' as const }, content: rejected })] : []),
+            createUserMessage({ source: { kind: 'kin-compaction' as const },
+              content: [{ type: 'text' as const, text: `That reply was rejected: ${problem}. Write the checkpoint again — all eight '## ' sections, in this order, each with '- ' bullets and nothing before the first heading.` }] })]
+          reply = await assemble(again)
+          usage = addUsage(usage, reply.usage)
+          problem = checkpointProblem(reply.blocks)
+          if (problem) this.reject(agent, problem, reply.blocks, again)
         }
+        if (problem) throw new Error(`compaction returned ${problem}`)
+        blocks = reply.blocks
+      } catch (error) {
+        // A summarizer that cannot answer must not cost the owner the turn: fall back to a checkpoint built from
+        // the records themselves. It is poorer than a written one, and it is still better than an error nobody
+        // can act on in the middle of a conversation.
+        const reason = (error as Error).message
+        try {
+          this.ctx.logger('kin').warn('compaction fell back to a mechanical checkpoint for %s: %s', agent.session.id, reason.slice(0, 300))
+        } catch { /* a logger without exporters must not break recovery */ }
+        blocks = [{ type: 'text' as const, text: mechanicalCheckpoint(batch) }]
       }
-      rawOutput = reply.blocks
+      rawOutput = blocks
       carried = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
     }
     if (!part) throw new Error('compaction had no records to summarize')

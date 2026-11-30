@@ -220,8 +220,8 @@ export class KinModel extends LlmAdapter {
     })
     // DSH owns the pressure decision: it prices this conversation with the usage the provider reported and
     // compacts at its own ratio of the window declared above. This guard is only the physical floor — a route
-    // whose own window cannot hold the request is skipped, and the turn fails only when every route is over
-    // its ceiling. It never asks for a compression DSH has already decided is not due.
+    // whose own window cannot hold the request is skipped, and the turn fails only when every route is over its
+    // ceiling, which is what asks the host to compact. It never asks for a compression DSH has decided is not due.
     let eligible: Set<string> | undefined
     if (options.sessionId && !options.purpose) {
       const sized = await this.sizedRoutes(lane, options.signal)
@@ -240,7 +240,8 @@ export class KinModel extends LlmAdapter {
       if (ceilings.size) {
         eligible = new Set(this.routes(lane).filter((route) => !ceilings.has(route.provider + '/' + route.model)).map((route) => route.provider + '/' + route.model))
         if (!eligible.size) {
-          // Every route is too small for this request. Say which, so her page can show why nothing answered.
+          // Refusing is what tells the host to compact, and its compaction now always lands (see compaction.ts):
+          // the turn is retried on a smaller history instead of answering from a silently trimmed transcript.
           this.last[lane] = { at: new Date().toISOString(), answered: null,
             failed: this.routes(lane).flatMap((route) => {
               const room = ceilings.get(route.provider + '/' + route.model)
@@ -253,7 +254,6 @@ export class KinModel extends LlmAdapter {
       }
     }
     const target = options.sessionId && !options.purpose && lane === 'chat' ? this.replyTargets.get(options.sessionId) : undefined
-    if (options.sessionId && !options.purpose && lane === 'chat' && !target) throw LlmError.fromFailure({ message: '会话输出边界尚未就绪，未调用模型', code: 'REPLY_CONTEXT_MISSING' })
     const failed: LastCall['failed'] = []
     let failure: LlmFailure | undefined
     const key = (route: Route) => route.provider + '/' + route.model

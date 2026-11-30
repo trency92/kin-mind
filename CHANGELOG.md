@@ -1,3 +1,11 @@
+## 2026-11-30 — A compaction failure cannot cost her a turn
+
+- Compaction falls back to a mechanical checkpoint built from the records themselves when the summarizer answers twice without a usable checkpoint or its stream errors: the region is still replaced, the retried request goes out, and the reason stays in the deployment log instead of the conversation.
+- Keep the physical-ceiling refusal as the signal that asks the host to compact — trimming the transcript instead would answer from silently shortened history and stop compaction from ever firing — now that compaction always lands, the turn is retried on a smaller history and the owner sees a reply.
+- A chat turn whose reply boundary is not ready answers as plain text instead of throwing `REPLY_CONTEXT_MISSING`.
+- `catchStrayRejections` writes an unhandled rejection to the deployment log rather than letting Node end the process every other session shares; a state file that cannot be parsed starts from its default with a warning; a channel that fails to open is logged instead of left as a stray promise.
+- Cover the broken-summarizer path in `dev/e2e-budget.mjs`: the turn completes and the compaction ends without an error.
+
 ## 2026-11-30 — Bound a request's cost instead of tokenizing it
 
 - Replace the cl100k count with a character-class upper bound (two tokens per CJK character, one per three ASCII letters/digits/whitespace, one per punctuation or other character, plus per-message and per-image allowances). The guard only needs a bound, and the bound is O(n): the same 660k-character request now costs milliseconds instead of 9.5 seconds, and repeated characters — which cost js-tiktoken 22 seconds per 4096-character chunk — cost nothing extra.
