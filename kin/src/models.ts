@@ -9,7 +9,7 @@
  * An empty lane speaks with DSH's default model. Credentials stay in DSH.
  */
 import { randomUUID } from 'node:crypto'
-import { CONTEXT_WINDOW, HEADROOM_TOKENS, OUTPUT_BUDGET, declaredWindow, estimateRequestTokens, physicalCeiling } from './model-budget.js'
+import { CONTEXT_WINDOW, HEADROOM_TOKENS, OUTPUT_BUDGET, RETAIN_TOKENS, declaredWindow, estimateRequestTokens, physicalCeiling } from './model-budget.js'
 import { answerText, modelOutput } from './model-output.js'
 import { KIN_REPLY_TOOL, replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
@@ -172,9 +172,9 @@ export class KinModel extends LlmAdapter {
 
   /**
    * What DSH prices this lane with: the declared window and the output a request reserves. The reservation is
-   * the most any route would take, but it can never eat the whole declared window — dsh-compaction-basic
-   * refuses a target whose window minus reservation minus headroom is not positive, and a target it refuses
-   * can never compact.
+   * the most any route would take, but it must leave the host a threshold it can work with: below window minus
+   * headroom, and above the verbatim tail it keeps — dsh-compaction-basic refuses a target that breaks either,
+   * and a target it refuses can never compact.
    */
   private describe(lane: Lane, sized: Awaited<ReturnType<KinModel['sizedRoutes']>>): LlmResolvedModelInfo {
     const infos = sized.map((route) => route.info)
@@ -182,7 +182,7 @@ export class KinModel extends LlmAdapter {
     const window = Math.min(...sized.map(({ window }) => window))
     const declared = declaredWindow(window, this.inputBudget)
     const reserved = sized.length
-      ? Math.min(Math.max(...sized.map(({ output }) => Math.min(OUTPUT_BUDGET, output))), Math.max(0, declared - HEADROOM_TOKENS))
+      ? Math.min(Math.max(...sized.map(({ output }) => Math.min(OUTPUT_BUDGET, output))), Math.max(0, declared - HEADROOM_TOKENS - RETAIN_TOKENS - 1))
       : 0
     return {
       provider: PROVIDER, id: lane, name: NAMES[lane],
@@ -241,6 +241,12 @@ export class KinModel extends LlmAdapter {
       if (ceilings.size) {
         eligible = new Set(this.routes(lane).filter((route) => !ceilings.has(route.provider + '/' + route.model)).map((route) => route.provider + '/' + route.model))
         if (!eligible.size) {
+          // Every route is too small for this request. Say which, so her page can show why nothing answered.
+          this.last[lane] = { at: new Date().toISOString(), answered: null,
+            failed: this.routes(lane).flatMap((route) => {
+              const room = ceilings.get(route.provider + '/' + route.model)
+              return room === undefined ? [] : [{ route, reason: `this request does not fit the route's ${room}-token input room` }]
+            }) }
           yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED',
             message: `Request preflight: no route can physically hold this request (tightest ${Math.min(...ceilings.values())}); context ${info.context?.contextWindow ?? 0}, output reservation ${options.maxTokens ?? OUTPUT_BUDGET}.` } } }
           return

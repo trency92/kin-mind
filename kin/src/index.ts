@@ -18,7 +18,7 @@ import { callOf, EMPTY, OWNER, rosterOf, type People } from './contact/people.js
 import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
 import { Mind } from './mind.js'
-import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
+import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, MIN_DECLARED_WINDOW, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
 import type { ReplyTarget } from './reply-output.js'
@@ -153,7 +153,7 @@ export const Config: z<Config> = z.object({
   python: z.string().default(repo('core/.venv/bin/python')).description('装好 kin-mind 的 Python 3.13'),
   coreSource: z.string().default(repo('core/src')).description('KIN 心智源码目录（core/src）'),
   tokenizerCache: z.string().description('tiktoken 的 cl100k_base 缓存目录；不填则按字节估算 token'),
-  inputBudget: z.number().min(OUTPUT_BUDGET + HEADROOM_TOKENS).default(CONTEXT_WINDOW).description('声明给 DSH 的输入窗口；DSH 按自己测到的用量在 90% 处压缩，KIN 只保留物理上限'),
+  inputBudget: z.number().min(MIN_DECLARED_WINDOW).default(CONTEXT_WINDOW).description('声明给 DSH 的输入窗口；DSH 按自己测到的用量在 90% 处压缩，KIN 只保留物理上限'),
   pace: z.number().default(1).description('开发用：宿主的各种等待按这个倍数过（1 为正常）'),
 })
 

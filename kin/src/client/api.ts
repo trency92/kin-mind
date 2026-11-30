@@ -37,7 +37,8 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
     return api<T>(target)
       .then((value) => {
         cache.set(target, value)
-        landed.current = Date.now()
+        // Only a read that landed for this route (not a manual override, not a dropped stale one) resets the gap.
+        if (target === route && asked === latest.current) landed.current = Date.now()
         if (route && target !== route) cache.set(route, value)
         if (asked === latest.current) { setData(value); setError(undefined) }
       })

@@ -29,7 +29,7 @@
 
 关键点：**DSH 只在它自己测到 487,232 时压缩**，而 KIN 的护栏在 1M 窗口上是 887,808（估）。估算仍比 provider 高 3–4 倍，所以护栏实际会在实测约 22–25 万时先触发——触发后走的是同一条恢复路径，压缩现在能成功，回合重试后继续，不会再变成"每次都被顶回来"。
 
-声明给 DSH 的这对数字必须自洽：`contextWindow - defaultMaxTokens - 32768` 要为正，否则 `dsh-compaction-basic` 的 `resolveCompactSpec` 会直接抛 `TargetPressureConfigError`，那条 lane 就永远无法压缩。所以预留输出最多吃到 `声明窗口 - 32768`，`inputBudget` 本身也设了下限（`OUTPUT_BUDGET + HEADROOM_TOKENS` = 160,768）。
+声明给 DSH 的这对数字必须自洽：`window - 预留输出 - 32768` 不仅要为正，还要高过压缩后保留的原文尾部（`retainTokens` 20,000），否则 `dsh-compaction-basic` 的 `resolveCompactSpec` 会抛 `TargetPressureConfigError`，那条 lane 就永远无法压缩。所以预留输出最多吃到 `声明窗口 - 32768 - 20,000 - 1`，`inputBudget` 本身也有下限 `MIN_DECLARED_WINDOW` = 180,769。
 
 ## 折叠摘要
 

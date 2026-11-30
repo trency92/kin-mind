@@ -15,6 +15,12 @@ export const IDLE_COMPACT_MS = 60 * 60_000
 export const OUTPUT_BUDGET = 128_000
 export const PRESSURE_RATIO = 0.9
 export const HEADROOM_TOKENS = 32_768
+/** The verbatim tail the compaction config keeps (`retainTokens` in cordis.patch.yml). A pressure threshold
+ *  must stay above it, so it is part of the smallest window that can compact at all. */
+export const RETAIN_TOKENS = 20_000
+/** The smallest declared window this bundle's compaction policy can price: a request reserves at most
+ *  `OUTPUT_BUDGET`, the headroom is paid next, and the retained tail has to stay below the threshold. */
+export const MIN_DECLARED_WINDOW = OUTPUT_BUDGET + HEADROOM_TOKENS + RETAIN_TOKENS + 1
 
 /**
  * The window KIN declares to DSH: the smallest route's own capacity, narrowed by the deployment budget.
@@ -23,7 +29,8 @@ export const HEADROOM_TOKENS = 32_768
  */
 export function declaredWindow(window: number, budget = CONTEXT_WINDOW): number {
   if (window <= 0) return 0
-  return budget > 0 ? Math.min(window, budget) : window
+  // The host prices integers: a fractional budget would make its compact spec throw instead of compacting.
+  return budget > 0 ? Math.min(window, Math.floor(budget)) : window
 }
 
 /**

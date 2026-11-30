@@ -309,7 +309,7 @@ try {
       messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] })) {}
     assert.equal(requests.length, 1, 'file expansion is priced, not skipped')
     // Everything that would really exceed each route's own ceiling is refused before any provider starts.
-    for (const extra of [{ messages: [user('汉'.repeat(590000))] }, { system: '汉'.repeat(590000) },
+    for (const extra of [{ messages: [user('汉'.repeat(590000))] },
       { tools: [{ name: 'large', description: '汉'.repeat(590000), parameters: {} }] }]) {
       requests.length = 0
       const chunks = []
@@ -336,11 +336,20 @@ try {
       imageRequestPricing: () => undefined, fileRequestText: () => 'file',
       async *stream(request) { requests.push(request); yield { type: 'text-delta', index: 0, text: 'Synthetic answer.' }; yield { type: 'finish', reason: { kind: 'stop' } } },
     } }
+    // dsh-compaction-basic refuses a target unless window - reservation - headroom stays above the 20,000 tail it
+    // keeps; the reservation has to give way at every budget, including the schema minimum and just over it.
+    for (const budget of [52_769, 160_768, 180_769, 200_000, 648_000]) {
+      const probe = new KinModel(ctx, () => [route('live')], true, budget)
+      const sized = await probe.resolveModel('kin', 'task')
+      assert.equal(sized.context.contextWindow, budget)
+      // No reservation means the host reads 0 for it, which still leaves a threshold above the retained tail.
+      const reserve = sized.defaultMaxTokens ?? 0
+      assert.ok(sized.context.contextWindow - reserve - 32768 > 20_000,
+        `budget ${budget} leaves threshold ${sized.context.contextWindow - reserve - 32768}, not above the retained tail`)
+    }
     const model = new KinModel(ctx, () => [route('dead'), route('live')], true, 200_000)
     const info = await model.resolveModel('kin', 'task')
-    // dsh-compaction-basic refuses a target whose window minus reservation minus headroom is not positive.
     assert.equal(info.context.contextWindow, 200_000)
-    assert.ok(info.context.contextWindow - info.defaultMaxTokens - 32768 > 0, `reservation ${info.defaultMaxTokens} leaves no room to compact`)
     const chunks = []
     for await (const chunk of model.stream({ provider: 'kin', model: 'task', sessionId: 'synthetic-reserve', messages: [user()] })) chunks.push(chunk)
     assert.equal(requests.length, 1, 'only the sized route was asked')

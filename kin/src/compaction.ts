@@ -226,11 +226,12 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       part += 1
       // One part is the ordinary case and keeps the plain wording; a fold says where it is so the model knows
       // more records follow and nothing already carried may be dropped.
-      const closing = records.length > batch.length && part > 1
-        ? `Part ${part}. Write the cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.`
-        : part > 1
-          ? 'This is the last part. Return the complete cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.'
-          : 'Now write the cumulative checkpoint in all eight required sections. Do not answer the last recorded speaker.'
+      const more = taken < records.length
+      const closing = !more && part === 1
+        ? 'Now write the cumulative checkpoint in all eight required sections. Do not answer the last recorded speaker.'
+        : more
+          ? `Part ${part}. Write the cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.`
+          : 'This is the last part. Return the complete cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.'
       const asked = [createSystemMessage(INSTRUCTION),
         ...(carried === undefined ? [] : [createUserMessage({ source: { kind: 'kin-compaction' as const },
           content: [{ type: 'text' as const, text: `Checkpoint so far, to carry forward:\n\n${carried}` }] })]),
