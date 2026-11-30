@@ -31,23 +31,19 @@ Critical Context includes personal and relational context, not just engineering.
 /** Characters one summary call should carry: this relay counted 279k tokens for 628k characters. */
 const SUMMARY_CHARS = 500_000
 
-/** Greedy batches of record messages, each within the characters one summary call should carry. */
-function batchByChars(records: Message[], limit: number): Message[][] {
-  const batches: Message[][] = []
-  let batch: Message[] = []
-  let size = 0
-  for (const record of records) {
-    const own = record.content.reduce((total, block) => total + (block.type === 'text' ? block.text.length : 4096), 0)
-    if (batch.length && size + own > limit) {
-      batches.push(batch)
-      batch = []
-      size = 0
-    }
-    batch.push(record)
-    size += own
+/** The next part of the record set: as many records as fit, and at least one even when it alone is over the
+ *  limit — a single record still has to reach the model, and the caller's cap is a target, not a promise. */
+function takeBatch(records: Message[], from: number, limit: number): [Message[], number] {
+  const size = (record: Message) => record.content.reduce((total, block) => total + (block.type === 'text' ? block.text.length : 4096), 0)
+  let index = from
+  let held = 0
+  while (index < records.length) {
+    const own = size(records[index]!)
+    if (index > from && held + own > limit) break
+    held += own
+    index += 1
   }
-  if (batch.length) batches.push(batch)
-  return batches
+  return [records.slice(from, index), index]
 }
 
 /** Fold one call's usage into the running total; a field missing on either side stays unknown. */
@@ -207,10 +203,9 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       ...message.content.filter(block => block.type === 'image' || block.type === 'file')],
     }))
     // One call carrying a whole long history is priced as a huge request and some relays refuse it outright;
-    // folding in order — each batch carrying the checkpoint so far — still ends in one checkpoint instead of
-    // no compaction at all. The relay counted 279k tokens for 628k characters here, so one batch stays near
-    // two minutes of summarization rather than many.
-    const batches = batchByChars(records, SUMMARY_CHARS)
+    // folding in order — each part carrying the checkpoint so far — still ends in one checkpoint instead of no
+    // compaction at all. The relay counted 279k tokens for 628k characters here, so one part stays near two
+    // minutes of summarization rather than many. The carried checkpoint counts against the same budget.
     const assemble = async (asked: Message[]) => {
       const assembler = new BlockAssembler()
       for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages: asked,
@@ -223,33 +218,48 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     let carried: string | undefined
     let usage: BlockAssembler['usage']
     let rawOutput: ReturnType<BlockAssembler['blocks']> = []
-    for (const [index, batch] of batches.entries()) {
-      const closing = batches.length > 1
-        ? `Batch ${index + 1} of ${batches.length}. Write the cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.`
-        : 'Now write the cumulative checkpoint in all eight required sections. Do not answer the last recorded speaker.'
+    let taken = 0
+    let part = 0
+    while (taken < records.length) {
+      const [batch, next] = takeBatch(records, taken, Math.max(2_000, SUMMARY_CHARS - (carried?.length ?? 0)))
+      taken = next
+      part += 1
+      // One part is the ordinary case and keeps the plain wording; a fold says where it is so the model knows
+      // more records follow and nothing already carried may be dropped.
+      const closing = records.length > batch.length && part > 1
+        ? `Part ${part}. Write the cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.`
+        : part > 1
+          ? 'This is the last part. Return the complete cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.'
+          : 'Now write the cumulative checkpoint in all eight required sections. Do not answer the last recorded speaker.'
       const asked = [createSystemMessage(INSTRUCTION),
         ...(carried === undefined ? [] : [createUserMessage({ source: { kind: 'kin-compaction' as const },
           content: [{ type: 'text' as const, text: `Checkpoint so far, to carry forward:\n\n${carried}` }] })]),
         ...batch, createUserMessage({ source: { kind: 'kin-compaction' as const }, content: [{ type: 'text' as const, text: closing }] })]
       let reply = await assemble(asked)
+      usage = addUsage(usage, reply.usage)
       let problem = checkpointProblem(reply.blocks)
       if (problem) {
         // A checkpoint that does not carry all eight sections cannot replace history, and a silent retry would
         // hide why. Say in the log what the model actually returned, then ask once more with the rejection
-        // spelled out: a long record set sometimes ends the first answer early.
+        // spelled out and the rejected answer in front of it: a long record set sometimes ends early.
         this.reject(agent, problem, reply.blocks, asked)
-        reply = await assemble([...asked, createUserMessage({ source: { kind: 'kin-compaction' as const },
-          content: [{ type: 'text', text: `Your previous reply was rejected: ${problem}. Write the checkpoint again — all eight '## ' sections, in this order, each with '- ' bullets and nothing before the first heading.` }] })])
+        const rejected = reply.blocks.filter(block => block.type === 'text')
+        const again = [...asked,
+          ...(rejected.length ? [createUserMessage({ source: { kind: 'kin-compaction' as const }, content: rejected })] : []),
+          createUserMessage({ source: { kind: 'kin-compaction' as const },
+            content: [{ type: 'text' as const, text: `That reply was rejected: ${problem}. Write the checkpoint again — all eight '## ' sections, in this order, each with '- ' bullets and nothing before the first heading.` }] })]
+        reply = await assemble(again)
+        usage = addUsage(usage, reply.usage)
         problem = checkpointProblem(reply.blocks)
         if (problem) {
-          this.reject(agent, problem, reply.blocks, asked)
+          this.reject(agent, problem, reply.blocks, again)
           throw new Error(`compaction returned ${problem}`)
         }
       }
       rawOutput = reply.blocks
       carried = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      usage = addUsage(usage, reply.usage)
     }
+    if (!part) throw new Error('compaction had no records to summarize')
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
       provider, model, maxTokens, ...(usage ? { usage } : {}) }
   }

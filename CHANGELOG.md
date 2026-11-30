@@ -1,3 +1,11 @@
+## 2026-11-30 — Price the window DSH can actually compact, and poll her page less
+
+- Clamp the declared reservation to `declaredWindow - HEADROOM_TOKENS` and give `inputBudget` a floor (`OUTPUT_BUDGET + HEADROOM_TOKENS`): `contextWindow - defaultMaxTokens - headroom` must stay positive or `dsh-compaction-basic` refuses the target and the lane can never compact.
+- Skip only routes that are known to be too small: a route whose facts cannot be resolved is still tried and its reason still shows (covered by `dev/e2e-world.mjs`), and each route's ceiling uses the output its own adapter would actually send.
+- Report the window DSH really uses on the settings page — the declared window and `min(0.9 × window, window − reserve − headroom)` — instead of the raw configured number.
+- Size each folded summarize part by `SUMMARY_CHARS` minus the checkpoint carried into it, count the usage of a rejected attempt too, include the rejected output in the repair turn, and fail loudly on an empty record set.
+- Take `plans` (37 KB of her autonomous plans) off the state the page polls: `/api/kin/plans` serves the 小世界 tab; `home` and `Work` poll every 60s, and `useApi` answers one refresh for the focus/visibility pair that lands together.
+
 ## 2026-11-30 — Let DSH price the context; fold a checkpoint instead of losing the turn
 
 - Declare the deployment's input budget to DSH (`inputBudget`, default 648,000; a smaller physical window still wins) and let DSH's token meter — provider-reported usage, not a local BPE count — trigger compaction at its own ratio; the adapter's preflight drops to a physical floor that skips only the routes that cannot hold the request. KIN no longer asks for a compression DSH has decided is not due.

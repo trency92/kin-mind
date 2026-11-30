@@ -9,7 +9,7 @@
  * An empty lane speaks with DSH's default model. Credentials stay in DSH.
  */
 import { randomUUID } from 'node:crypto'
-import { CONTEXT_WINDOW, OUTPUT_BUDGET, declaredWindow, estimateRequestTokens, physicalCeiling } from './model-budget.js'
+import { CONTEXT_WINDOW, HEADROOM_TOKENS, OUTPUT_BUDGET, declaredWindow, estimateRequestTokens, physicalCeiling } from './model-budget.js'
 import { answerText, modelOutput } from './model-output.js'
 import { KIN_REPLY_TOOL, replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
@@ -167,15 +167,23 @@ export class KinModel extends LlmAdapter {
   // Any route of the lane may take the turn, so the conversation must fit the smallest of them.
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const lane = laneOf(model)
-    const sized = await this.sizedRoutes(lane, signal)
+    return this.describe(lane, await this.sizedRoutes(lane, signal))
+  }
+
+  /**
+   * What DSH prices this lane with: the declared window and the output a request reserves. The reservation is
+   * the most any route would take, but it can never eat the whole declared window — dsh-compaction-basic
+   * refuses a target whose window minus reservation minus headroom is not positive, and a target it refuses
+   * can never compact.
+   */
+  private describe(lane: Lane, sized: Awaited<ReturnType<KinModel['sizedRoutes']>>): LlmResolvedModelInfo {
     const infos = sized.map((route) => route.info)
     const images = infos.length > 0 && infos.every((info) => info.inputModalities?.includes('image'))
-    // What a request leaves for the conversation is the declared budget less the output that route reserves:
-    // the lane says the smallest window — narrowed to this deployment's budget — and, as its own reservation,
-    // what makes the smallest such room. DSH prices its pressure against exactly these two numbers.
     const window = Math.min(...sized.map(({ window }) => window))
     const declared = declaredWindow(window, this.inputBudget)
-    const reserved = declared - Math.min(...sized.map(({ output }) => declared - Math.min(OUTPUT_BUDGET, output)))
+    const reserved = sized.length
+      ? Math.min(Math.max(...sized.map(({ output }) => Math.min(OUTPUT_BUDGET, output))), Math.max(0, declared - HEADROOM_TOKENS))
+      : 0
     return {
       provider: PROVIDER, id: lane, name: NAMES[lane],
       inputModalities: images ? ['text', 'image'] : ['text'],
@@ -218,21 +226,23 @@ export class KinModel extends LlmAdapter {
     let eligible: Set<string> | undefined
     if (options.sessionId && !options.purpose) {
       const sized = await this.sizedRoutes(lane, options.signal)
-      const info = await this.resolveModel(PROVIDER, lane, options.signal)
-      const output = options.maxTokens ?? info.defaultMaxTokens ?? 0
-      const estimates = sized.map(({ route }) => estimateRequestTokens(
-        modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route),
-        this.ctx.llm.imageRequestPricing(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref), tokenCache))
-      const room = sized.flatMap(({ route, window }, index) => {
-        const ceiling = physicalCeiling(window, output)
-        return estimates[index] < ceiling ? [{ key: route.provider + '/' + route.model, ceiling }] : []
-      })
-      if (sized.length) {
-        eligible = new Set(room.map(({ key }) => key))
-        if (!room.length) {
-          const tightest = Math.min(...sized.map(({ window }) => physicalCeiling(window, output)))
+      const info = this.describe(lane, sized)
+      // A route whose facts cannot be resolved stays in the walk: it is tried, fails, and its reason shows on
+      // her page like any other. Only a route that is known to be too small for this request is left out.
+      const ceilings = new Map<string, number>()
+      for (const { route, window, output } of sized) {
+        // The output this request reserves there, capped the way the send path caps it.
+        const ceiling = physicalCeiling(window, Math.min(options.maxTokens ?? OUTPUT_BUDGET, output))
+        const estimate = estimateRequestTokens(
+          modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route),
+          this.ctx.llm.imageRequestPricing?.(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref), tokenCache)
+        if (estimate >= ceiling) ceilings.set(route.provider + '/' + route.model, ceiling)
+      }
+      if (ceilings.size) {
+        eligible = new Set(this.routes(lane).filter((route) => !ceilings.has(route.provider + '/' + route.model)).map((route) => route.provider + '/' + route.model))
+        if (!eligible.size) {
           yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED',
-            message: `Request preflight: estimated ${Math.max(...estimates)} input tokens exceeds every route's physical ceiling (tightest ${tightest}); context ${info.context?.contextWindow ?? 0}, output reservation ${output}. Compact before generation.` } } }
+            message: `Request preflight: no route can physically hold this request (tightest ${Math.min(...ceilings.values())}); context ${info.context?.contextWindow ?? 0}, output reservation ${options.maxTokens ?? OUTPUT_BUDGET}.` } } }
           return
         }
       }

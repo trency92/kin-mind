@@ -33,9 +33,11 @@ export function declaredWindow(window: number, budget = CONTEXT_WINDOW): number 
  */
 export function physicalCeiling(window: number, output: number): number {
   if (window <= 0) return 0
-  const reserve = output + HEADROOM_TOKENS
-  const boundedReserve = window < 320_000 ? Math.min(reserve, Math.floor(window * 0.4)) : reserve
-  return Math.max(window < 320_000 ? Math.floor(window * 0.5) : 0, Math.floor(window - boundedReserve))
+  // A request that carries its own output reservation: the completion is charged to the same window, so the
+  // prompt may only be what the window holds after it and the margin. A tiny window cannot reserve all of it,
+  // so the reservation is bounded to 40% there instead of leaving no room for the conversation at all.
+  const reserve = Math.min(output + HEADROOM_TOKENS, Math.floor(window * 0.4))
+  return Math.max(0, Math.floor(window - reserve))
 }
 
 /**

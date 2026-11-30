@@ -153,7 +153,7 @@ export const Config: z<Config> = z.object({
   python: z.string().default(repo('core/.venv/bin/python')).description('装好 kin-mind 的 Python 3.13'),
   coreSource: z.string().default(repo('core/src')).description('KIN 心智源码目录（core/src）'),
   tokenizerCache: z.string().description('tiktoken 的 cl100k_base 缓存目录；不填则按字节估算 token'),
-  inputBudget: z.number().default(CONTEXT_WINDOW).description('声明给 DSH 的输入窗口；DSH 按自己测到的用量在 90% 处压缩，KIN 只保留物理上限'),
+  inputBudget: z.number().min(OUTPUT_BUDGET + HEADROOM_TOKENS).default(CONTEXT_WINDOW).description('声明给 DSH 的输入窗口；DSH 按自己测到的用量在 90% 处压缩，KIN 只保留物理上限'),
   pace: z.number().default(1).description('开发用：宿主的各种等待按这个倍数过（1 为正常）'),
 })
 
@@ -411,14 +411,23 @@ export function apply(ctx: Context, config: Config) {
     GET: async () => {
       // Her page asks only while it is open and in front (client/api.ts), so asking is the owner being there.
       seen = Date.now()
-      const [overview, read, liveness, plans] = await Promise.all([
-        mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page' }), mind.call('liveness-facts'), mind.call('autonomous-plans', { status: 'active' }),
+      const [overview, read, liveness] = await Promise.all([
+        mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page' }), mind.call('liveness-facts'),
       ])
       return {
-        overview, state: read.state, drives: read.drives, liveness, plans: plans.plans, name: nameOf(),
+        overview, state: read.state, drives: read.drives, liveness, name: nameOf(),
         // When she means to think things over again: her own choice in her last review.
         heartbeat: heartbeat.beats, nextReview: read.memory?.review ?? null, chat: sessions['app'] ?? null,
       }
+    },
+  })
+
+  // Her plans are the 小世界 tab's own read: tens of kilobytes the chat column never shows, so they stay out
+  // of the state the page polls every minute.
+  route('/api/kin/plans', {
+    GET: async () => {
+      const plans = await mind.call<{ plans: unknown[] }>('autonomous-plans', { status: 'active' })
+      return { plans: plans.plans }
     },
   })
 
@@ -565,6 +574,11 @@ export function apply(ctx: Context, config: Config) {
         getCatalog(refresh),
       ])
       const settings = (read.memory?.settings ?? {}) as Record<string, unknown>
+      // What DSH actually prices: the window this adapter declares (route capacity narrowed to the budget) and
+      // the point it compacts at — its own ratio, or what is left once the reservation and headroom are paid.
+      const declared = await model.resolveModel(PROVIDER, 'chat').catch(() => undefined)
+      const window = declared?.context?.contextWindow ?? config.inputBudget
+      const reserve = declared?.defaultMaxTokens ?? OUTPUT_BUDGET
       return {
         // Raw, placeholder and all: the editor saves what it shows, and `{{name}}` must survive a save.
         persona: personaText(persona),
@@ -572,7 +586,7 @@ export function apply(ctx: Context, config: Config) {
         features: Object.fromEntries(FEATURES.map((key) => [key, key === 'recall_admission' ? settings[key] === 'on' : settings[key] === true])),
         models: {
           budget: {
-            inputWindow: config.inputBudget, compactAt: Math.floor(config.inputBudget * PRESSURE_RATIO),
+            inputWindow: window, compactAt: Math.max(0, Math.min(Math.floor(window * PRESSURE_RATIO), window - reserve - HEADROOM_TOKENS)),
             idleCompactAt: IDLE_COMPACT_TOKENS,
             outputBudget: OUTPUT_BUDGET, headroom: HEADROOM_TOKENS,
           },

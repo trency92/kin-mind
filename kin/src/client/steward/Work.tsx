@@ -27,7 +27,7 @@ const MEMBERS = { running: '在做', inactive: '歇着', provisioning: '刚叫�
 const TASKS = { pending: '还没开始', in_progress: '在做', completed: '做完了', deleted: '' }
 
 export function Work() {
-  const { data, reload } = useApi<{ work: Work[] }>('api/kin/work', 10_000)
+  const { data, reload } = useApi<{ work: Work[] }>('api/kin/work', 60_000)
   const [stopping, setStopping] = useState<string>()
   const [error, setError] = useState<string>()
   const items = data?.work ?? []

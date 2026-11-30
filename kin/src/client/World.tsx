@@ -6,7 +6,7 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import {
   activeWish, api, useApi, useDiary,
-  type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type Home, type Letters, type Memory, type Wish,
+  type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type Home, type Letters, type Memory, type Plans, type Wish,
 } from './api.js'
 import { CalendarView, dayKey, useWeek } from './Calendar.js'
 import { Back, Bubble, Craft, Mail, Moon, Search, Sparkle } from './icons.js'
@@ -158,7 +158,7 @@ export function Wishes({ wishes, talk }: { wishes: Wish[]; talk?: (text: string)
 
 function WishesView({ home, toDay, talk }: { home: Home | undefined; toDay: (at: string) => void; talk?: (text: string) => void }) {
   const wishes = home?.state.desires.filter(activeWish) ?? []
-  const plans = home?.plans.filter((plan) => plan.status === 'active') ?? []
+  const plans = useApi<Plans>('api/kin/plans', 60_000).data?.plans.filter((plan) => plan.status === 'active') ?? []
   return (
     <>
       <Outing kind="creation" />

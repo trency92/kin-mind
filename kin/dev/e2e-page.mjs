@@ -68,9 +68,12 @@ try {
   check('a narrow pane still gets one column without container queries', Boolean(kin?.body.includes('max-width: 860px')))
   check('her chat is not reported as a failure at mount', chat.status === 200, `${chat.status}`)
   check('every page route answers', await (async () => {
-    for (const route of ['diary', 'dreams', 'letters', 'explore', 'settings', 'health']) {
+    for (const route of ['diary', 'dreams', 'letters', 'explore', 'settings', 'health', 'plans']) {
       const answer = await time('api/kin/' + route)
-      if (answer.status !== 200) return false
+      if (answer.status !== 200) {
+        console.log(`   ${route} answered ${answer.status} ${JSON.stringify(answer.body).slice(0, 240)}`)
+        return false
+      }
     }
     return true
   })())

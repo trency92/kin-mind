@@ -70,6 +70,7 @@ try {
   const summaryCalls = requests.filter(r => r.purpose === 'compaction')
   assert.ok(summaryCalls.length >= 2, 'a record set larger than one call is folded, not sent as one huge request')
   assert.ok(summaryCalls.every(r => JSON.stringify(r.messages).length < 700_000), 'each fold stays within the per-call character cap')
+  assert.ok(summaryCalls.slice(1).every(r => JSON.stringify(r.messages).includes('Checkpoint so far, to carry forward:')), 'later parts carry the checkpoint the earlier ones wrote')
   const answers = requests.filter(r => !r.purpose)
   assert.equal(answers.length, 1, 'the oversized attempt must never reach the underlying provider')
   assert.ok(JSON.stringify(answers[0].messages).length < 10000)

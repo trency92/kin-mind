@@ -29,7 +29,7 @@ export function createPage(ctx: Context) {
   const Chat = createChat(ctx)
 
   return function Page() {
-    const home = useApi<Home>('api/kin/home', 30_000)
+    const home = useApi<Home>('api/kin/home', 60_000)
     const root = useRef<HTMLDivElement>(null)
     const narrow = useNarrow(root, 860)
     const [section, setSection] = useState<Section>('chat')

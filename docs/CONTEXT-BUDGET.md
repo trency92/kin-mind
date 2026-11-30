@@ -29,12 +29,14 @@
 
 关键点：**DSH 只在它自己测到 487,232 时压缩**，而 KIN 的护栏在 1M 窗口上是 887,808（估）。估算仍比 provider 高 3–4 倍，所以护栏实际会在实测约 22–25 万时先触发——触发后走的是同一条恢复路径，压缩现在能成功，回合重试后继续，不会再变成"每次都被顶回来"。
 
+声明给 DSH 的这对数字必须自洽：`contextWindow - defaultMaxTokens - 32768` 要为正，否则 `dsh-compaction-basic` 的 `resolveCompactSpec` 会直接抛 `TargetPressureConfigError`，那条 lane 就永远无法压缩。所以预留输出最多吃到 `声明窗口 - 32768`，`inputBudget` 本身也设了下限（`OUTPUT_BUDGET + HEADROOM_TOKENS` = 160,768）。
+
 ## 折叠摘要
 
-`compaction.ts` 把要压缩的记录按 50 万字符分批，每批把上一批产出的检查点作为 `Checkpoint so far` 前置，最后一批的输出就是新检查点。校验失败时：
+`compaction.ts` 把要压缩的记录分成若干「部分」：每部分按 50 万字符减去已产出检查点后的余量来装，每部分把上一部分的检查点作为 `Checkpoint so far` 前置，最后一部分的输出就是新检查点。单条记录即便本身超限也会独占一部分（宁可一大，不可丢一条）。校验失败时：
 
 1. 把模型的原话（前 2000 字符）和"问了多少字符、答了多少字符"写进部署日志（`/var/log/kin.log`，0600）；
-2. 带着拒绝原因重问一次（`Your previous reply was rejected: …`）；
+2. 把被拒的那份输出作为一条记录一起带上，附上拒绝原因再问一次（`That reply was rejected: …`）；
 3. 仍不合格才抛出，错误里写明缺了哪些小节。
 
 ## 还没解决的

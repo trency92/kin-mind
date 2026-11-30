@@ -24,6 +24,8 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
   const [error, setError] = useState<string>()
   // Only the latest request lands: a slower earlier one (last month's page, an older poll) is dropped.
   const latest = useRef(0)
+  // Coming back to the tab fires focus and visibility together; one refresh answers for both.
+  const landed = useRef(0)
   useEffect(() => {
     setData(route ? (cache.get(route) as T | undefined) : undefined)
     setError(undefined)
@@ -35,6 +37,7 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
     return api<T>(target)
       .then((value) => {
         cache.set(target, value)
+        landed.current = Date.now()
         if (route && target !== route) cache.set(route, value)
         if (asked === latest.current) { setData(value); setError(undefined) }
       })
@@ -44,7 +47,12 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
     if (!route) return
     void reload()
     if (!everyMs) return
-    const refresh = () => { if (!document.hidden && document.hasFocus()) void reload() }
+    const refresh = () => {
+      if (document.hidden || !document.hasFocus()) return
+      // A focus plus a visibility event land together; a second read within this window walks the same answer.
+      if (Date.now() - landed.current < 3_000) return
+      void reload()
+    }
     const timer = setInterval(refresh, everyMs)
     window.addEventListener('focus', refresh)
     document.addEventListener('visibilitychange', refresh)
@@ -85,13 +93,15 @@ export interface Home {
     last?: { contact_sent_at?: string | null; wish_created_at?: string | null; exploration_at?: string | null }
     contact_funnel?: { idle_decisions_24h?: Record<string, number> }
   }
-  plans: Plan[]
   /** Her background lanes' latest rounds (heartbeat.ts); a lane that never ran is absent. */
   heartbeat: Partial<Record<'review' | 'daily' | 'enrichment' | 'preparation', Beat>>
   /** When she means to think things over again, as she set it herself. */
   nextReview: string | null
   chat: { sessionId: string } | null
 }
+
+/** The 小世界 tab's own read, kept off the state the page polls (`api/kin/plans`). */
+export interface Plans { plans: Plan[] }
 
 export interface CreationArtifact { path: string; name: string; bytes: number }
 export interface CreationItem {

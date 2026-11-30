@@ -309,7 +309,8 @@ try {
       messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] })) {}
     assert.equal(requests.length, 1, 'file expansion is priced, not skipped')
     // Everything that would really exceed each route's own ceiling is refused before any provider starts.
-    for (const extra of [{ messages: [user('汉'.repeat(590000))] }, { system: '汉'.repeat(590000) }]) {
+    for (const extra of [{ messages: [user('汉'.repeat(590000))] }, { system: '汉'.repeat(590000) },
+      { tools: [{ name: 'large', description: '汉'.repeat(590000), parameters: {} }] }]) {
       requests.length = 0
       const chunks = []
       for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [user()], ...extra })) chunks.push(chunk)
@@ -319,7 +320,32 @@ try {
     }
     requests.length = 0
     for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', maxTokens: 600000, messages: [user('汉'.repeat(450000))] })) {}
-    assert.equal(requests.length, 0, 'explicit large output moves the physical ceiling earlier')
+    // Each route reserves only what its own adapter would send, so a 600k request is refused by the 384k-output
+    // route and still fits the 65k-output one — the walk keeps that route instead of refusing the turn.
+    assert.equal(requests.length, 1, 'a route whose own output cap leaves room still answers')
+    assert.equal(requests[0].maxTokens, 65536, 'the route answer reserves its own capped output')
+  })
+
+  await check('a narrow budget leaves a priceable window, and a route that cannot be sized is still tried and reported', async () => {
+    const requests = []
+    const ctx = { llm: {
+      resolveModelInfo: async (provider, id) => {
+        if (id === 'dead') throw new Error('route facts unavailable')
+        return { provider, id, context: { contextWindow: 1048576 }, defaultMaxTokens: 384000 }
+      },
+      imageRequestPricing: () => undefined, fileRequestText: () => 'file',
+      async *stream(request) { requests.push(request); yield { type: 'text-delta', index: 0, text: 'Synthetic answer.' }; yield { type: 'finish', reason: { kind: 'stop' } } },
+    } }
+    const model = new KinModel(ctx, () => [route('dead'), route('live')], true, 200_000)
+    const info = await model.resolveModel('kin', 'task')
+    // dsh-compaction-basic refuses a target whose window minus reservation minus headroom is not positive.
+    assert.equal(info.context.contextWindow, 200_000)
+    assert.ok(info.context.contextWindow - info.defaultMaxTokens - 32768 > 0, `reservation ${info.defaultMaxTokens} leaves no room to compact`)
+    const chunks = []
+    for await (const chunk of model.stream({ provider: 'kin', model: 'task', sessionId: 'synthetic-reserve', messages: [user()] })) chunks.push(chunk)
+    assert.equal(requests.length, 1, 'only the sized route was asked')
+    assert.equal(model.last.task.answered?.model, 'live')
+    assert.equal(model.last.task.failed[0]?.route.model, 'dead', 'a route that could not be sized is tried and its reason is kept')
   })
 
   // The real adapters serialize requests and parse a real SSE stream over loopback. Assertions inspect wire bodies.
