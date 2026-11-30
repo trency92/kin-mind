@@ -7,6 +7,7 @@
 import { appendFileSync, accessSync, constants, mkdirSync, renameSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { format } from 'node:util'
+import { noteDegradation } from './health/degradations.js'
 import type { Context, Exporter, Message } from '@deepseek-ai/cordis'
 
 /** One file of at most this much; the previous one is kept beside it as `<file>.1`. */
@@ -60,6 +61,7 @@ export function catchStrayRejections(ctx: Context, dataDir: string): void {
   process.on('unhandledRejection', (reason: unknown) => {
     const message = reason instanceof Error ? `${reason.message}\n${reason.stack ?? ''}` : String(reason)
     appendLog(path, 'stray', { kind: 'unhandledRejection', message: message.slice(0, 4000) })
+    noteDegradation(dataDir, 'stray-rejection', message.split('\n')[0] ?? '')
     try { ctx.logger('kin').error('unhandled rejection kept from stopping the host: %s', message.slice(0, 500)) } catch { /* see appendLog */ }
   })
 }

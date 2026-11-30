@@ -11,6 +11,7 @@ import type { Heartbeat } from '../heartbeat.js'
 import type { Host } from '../index.js'
 import type { Mind } from '../mind.js'
 import { LANES, type KinModel, type Route } from '../models.js'
+import { recentDegradations, type DegradationKind } from './degradations.js'
 
 export interface Finding {
   /** One problem keeps its key from check to check, so it is known since it first showed. */
@@ -48,6 +49,41 @@ interface Facts {
 }
 
 /** Every five minutes: is she up, and is her work moving. */
+/** What a degradation means for her page; one problem per kind, cleared a day after its last row. */
+const DEGRADED: Record<DegradationKind, { title: string; todo: string }> = {
+  'compaction-fallback': {
+    title: '压缩退化为机械检查点',
+    todo: '摘要模型没给出合格的检查点，历史仍被压缩但细节变少。看 /var/log/kin.log 里 compaction 的 warn，多半是摘要路线不稳',
+  },
+  'reply-boundary': {
+    title: '有一次回复没走回复封套',
+    todo: '会话输出边界未就绪，那条回复按纯文本发出。偶发可以忽略，反复出现就看会话日志',
+  },
+  'stray-rejection': {
+    title: '有一次没被等待的异步任务失败了',
+    todo: '已经写进日志、没有影响服务；看 /var/log/kin.log 里 event=stray 的条目',
+  },
+  'channel-down': {
+    title: '有通道没起来',
+    todo: '看它自己的日志；另一条通道和对话不受影响',
+  },
+}
+
+function degraded(dataDir: string): Finding[] {
+  const rows = recentDegradations(dataDir)
+  return [...new Set(rows.map((row) => row.kind))].map((kind) => {
+    const mine = rows.filter((row) => row.kind === kind)
+    const latest = mine.at(-1)!
+    const said = DEGRADED[kind]
+    return {
+      key: `degrade:${kind}`, level: 'warn' as const,
+      title: `${said.title}（近 24 小时 ${mine.length} 次）`,
+      detail: `${latest.at}：${latest.detail}`,
+      todo: said.todo,
+    }
+  })
+}
+
 export async function watch(host: Host): Promise<Finding[]> {
   const { mind, heartbeat, model, config, ctx } = host
   const found: Finding[] = []
@@ -68,7 +104,7 @@ export async function watch(host: Host): Promise<Finding[]> {
     const due = await mind.call<{ state?: string; reason?: string }>('review-due', { tick: false }).catch(() => undefined)
     if (due?.state === 'paused') found.push(paused(due.reason, config.dataDir))
   }
-  found.push(...transports(ctx.get('kinTransports')))
+  found.push(...transports(ctx.get('kinTransports')), ...degraded(config.dataDir))
   const unsettled = ctx.get('kinContact')?.settlementFailures() ?? []
   if (unsettled.length) found.push({
     key: 'delivery-settlement', level: 'warn', title: `${unsettled.length} 条投递结果尚未完成记账`,

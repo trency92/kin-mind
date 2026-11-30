@@ -14,6 +14,7 @@ import { answerText, modelOutput } from './model-output.js'
 import { KIN_REPLY_TOOL, replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
+import { noteDegradation } from './health/degradations.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Context } from '@deepseek-ai/cordis'
 import {
@@ -254,6 +255,15 @@ export class KinModel extends LlmAdapter {
       }
     }
     const target = options.sessionId && !options.purpose && lane === 'chat' ? this.replyTargets.get(options.sessionId) : undefined
+    // No boundary is a degraded reply, not a failed one: answer as plain text and leave the fact where her page
+    // can show it, because a turn that never calls a model is worse than one without a reply envelope.
+    if (options.sessionId && !options.purpose && lane === 'chat' && !target) {
+      try {
+        this.ctx.logger('kin').warn('reply boundary missing for %s; answering as plain text', options.sessionId)
+        const dataDir = this.ctx.kin?.dataDir
+        if (dataDir) noteDegradation(dataDir, 'reply-boundary', `session ${options.sessionId}`)
+      } catch { /* the reply still goes out */ }
+    }
     const failed: LastCall['failed'] = []
     let failure: LlmFailure | undefined
     const key = (route: Route) => route.provider + '/' + route.model

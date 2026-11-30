@@ -8,6 +8,7 @@ import type { CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import { IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS } from './model-budget.js'
+import { noteDegradation } from './health/degradations.js'
 
 export interface KinCompactionConfig extends BasicCompactionConfig {
   idleCompactTokens?: number
@@ -285,6 +286,8 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
         const reason = (error as Error).message
         try {
           this.ctx.logger('kin').warn('compaction fell back to a mechanical checkpoint for %s: %s', agent.session.id, reason.slice(0, 300))
+          const dataDir = this.ctx.kin?.dataDir
+          if (dataDir) noteDegradation(dataDir, 'compaction-fallback', reason)
         } catch { /* a logger without exporters must not break recovery */ }
         blocks = [{ type: 'text' as const, text: mechanicalCheckpoint(batch) }]
       }

@@ -38,6 +38,8 @@ declare module '@deepseek-ai/cordis' {
 export interface Kin {
   readonly replyTargets: Map<string, ReplyTarget>
   readonly mind: Mind
+  /** Her data directory: where the paths that degrade leave a row the health watch reads. */
+  readonly dataDir: string
   /** Her persona and who she knows, as her models read it. */
   persona(): string
   /** What she calls whoever an id in her memories names (contact/people.ts `callOf`); herself is 你. */
@@ -370,6 +372,7 @@ export function apply(ctx: Context, config: Config) {
 
   ctx.provide('kin', {
     mind,
+    dataDir: config.dataDir,
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
     dimensions: () => dimensions,
