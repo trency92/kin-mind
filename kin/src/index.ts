@@ -139,6 +139,8 @@ export interface Config {
   python: string
   coreSource: string
   tokenizerCache?: string
+  /** The input window declared to DSH; DSH compacts at `PRESSURE_RATIO` of its own measurement of it. */
+  inputBudget: number
   /** Dev only: every wait of the host's and Core's foreground lease pass this many times as long (1 in use). */
   pace: number
 }
@@ -151,6 +153,7 @@ export const Config: z<Config> = z.object({
   python: z.string().default(repo('core/.venv/bin/python')).description('装好 kin-mind 的 Python 3.13'),
   coreSource: z.string().default(repo('core/src')).description('KIN 心智源码目录（core/src）'),
   tokenizerCache: z.string().description('tiktoken 的 cl100k_base 缓存目录；不填则按字节估算 token'),
+  inputBudget: z.number().default(CONTEXT_WINDOW).description('声明给 DSH 的输入窗口；DSH 按自己测到的用量在 90% 处压缩，KIN 只保留物理上限'),
   pace: z.number().default(1).description('开发用：宿主的各种等待按这个倍数过（1 为正常）'),
 })
 
@@ -219,7 +222,7 @@ export function apply(ctx: Context, config: Config) {
 
   // KIN's conversations ask for `kin/chat` (preset.ts) and her helpers for `kin/task` (cordis.patch.yml);
   // this is where each walks its own route list.
-  const model = new KinModel(ctx, (lane) => routes[lane] ?? [])
+  const model = new KinModel(ctx, (lane) => routes[lane] ?? [], undefined, config.inputBudget)
   // Deletions learned in an earlier run still hold: when each was learned says which summaries were written before it.
   for (const [id, at] of Object.entries(load<Record<string, number>>('erased.json', {}))) model.erased.set(id, at)
   ctx.llm.registerAdapter([PROVIDER], model)
@@ -569,7 +572,7 @@ export function apply(ctx: Context, config: Config) {
         features: Object.fromEntries(FEATURES.map((key) => [key, key === 'recall_admission' ? settings[key] === 'on' : settings[key] === true])),
         models: {
           budget: {
-            inputWindow: CONTEXT_WINDOW, compactAt: Math.floor(CONTEXT_WINDOW * PRESSURE_RATIO),
+            inputWindow: config.inputBudget, compactAt: Math.floor(config.inputBudget * PRESSURE_RATIO),
             idleCompactAt: IDLE_COMPACT_TOKENS,
             outputBudget: OUTPUT_BUDGET, headroom: HEADROOM_TOKENS,
           },

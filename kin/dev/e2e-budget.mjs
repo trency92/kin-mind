@@ -67,7 +67,9 @@ try {
   assert.equal(events.at(-1).type, 'turn/end')
   assert.equal(events.at(-1).data.reason.kind, 'completed', JSON.stringify(events.at(-1).data.reason))
   assert.equal(events.filter(e => e.type === 'compaction/summary').length, 1)
-  assert.equal(requests.filter(r => r.purpose === 'compaction').length, 1)
+  const summaryCalls = requests.filter(r => r.purpose === 'compaction')
+  assert.ok(summaryCalls.length >= 2, 'a record set larger than one call is folded, not sent as one huge request')
+  assert.ok(summaryCalls.every(r => JSON.stringify(r.messages).length < 700_000), 'each fold stays within the per-call character cap')
   const answers = requests.filter(r => !r.purpose)
   assert.equal(answers.length, 1, 'the oversized attempt must never reach the underlying provider')
   assert.ok(JSON.stringify(answers[0].messages).length < 10000)
@@ -75,7 +77,7 @@ try {
   assert.ok(attempt >= 0 && attempt < events.findIndex(e => e.type === 'compaction/start'), 'preflight overflow must precede compaction')
   assert.ok(answers[0].messages.some(m => m.role === 'user' && m.source?.kind === 'user' && m.content.some(b => b.type === 'text' && b.text === 'Latest synthetic request.')), 'current user remains a separate exact user message')
   assert.equal(seed.snapshotEvents().length, 24)
-  console.log('✓ 90% complete-request preflight triggers real compaction then exactly one smaller successful provider request')
+  console.log('✓ a request over the physical ceiling compacts through folded checkpoint calls, then one smaller provider request')
   requests = []; partial = true
   const before = agent.session.snapshotEvents().length
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Synthetic late failure.' }] }))

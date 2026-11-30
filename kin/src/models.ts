@@ -9,7 +9,7 @@
  * An empty lane speaks with DSH's default model. Credentials stay in DSH.
  */
 import { randomUUID } from 'node:crypto'
-import { CONTEXT_WINDOW, OUTPUT_BUDGET, estimateRequestTokens, requestThreshold } from './model-budget.js'
+import { CONTEXT_WINDOW, OUTPUT_BUDGET, declaredWindow, estimateRequestTokens, physicalCeiling } from './model-budget.js'
 import { answerText, modelOutput } from './model-output.js'
 import { KIN_REPLY_TOOL, replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
@@ -127,7 +127,7 @@ export class KinModel extends LlmAdapter {
   /** Providers that rejected every tool definition; their next replies are plain text so they are not lost. */
   private readonly noTools = new Set<string>()
 
-  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[], private readonly replyTool = replyToolEnabled()) {
+  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[], private readonly replyTool = replyToolEnabled(), private readonly inputBudget = CONTEXT_WINDOW) {
     super()
   }
 
@@ -167,19 +167,30 @@ export class KinModel extends LlmAdapter {
   // Any route of the lane may take the turn, so the conversation must fit the smallest of them.
   override async resolveModel(_provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     const lane = laneOf(model)
-    const settled = await Promise.allSettled(this.routes(lane).map((route) => this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)))
-    const infos = settled.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []))
-    const sized = infos.flatMap((info) => (info.context ? [{ window: info.context.contextWindow, output: info.defaultMaxTokens ?? OUTPUT_BUDGET }] : []))
+    const sized = await this.sizedRoutes(lane, signal)
+    const infos = sized.map((route) => route.info)
     const images = infos.length > 0 && infos.every((info) => info.inputModalities?.includes('image'))
-    // What a request leaves for the conversation is its route's window less the output that route reserves:
-    // the lane says the smallest window and, as its own reservation, what makes the smallest such room.
-    const window = Math.min(...sized.map((route) => route.window))
-    const reserved = window - Math.min(...sized.map((route) => route.window - Math.min(OUTPUT_BUDGET, route.output)))
+    // What a request leaves for the conversation is the declared budget less the output that route reserves:
+    // the lane says the smallest window — narrowed to this deployment's budget — and, as its own reservation,
+    // what makes the smallest such room. DSH prices its pressure against exactly these two numbers.
+    const window = Math.min(...sized.map(({ window }) => window))
+    const declared = declaredWindow(window, this.inputBudget)
+    const reserved = declared - Math.min(...sized.map(({ output }) => declared - Math.min(OUTPUT_BUDGET, output)))
     return {
       provider: PROVIDER, id: lane, name: NAMES[lane],
       inputModalities: images ? ['text', 'image'] : ['text'],
-      ...(sized.length ? { context: { contextWindow: window }, ...(reserved > 0 ? { defaultMaxTokens: reserved } : {}) } : {}),
+      ...(sized.length ? { context: { contextWindow: declared }, ...(reserved > 0 ? { defaultMaxTokens: reserved } : {}) } : {}),
     }
+  }
+
+  /** Each route's own window and the output it reserves, paired with its model facts. */
+  private async sizedRoutes(lane: Lane, signal?: AbortSignal) {
+    const routes = this.routes(lane)
+    const settled = await Promise.allSettled(routes.map((route) => this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)))
+    return settled.flatMap((result, index) => (result.status !== 'fulfilled' || !result.value.context ? [] : [{
+      route: routes[index], info: result.value,
+      window: result.value.context.contextWindow, output: result.value.defaultMaxTokens ?? OUTPUT_BUDGET,
+    }]))
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -200,22 +211,28 @@ export class KinModel extends LlmAdapter {
       return { ...message, content, source: { ...message.source, replayState: undefined } }
     })
     const tokenCache = new Map<string, number>()
-    // This is after the loop assembled the newest system prompt, tools and incoming messages.
-    // A pressure finish here reaches DSH's normal compaction recovery before any route can answer.
+    // DSH owns the pressure decision: it prices this conversation with the usage the provider reported and
+    // compacts at its own ratio of the window declared above. This guard is only the physical floor — a route
+    // whose own window cannot hold the request is skipped, and the turn fails only when every route is over
+    // its ceiling. It never asks for a compression DSH has already decided is not due.
+    let eligible: Set<string> | undefined
     if (options.sessionId && !options.purpose) {
+      const sized = await this.sizedRoutes(lane, options.signal)
       const info = await this.resolveModel(PROVIDER, lane, options.signal)
-      if (info.context) {
-        const output = options.maxTokens ?? info.defaultMaxTokens ?? 0
-        const threshold = requestThreshold(info.context.contextWindow, output)
-        const estimates = this.routes(lane).map(route => {
-          const request = modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route)
-          return estimateRequestTokens(request, this.ctx.llm.imageRequestPricing(route.provider, route.model),
-            ref => this.ctx.llm.fileRequestText(ref), tokenCache)
-        })
-        const estimate = Math.max(...estimates)
-        if (estimate >= threshold) {
+      const output = options.maxTokens ?? info.defaultMaxTokens ?? 0
+      const estimates = sized.map(({ route }) => estimateRequestTokens(
+        modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route),
+        this.ctx.llm.imageRequestPricing(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref), tokenCache))
+      const room = sized.flatMap(({ route, window }, index) => {
+        const ceiling = physicalCeiling(window, output)
+        return estimates[index] < ceiling ? [{ key: route.provider + '/' + route.model, ceiling }] : []
+      })
+      if (sized.length) {
+        eligible = new Set(room.map(({ key }) => key))
+        if (!room.length) {
+          const tightest = Math.min(...sized.map(({ window }) => physicalCeiling(window, output)))
           yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED',
-            message: `Request preflight: estimated ${estimate} input tokens reaches ${threshold}; context ${info.context.contextWindow}, output reservation ${output}. Compact before generation.` } } }
+            message: `Request preflight: estimated ${Math.max(...estimates)} input tokens exceeds every route's physical ceiling (tightest ${tightest}); context ${info.context?.contextWindow ?? 0}, output reservation ${output}. Compact before generation.` } } }
           return
         }
       }
@@ -227,7 +244,8 @@ export class KinModel extends LlmAdapter {
     const key = (route: Route) => route.provider + '/' + route.model
     const cool = (route: Route) => (this.cooling.get(key(route))?.until ?? 0) > Date.now()
     const routes = this.routes(lane)
-    const order = [...routes.filter((route) => !cool(route)), ...routes.filter(cool)]
+    const allowed = (route: Route) => eligible === undefined || eligible.has(key(route))
+    const order = [...routes.filter((route) => !cool(route) && allowed(route)), ...routes.filter((route) => cool(route) && allowed(route))]
     for (const [index, route] of order.entries()) {
       if (options.signal?.aborted) return
       const withReplyTool = Boolean(target && this.replyTool && !this.noReplyTool.has(key(route)) && !this.noTools.has(key(route)))

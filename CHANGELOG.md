@@ -1,3 +1,10 @@
+## 2026-11-30 — Let DSH price the context; fold a checkpoint instead of losing the turn
+
+- Declare the deployment's input budget to DSH (`inputBudget`, default 648,000; a smaller physical window still wins) and let DSH's token meter — provider-reported usage, not a local BPE count — trigger compaction at its own ratio; the adapter's preflight drops to a physical floor that skips only the routes that cannot hold the request. KIN no longer asks for a compression DSH has decided is not due.
+- Count only what an adapter puts on the wire in `estimateRequestTokens`: content blocks, the system prompt and the tool schemas. Message `source` (which carries its own copy of a snapshot's text under `sections`) and `toolHistory` never leave this process, and pricing them turned a measured 93k-token turn into a 605,679-token refusal.
+- Fold a checkpoint: records are batched at 500k characters and each batch carries the checkpoint so far, so a long history still compacts in one summary; a rejected checkpoint leaves the model's own words in the deployment log and gets one repair turn before recovery gives up.
+- Update the budget case in `kin/dev/e2e-models.mjs` (declared window, provenance ignored, physical ceiling) and the fold assertions in `kin/dev/e2e-budget.mjs`.
+
 ## 2026-11-30 — Keep her name beside the persona
 
 - Read her name from `<dataDir>/identity.json` (default `KIN`) and fill `{{name}}` in the persona at read time, so renaming her leaves the owner's text untouched; `POST /api/kin/identity` validates one to twenty-four characters and resyncs Core's copy at once.

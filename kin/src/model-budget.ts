@@ -1,4 +1,4 @@
-/** KIN's input-history ceiling is independent of an adapter's physical model capacity. */
+/** Complete-request token estimate and the input budget this adapter declares to its host. */
 import type { GenerateOptions, ImageBlock, LlmImageRequestPricing } from '@deepseek-ai/dsh-llm'
 import { Tiktoken } from 'js-tiktoken/lite'
 import cl100k from 'js-tiktoken/ranks/cl100k_base'
@@ -6,6 +6,7 @@ import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 
 let tokenizer: Tiktoken | undefined
 
+/** KIN's default input-history budget; a deployment may narrow it with the plugin's `inputBudget`. */
 export const CONTEXT_WINDOW = 648_000
 /** Auto-compact an idle session when no activity occurs for 1 hour and history exceeds 256k tokens. */
 export const IDLE_COMPACT_TOKENS = 256_000
@@ -15,29 +16,47 @@ export const OUTPUT_BUDGET = 128_000
 export const PRESSURE_RATIO = 0.9
 export const HEADROOM_TOKENS = 32_768
 
-/** Reserve the requested completion and a margin before a model starts producing visible output. */
-export function requestThreshold(window: number, output: number): number {
+/**
+ * The window KIN declares to DSH: the smallest route's own capacity, narrowed by the deployment budget.
+ * DSH owns the pressure decision — its token meter prices what the provider reported, so its threshold
+ * is comparable with what the provider actually charges, and it compacts before this ceiling is near.
+ */
+export function declaredWindow(window: number, budget = CONTEXT_WINDOW): number {
   if (window <= 0) return 0
-  const reserve = output + HEADROOM_TOKENS
-  const boundedReserve = window < 320_000 ? Math.min(reserve, Math.floor(window * 0.4)) : reserve
-  return Math.max(window < 320_000 ? Math.floor(window * 0.5) : 0, Math.floor(Math.min(CONTEXT_WINDOW * PRESSURE_RATIO, window - boundedReserve)))
+  return budget > 0 ? Math.min(window, budget) : window
 }
 
 /**
- * BPE estimate of the complete request, including tool updates, arguments/results and expanded files.
+ * What one route can physically hold once its own output reservation and the headroom are paid.
+ * A request at or above this never reaches that route: the guard skips it instead of asking DSH to
+ * compress, which is DSH's call to make from its own measurement.
+ */
+export function physicalCeiling(window: number, output: number): number {
+  if (window <= 0) return 0
+  const reserve = output + HEADROOM_TOKENS
+  const boundedReserve = window < 320_000 ? Math.min(reserve, Math.floor(window * 0.4)) : reserve
+  return Math.max(window < 320_000 ? Math.floor(window * 0.5) : 0, Math.floor(window - boundedReserve))
+}
+
+/**
+ * BPE estimate of the complete request, including tool definitions, arguments/results and expanded files.
+ * Only what an adapter puts on the wire is counted: content blocks, the system prompt and the tool schemas.
+ * Message provenance (`source`, ids, a snapshot's own copy of its text under `source.sections`) and
+ * `toolHistory` never leave this process — pricing them inflated a 90k-token request to 600k here and
+ * tripped the budget guard long before the provider saw any pressure.
  * Bounded chunks avoid quadratic work on long unbroken strings. Chunk boundaries can slightly
  * overcount; cl100k is a shared estimate, not a claim to reproduce every provider's tokenizer.
  */
 export function estimateRequestTokens(options: GenerateOptions, imagePricing?: LlmImageRequestPricing,
   fileText?: (ref: FileAttachmentRef) => string, cache = new Map<string, number>()): number {
   const images: ImageBlock[] = []
-  const messages = options.messages.map(message => ({ ...message, content: message.content.map(block => {
+  const messages = options.messages.map(message => ({ role: message.role, content: message.content.map(block => {
     if (block.type === 'image') { images.push(block); return { type: 'image' } }
     if (block.type === 'file' && fileText) return { type: 'text', text: fileText(block.attachment) }
     return block
   }) }))
   const prices = imagePricing?.priceImages(images)
-  const text = JSON.stringify({ system: options.system, messages, tools: options.tools, toolHistory: options.toolHistory,
+  const text = JSON.stringify({ system: options.system, messages, tools: options.tools,
     imageText: prices?.map(price => price.text) })
   // Unknown image routes get a conservative visual allowance; known adapters own exact image projection.
   const visual = prices?.reduce((sum, price) => sum + price.visualTokens, 0) ?? images.length * 16_384

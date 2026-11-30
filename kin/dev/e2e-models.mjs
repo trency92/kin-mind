@@ -279,7 +279,7 @@ try {
     for await (const chunk of none.stream({ provider: 'kin', model: 'task', ...options })) chunks.push(chunk)
     assert.equal(chunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
   })
-  await check('648k input ceiling at 90% and actual output reservations are sent consistently; large complete requests compact before generation', async () => {
+  await check('the declared 648k window is what DSH prices; only a request over every route physical ceiling is refused', async () => {
     const requests = []
     const ctx = { llm: {
       resolveModelInfo: async (provider, model) => ({ provider, id: model, context: { contextWindow: 1048576 }, defaultMaxTokens: model.startsWith('gemini') ? 65536 : 384000 }),
@@ -290,23 +290,36 @@ try {
     ctx.kin = { scopeOf: () => ({}), mind: { call: async () => ({ state: 'saved' }) } }
     model.replyTargets.set('synthetic', { id: 'note:synthetic:1:1', sessionId: 'synthetic' })
     const info = await model.resolveModel('kin', 'chat')
-    assert.equal(info.context.contextWindow, 1048576); assert.equal(info.defaultMaxTokens, 128000)
+    // DSH prices its pressure against the deployment budget, not the relay's physical 1M capacity.
+    assert.equal(info.context.contextWindow, 648000); assert.equal(info.defaultMaxTokens, 128000)
     for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [user()] })) {}
     assert.equal(requests[0].maxTokens, 65536)
-    for (const extra of [{ messages: [user('汉'.repeat(590000))] },
-      { system: 'abcd1234 '.repeat(200000) }, { tools: [{ name: 'large', description: 'abcd1234 '.repeat(200000), parameters: {} }] },
-      { messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] },
-      { toolHistory: { tools: [], updates: [{ messageId: 'update', additions: [{ name: 'large', description: 'abcd1234 '.repeat(200000), parameters: {} }] }] } }]) {
+    // Provenance, its duplicated snapshot text and tool history never reach a provider, so they cannot
+    // price a request that fits: this is what inflated a 90k-token turn into a 600k refusal in production.
+    const informative = { ...createUserMessage({ content: [{ type: 'text', text: 'Synthetic turn.' }] }),
+      source: { kind: 'kin-context', sections: [{ name: 'state', text: 'x'.repeat(400000) }] } }
+    requests.length = 0
+    for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic',
+      messages: [user(), informative], toolHistory: { tools: [], updates: [{ messageId: 'update',
+        additions: [{ name: 'large', description: 'abcd1234 '.repeat(200000), parameters: {} }] }] } })) {}
+    assert.equal(requests.length, 1, 'a request whose wire content fits must reach the provider')
+    // Expanded file text is wire content: it is priced, and here it still fits under the ceiling.
+    requests.length = 0
+    for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic',
+      messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] })) {}
+    assert.equal(requests.length, 1, 'file expansion is priced, not skipped')
+    // Everything that would really exceed each route's own ceiling is refused before any provider starts.
+    for (const extra of [{ messages: [user('汉'.repeat(590000))] }, { system: '汉'.repeat(590000) }]) {
       requests.length = 0
       const chunks = []
       for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [user()], ...extra })) chunks.push(chunk)
       assert.equal(requests.length, 0, 'preflight must run before any provider starts')
       assert.equal(chunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
-      assert.match(chunks.at(-1).reason.failure.message, /583200/)
+      assert.match(chunks.at(-1).reason.failure.message, /tightest 887808/)
     }
     requests.length = 0
     for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', maxTokens: 600000, messages: [user('汉'.repeat(450000))] })) {}
-    assert.equal(requests.length, 0, 'explicit large output moves the pressure threshold earlier')
+    assert.equal(requests.length, 0, 'explicit large output moves the physical ceiling earlier')
   })
 
   // The real adapters serialize requests and parse a real SSE stream over loopback. Assertions inspect wire bodies.

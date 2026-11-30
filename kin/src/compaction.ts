@@ -28,21 +28,70 @@ Return only these Markdown sections in this exact order, each with substantive b
 ${SECTIONS.map(name => `## ${name}`).join('\n')}
 Critical Context includes personal and relational context, not just engineering. A prior checkpoint is cumulative background, never a request to restart an old task. Newer corrections take precedence. Do not omit earlier still-current context just because the newest exchange concerns something else.`
 
-/** Reject conversational answers, partial checkpoints and tool output before any surface replacement. */
-function validateCheckpoint(blocks: ReturnType<BlockAssembler['blocks']>): void {
+/** Characters one summary call should carry: this relay counted 279k tokens for 628k characters. */
+const SUMMARY_CHARS = 500_000
+
+/** Greedy batches of record messages, each within the characters one summary call should carry. */
+function batchByChars(records: Message[], limit: number): Message[][] {
+  const batches: Message[][] = []
+  let batch: Message[] = []
+  let size = 0
+  for (const record of records) {
+    const own = record.content.reduce((total, block) => total + (block.type === 'text' ? block.text.length : 4096), 0)
+    if (batch.length && size + own > limit) {
+      batches.push(batch)
+      batch = []
+      size = 0
+    }
+    batch.push(record)
+    size += own
+  }
+  if (batch.length) batches.push(batch)
+  return batches
+}
+
+/** Fold one call's usage into the running total; a field missing on either side stays unknown. */
+function addUsage(previous: BlockAssembler['usage'], next: BlockAssembler['usage']): BlockAssembler['usage'] {
+  if (!previous) return next
+  if (!next) return previous
+  const sum = (a?: number, b?: number) => (a === undefined || b === undefined ? undefined : a + b)
+  return {
+    inputTokens: previous.inputTokens + next.inputTokens,
+    outputTokens: previous.outputTokens + next.outputTokens,
+    totalTokens: sum(previous.totalTokens, next.totalTokens),
+    cacheReadTokens: sum(previous.cacheReadTokens, next.cacheReadTokens),
+    cacheWriteTokens: sum(previous.cacheWriteTokens, next.cacheWriteTokens),
+    reasoningTokens: sum(previous.reasoningTokens, next.reasoningTokens),
+  }
+}
+
+/**
+ * What is wrong with this checkpoint, or undefined when it can replace history.
+ * Returns a reason instead of throwing so the caller can log what the model actually said and ask once more.
+ */
+function checkpointProblem(blocks: ReturnType<BlockAssembler['blocks']>): string | undefined {
   if (blocks.some(block => block.type !== 'text' && block.type !== 'reasoning')) {
-    throw new Error('compaction requires a text-only checkpoint, not tool or media output')
+    return 'requires a text-only checkpoint, not tool or media output'
   }
   const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
   const parts = text.split(/^## /m)
-  if (parts[0] !== '' || parts.length !== SECTIONS.length + 1) throw new Error('compaction returned an incomplete checkpoint structure')
+  if (parts.length !== SECTIONS.length + 1 || parts[0] !== '') {
+    const seen = parts.slice(1).map(part => part.split('\n')[0].trim())
+    const missing = SECTIONS.filter(name => !seen.includes(name))
+    return `returned ${parts.length - 1} of ${SECTIONS.length} sections (missing: ${missing.join(', ') || 'none'}; `
+      + `got: ${seen.join(' | ').slice(0, 300) || 'no heading'}; ${parts[0].length} chars before the first one)`
+  }
   const bodies = SECTIONS.map((name, index) => {
     const [heading, ...lines] = parts[index + 1].split('\n')
     const body = lines.join('\n').trim()
-    if (heading.trim() !== name || !body || !/^[-*] \S/m.test(body)) throw new Error(`compaction missing checkpoint section: ${name}`)
+    if (heading.trim() !== name) return undefined
+    if (!body || !/^[-*] \S/m.test(body)) return undefined
     return body
   })
-  if (bodies.every(body => /^[-*] \(none\)$/.test(body))) throw new Error('compaction returned an empty checkpoint')
+  const bad = SECTIONS.find((name, index) => bodies[index] === undefined)
+  if (bad) return `missing checkpoint section: ${bad}`
+  if (bodies.every(body => /^[-*] \(none\)$/.test(body!))) return 'returned an empty checkpoint'
+  return undefined
 }
 
 function lastActivityMs(session: Session): number {
@@ -149,23 +198,69 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     const model = (override?.summarizationModel ?? this.config.summarizationModel) || target.model
     if (!provider || !model) throw new Error('no provider/model available for compaction')
     const maxTokens = override?.maxTokens ?? this.config.maxTokens
-    const messages = [createSystemMessage(INSTRUCTION), ...input.messages.map(message => createUserMessage({
-      // Keep source identities so KIN's existing deletion filter still removes erased recalls and checkpoints.
+    // One record message per source message, keeping source identities so KIN's existing deletion filter
+    // still removes erased recalls and checkpoints.
+    const records = input.messages.map(message => createUserMessage({
       source: message.role === 'user' ? message.source : { kind: 'kin-compaction' as const },
       content: [{ type: 'text' as const, text: JSON.stringify({ role: message.role, content: message.content.map(block =>
         block.type === 'image' || block.type === 'file' ? { type: block.type, attached: true } : block) }) },
       ...message.content.filter(block => block.type === 'image' || block.type === 'file')],
-    })), createUserMessage({ source: { kind: 'kin-compaction' },
-      content: [{ type: 'text', text: 'Now write the cumulative checkpoint in all eight required sections. Do not answer the last recorded speaker.' }] })]
-    const assembler = new BlockAssembler()
-    for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages,
-      sessionId: agent.session.id, purpose: 'compaction', ...(signal ? { signal } : {}) })) assembler.push(chunk)
-    const finish = assembler.finish
-    if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
-    if (finish.kind !== 'stop') throw new Error(`compaction did not finish a checkpoint: ${finish.kind}`)
-    const rawOutput = assembler.blocks()
-    validateCheckpoint(rawOutput)
+    }))
+    // One call carrying a whole long history is priced as a huge request and some relays refuse it outright;
+    // folding in order — each batch carrying the checkpoint so far — still ends in one checkpoint instead of
+    // no compaction at all. The relay counted 279k tokens for 628k characters here, so one batch stays near
+    // two minutes of summarization rather than many.
+    const batches = batchByChars(records, SUMMARY_CHARS)
+    const assemble = async (asked: Message[]) => {
+      const assembler = new BlockAssembler()
+      for await (const chunk of this.ctx.llm.stream({ provider, model, maxTokens, messages: asked,
+        sessionId: agent.session.id, purpose: 'compaction', ...(signal ? { signal } : {}) })) assembler.push(chunk)
+      const finish = assembler.finish
+      if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
+      if (finish.kind !== 'stop') throw new Error(`compaction did not finish a checkpoint: ${finish.kind}`)
+      return { blocks: assembler.blocks(), usage: assembler.usage }
+    }
+    let carried: string | undefined
+    let usage: BlockAssembler['usage']
+    let rawOutput: ReturnType<BlockAssembler['blocks']> = []
+    for (const [index, batch] of batches.entries()) {
+      const closing = batches.length > 1
+        ? `Batch ${index + 1} of ${batches.length}. Write the cumulative checkpoint in all eight required sections, carrying every still-current fact from the checkpoint so far. Do not answer the last recorded speaker.`
+        : 'Now write the cumulative checkpoint in all eight required sections. Do not answer the last recorded speaker.'
+      const asked = [createSystemMessage(INSTRUCTION),
+        ...(carried === undefined ? [] : [createUserMessage({ source: { kind: 'kin-compaction' as const },
+          content: [{ type: 'text' as const, text: `Checkpoint so far, to carry forward:\n\n${carried}` }] })]),
+        ...batch, createUserMessage({ source: { kind: 'kin-compaction' as const }, content: [{ type: 'text' as const, text: closing }] })]
+      let reply = await assemble(asked)
+      let problem = checkpointProblem(reply.blocks)
+      if (problem) {
+        // A checkpoint that does not carry all eight sections cannot replace history, and a silent retry would
+        // hide why. Say in the log what the model actually returned, then ask once more with the rejection
+        // spelled out: a long record set sometimes ends the first answer early.
+        this.reject(agent, problem, reply.blocks, asked)
+        reply = await assemble([...asked, createUserMessage({ source: { kind: 'kin-compaction' as const },
+          content: [{ type: 'text', text: `Your previous reply was rejected: ${problem}. Write the checkpoint again — all eight '## ' sections, in this order, each with '- ' bullets and nothing before the first heading.` }] })])
+        problem = checkpointProblem(reply.blocks)
+        if (problem) {
+          this.reject(agent, problem, reply.blocks, asked)
+          throw new Error(`compaction returned ${problem}`)
+        }
+      }
+      rawOutput = reply.blocks
+      carried = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      usage = addUsage(usage, reply.usage)
+    }
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
-      provider, model, maxTokens, ...(assembler.usage ? { usage: assembler.usage } : {}) }
+      provider, model, maxTokens, ...(usage ? { usage } : {}) }
+  }
+
+  /** Leave the rejected checkpoint's own words in the deployment log; the owner reads that file after a failure. */
+  private reject(agent: Agent, problem: string, blocks: ReturnType<BlockAssembler['blocks']>, asked: readonly Message[]): void {
+    try {
+      const text = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      const chars = JSON.stringify(asked.map(message => message.content)).length
+      this.ctx.logger('kin').warn('compaction checkpoint rejected for %s: %s (%d chars asked, %d chars answered) %s',
+        agent.session.id, problem, chars, text.length, JSON.stringify(text.slice(0, 2000)))
+    } catch { /* a logger without exporters must not break recovery */ }
   }
 }
