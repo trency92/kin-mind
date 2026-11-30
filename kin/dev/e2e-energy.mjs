@@ -72,12 +72,29 @@ try {
       `v${rereadPreset.body.energy?.config_version}, ${JSON.stringify(rereadPreset.body.energy?.costs)}`)
   }
 
-  // The existing 「会累」 switch and these dials share the same live state; turning it on keeps the saved numbers.
+  // The 「会累」 switch and these dials share the same live state; the switch answer must carry the state
+  // it just saved, so the page can show it without waiting for another read.
   const enabled = await page('talk/choices', { energy: true })
   const live = await page('energy')
-  check('「会累」 turns on without losing the saved dials', enabled.status === 200 && live.body.energy.enabled === true
+  check('「会累」 turns on and answers with the saved state', enabled.status === 200 && enabled.body.saved === true
+    && enabled.body.energy?.enabled === true && sameDials(enabled.body.energy, enduring) && enabled.body.energy.config_version === 5,
+    `v${enabled.body.energy?.config_version}`)
+  check('「会累」 turns on without losing the saved dials', live.status === 200 && live.body.energy.enabled === true
     && sameDials(live.body.energy, enduring) && live.body.energy.config_version === 5,
     `v${live.body.energy.config_version}`)
+
+  const disabled = await page('talk/choices', { energy: false })
+  check('「会累」 turns off and answers with the saved state', disabled.status === 200
+    && disabled.body.energy?.enabled === false && sameDials(disabled.body.energy, enduring)
+    && disabled.body.energy.config_version === 6, `v${disabled.body.energy?.config_version}`)
+  const off = await page('energy')
+  check('the switch answer matches the next read', off.body.energy.enabled === false
+    && off.body.energy.config_version === 6 && sameDials(off.body.energy, enduring), `v${off.body.energy.config_version}`)
+
+  const reenabled = await page('talk/choices', { energy: true })
+  check('「会累」 turns back on and answers with the saved state', reenabled.status === 200
+    && reenabled.body.energy?.enabled === true && reenabled.body.energy.config_version === 7,
+    `v${reenabled.body.energy?.config_version}`)
 
   const bad = [
     ['reply below 0.1', { ...medium, costs: { ...medium.costs, reply: 0.05 } }, '0.1 到 10'],
@@ -94,11 +111,11 @@ try {
     check(`refuses ${name}`, refused.status === 500 && String(refused.body.error).includes(text), `${refused.status} ${refused.body.error ?? ''}`)
   }
   const still = await page('energy')
-  check('a refused save leaves the live state alone', still.body.energy.config_version === 5
+  check('a refused save leaves the live state alone', still.body.energy.config_version === 7
     && sameDials(still.body.energy, enduring), `v${still.body.energy.config_version}`)
 
   const edges = await page('energy', dials(costs(0.1, 10, 0.1, 10, 0.1), 0.1, 30, 0.1))
-  check('the range edges are accepted', edges.status === 200 && edges.body.energy.config_version === 6, `v${edges.body.energy.config_version}`)
+  check('the range edges are accepted', edges.status === 200 && edges.body.energy.config_version === 8, `v${edges.body.energy.config_version}`)
 } finally {
   dsh.kill('SIGTERM')
   await Promise.race([new Promise((done) => dsh.once('exit', done)), new Promise((done) => setTimeout(done, 5000))])

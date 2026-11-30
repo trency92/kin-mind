@@ -178,16 +178,18 @@ interface EnergyContext {
 }
 
 /** The page only needs the dials and her current reading, not Core's whole projection. */
-const energyOf = (context: EnergyContext) => ({
-  enabled: context.enabled === true,
-  value: context.value ?? 0,
-  tier: context.tier ?? 'normal',
-  config_version: context.config_version ?? 0,
-  costs: Object.fromEntries(ENERGY_COSTS.map((key) => [key, context.costs?.[key] ?? 0])) as Record<EnergyCost, number>,
-  recovery_per_hour: context.recovery_per_hour ?? 0,
-  settling_recovery_per_hour: context.settling_recovery_per_hour ?? 0,
-  rest_recovery_per_hour: context.rest_recovery_per_hour ?? 0,
-})
+export function energyOf(context: EnergyContext) {
+  return {
+    enabled: context.enabled === true,
+    value: context.value ?? 0,
+    tier: context.tier ?? 'normal',
+    config_version: context.config_version ?? 0,
+    costs: Object.fromEntries(ENERGY_COSTS.map((key) => [key, context.costs?.[key] ?? 0])) as Record<EnergyCost, number>,
+    recovery_per_hour: context.recovery_per_hour ?? 0,
+    settling_recovery_per_hour: context.settling_recovery_per_hour ?? 0,
+    rest_recovery_per_hour: context.rest_recovery_per_hour ?? 0,
+  }
+}
 
 export function apply(ctx: Context, config: Config) {
   const log = (message: string) => ctx.logger('kin').info(message)

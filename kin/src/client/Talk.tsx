@@ -2,7 +2,7 @@
  * Her own ways (talk/ on the host): whether answering, and when, is hers to decide; whether she tires.
  */
 import { useEffect, useState } from 'react'
-import { api, useApi } from './api.js'
+import { api, invalidateApi, useApi } from './api.js'
 
 interface Talk {
   /** Replies she is holding to give later. */
@@ -23,12 +23,29 @@ export function TalkSettings() {
 
 function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
   const [state, setState] = useState({ reply: data.replyChoice === 'autonomous', energy: data.energy.enabled })
+  const [saving, setSaving] = useState<'reply' | 'energy'>()
+  const [problem, setProblem] = useState<string>()
   useEffect(() => setState({ reply: data.replyChoice === 'autonomous', energy: data.energy.enabled }), [data])
   const flip = (key: 'reply' | 'energy') => {
-    const value = !state[key]
+    if (saving) return
+    const before = state[key]
+    const value = !before
     setState({ ...state, [key]: value })
-    api('api/kin/talk/choices', key === 'reply' ? { replyChoice: value ? 'autonomous' : 'always' } : { energy: value })
-      .then(onSaved, () => setState(state))
+    setSaving(key)
+    setProblem(undefined)
+    api<{ saved: boolean; energy?: Energy }>('api/kin/talk/choices', key === 'reply' ? { replyChoice: value ? 'autonomous' : 'always' } : { energy: value })
+      .then((answer) => {
+        if (answer.energy) {
+          setState((current) => ({ ...current, energy: answer.energy!.enabled }))
+          invalidateApi('api/kin/energy')
+          for (const listener of energyListeners) listener(answer.energy)
+        }
+        if (key === 'reply') onSaved()
+      }, (reason: Error) => {
+        setState((current) => ({ ...current, [key]: before }))
+        setProblem(reason.message)
+      })
+      .finally(() => setSaving(undefined))
   }
   return (
     <section className="kin-card">
@@ -42,15 +59,17 @@ function OwnWays({ data, onSaved }: { data: Talk; onSaved: () => void }) {
           </span>
         </div>
         <button type="button" role="switch" aria-checked={state.reply} aria-label="回不回、什么时候回，她自己定"
-          className="kin-switch" onClick={() => flip('reply')} />
+          className="kin-switch" disabled={saving === 'reply'} onClick={() => flip('reply')} />
       </div>
       <div className="kin-switch-row">
         <div>
           <p>会累</p>
           <span className="kin-dim">聊得多、做得多会累，歇一歇会回来；累的时候说话不太一样，也可能晚点再回你</span>
         </div>
-        <button type="button" role="switch" aria-checked={state.energy} aria-label="会累" className="kin-switch" onClick={() => flip('energy')} />
+        <button type="button" role="switch" aria-checked={state.energy} aria-label="会累" className="kin-switch"
+          disabled={saving === 'energy'} onClick={() => flip('energy')} />
       </div>
+      {problem ? <p className="kin-error">{problem}</p> : null}
     </section>
   )
 }
@@ -76,6 +95,9 @@ interface Energy extends EnergyDials {
 interface EnergyAnswer {
   energy: Energy
 }
+
+/** The 「会累」 switch above and the dials below share one saved state; a switch save tells the card at once. */
+const energyListeners = new Set<(energy: Energy) => void>()
 
 type EnergyForm = Record<EnergyField, string>
 
@@ -160,6 +182,11 @@ const energyDials = (form: EnergyForm): EnergyDials => {
 export function EnergySettings() {
   const { data, error } = useApi<EnergyAnswer>('api/kin/energy')
   const [saved, setSaved] = useState<Energy>()
+  // Every listener removes itself on unmount, so no setState after the page is left.
+  useEffect(() => {
+    energyListeners.add(setSaved)
+    return () => { energyListeners.delete(setSaved) }
+  }, [])
   if (error) {
     return (
       <section className="kin-card">
@@ -182,10 +209,34 @@ function EnergyCard({ initial, onSaved }: { initial: Energy; onSaved: (energy: E
     setForm(energyForm(initial))
   }, [initial])
   const selected = ENERGY_PRESETS.find((preset) => ENERGY_FIELDS.every((field) => Math.abs(Number(form[field.key]) - Number(preset.values[field.key])) < 0.0001))
-  const applyPreset = (preset: (typeof ENERGY_PRESETS)[number]) => {
-    setForm(preset.values)
-    setState('idle')
+  // One save path for the 保存 button and a preset: the answer is written back, and a failure puts the old view back.
+  const persist = (dials: EnergyDials, rollback?: EnergyForm) => {
+    setState('saving')
     setProblem(undefined)
+    api<EnergyAnswer>('api/kin/energy', dials)
+      .then((answer) => {
+        setEnergy(answer.energy)
+        setForm(energyForm(answer.energy))
+        onSaved(answer.energy)
+        setState('saved')
+      })
+      .catch((reason: Error) => {
+        if (rollback) setForm(rollback)
+        setProblem(reason.message)
+        setState('idle')
+      })
+  }
+  const applyPreset = (preset: (typeof ENERGY_PRESETS)[number]) => {
+    if (state === 'saving') return
+    const before = form
+    setForm(preset.values)
+    try {
+      persist(energyDials(preset.values), before)
+    } catch (reason) {
+      setForm(before)
+      setProblem((reason as Error).message)
+      setState('idle')
+    }
   }
   const change = (key: EnergyField, value: string) => {
     setForm((current) => ({ ...current, [key]: value }))
@@ -201,19 +252,7 @@ function EnergyCard({ initial, onSaved }: { initial: Energy; onSaved: (energy: E
       setState('idle')
       return
     }
-    setState('saving')
-    setProblem(undefined)
-    api<EnergyAnswer>('api/kin/energy', dials)
-      .then((answer) => {
-        setEnergy(answer.energy)
-        setForm(energyForm(answer.energy))
-        onSaved(answer.energy)
-        setState('saved')
-      })
-      .catch((reason: Error) => {
-        setProblem(reason.message)
-        setState('idle')
-      })
+    persist(dials)
   }
   return (
     <section className="kin-card">
@@ -222,13 +261,14 @@ function EnergyCard({ initial, onSaved }: { initial: Energy; onSaved: (energy: E
         <span className="kin-energy"><b className="kin-numeral">{Math.round(energy.value)}</b> 精力</span>
       </div>
       <p className="kin-hint">
-        她累得快不快、歇过来要多久。选一档，也可以自己细调；保存后下一次回复就用新的
+        她累得快不快、歇过来要多久。选一档会立即保存，也可以自己细调后点保存；下一次回复就用新的
         {energy.enabled ? '' : '；「会累」还关着，打开后才按这些来'}。
       </p>
       <div className="kin-energy-presets" role="group" aria-label="精力预设">
         {ENERGY_PRESETS.map((preset) => (
           <button key={preset.key} type="button" className="kin-btn" aria-pressed={selected?.key === preset.key}
-            data-primary={selected?.key === preset.key ? '' : undefined} onClick={() => applyPreset(preset)}>
+            data-primary={selected?.key === preset.key ? '' : undefined} disabled={state === 'saving'}
+            onClick={() => applyPreset(preset)}>
             {preset.label}
           </button>
         ))}

@@ -11,6 +11,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { randomUUID } from 'node:crypto'
 import type { Host } from '../index.js'
+import { energyOf } from '../index.js'
 import { probe, type Route } from '../models.js'
 import { stamp } from '../render.js'
 
@@ -133,8 +134,13 @@ export function talk(host: Host) {
           command_id: randomUUID(), text: REPLY_CHOICE[replyChoice], preferences: { reply_choice: replyChoice },
         })
       }
-      if (typeof energy === 'boolean') await mind.call('energy-configure', { enabled: energy })
-      return { saved: true }
+      // The switch answers with the state it just saved, so the page needs no second read to show it.
+      let energyState: ReturnType<typeof energyOf> | undefined
+      if (typeof energy === 'boolean') {
+        const answer = await mind.call('energy-configure', { enabled: energy })
+        energyState = energyOf(answer.energy_context)
+      }
+      return { saved: true, ...(energyState ? { energy: energyState } : {}) }
     },
   })
 
