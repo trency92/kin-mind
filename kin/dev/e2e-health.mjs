@@ -3,7 +3,7 @@
 // route, with what to do, and in DSH's log. A freeze stops her heartbeat and memory worker and holds across a
 // restart; a thaw starts both again.
 // Usage: node dev/e2e-health.mjs        (run `npm run build` first; about a minute)
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { bootDsh, kinDir, PACE, repo, signIn, stopDsh } from './env.mjs'
 
@@ -36,6 +36,17 @@ try {
   checks['a dead task route shows on the health route, with what to do'] = lane?.level === 'error' && lane.detail.includes('nowhere/gone') && Boolean(lane.todo)
   checks['a stopped memory worker shows on the health route'] = problem(seen.broken, 'worker')?.level === 'error'
   checks['problems reach DSH\'s log'] = readFileSync(out + '.log', 'utf8').includes('health: 做事线接不上模型')
+
+  // A degradation written by a path that gave something up shows on her page, so "it answered but did not really
+  // remember" is visible instead of living only in a log.
+  writeFileSync(join(repo, '.dev', 'e2e-health', 'kin-data', 'degradations.json'), JSON.stringify([
+    { at: new Date().toISOString(), kind: 'compaction-fallback', detail: 'synthetic summarizer refused' },
+    { at: new Date().toISOString(), kind: 'compaction-fallback', detail: 'synthetic summarizer refused' },
+  ]))
+  seen.degraded = await page.post('api/kin/health/check', {})
+  const degraded = problem(seen.degraded, 'degrade:compaction-fallback')
+  checks['a degradation shows on the health route, counted, with what to do'] = degraded?.level === 'warn'
+    && degraded.title.includes('2 次') && degraded.detail.includes('synthetic summarizer refused') && Boolean(degraded.todo)
 
   const beating = seen.broken.now.lastMinute
   seen.frozen = await page.post('api/kin/health/freeze', { frozen: true })
