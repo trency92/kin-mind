@@ -41,7 +41,8 @@
 
 ## 还没解决的
 
-- **本地 BPE 与 provider 计数的差距仍在**（今天约 3–4 倍，中文重）。护栏因此比 DSH 的证据更保守：它会在 22–25 万实测时就要求压缩，比 DSH 的 48.7 万早。要彻底消掉这个差，得让预算判断只用 provider 回报的 usage（DSH 的 meter 有，但 adapter 在 `stream()` 里拿不到 Session），或者按路线标定一个系数。
-- **`SUMMARY_CHARS` 是按这一次实测定的**（62.8 万字符 → 27.9 万 token）。换 tokenizer 或换 relay 后要重新标一次，否则单批可能又超物理上限。
+- **估算与 provider 计数仍不同源**：现在用的是字符分类上界（CJK×2、ASCII 字母数字与空白 ÷3、标点每个 1 token）。同一份 66 万字符的真实负载给 453k，cl100k 给 352k，provider 报 279k——上界保守约 1.6 倍，方向正确（只在真装不下时拦），但不再是"精确"。base64 这类高密度内容可能低算约一半；靠 32,768 的 headroom 和 provider 自己的 400 → overflow 恢复兜底。
+- **不再用 tokenizer 做决策**：`js-tiktoken` 已从运行时路径移除（只留在这套 dev 用例里做"上界 ≥ 真实值"的对照）。原因有两层——它对重复汉字是病态的慢（22 秒/4096 字符块，660k 字符 9.5 秒），而且对 DeepSeek 本来就不准。上界是 O(n)，600k 字符约 10 毫秒。
+- **`SUMMARY_CHARS` 是按一次实测定的**（62.8 万字符 → 27.9 万 token）。换 relay 或换 tokenizer 后要重新标一次，否则单批可能又超物理上限。
 - **护栏单位仍是估算**：它保证"不把明显装不下的请求发出去"，不保证"发出去的都会成功"。真正的兜底是 provider 报 `CONTEXT_WINDOW_EXCEEDED` → DSH overflow 恢复 → 折叠摘要。
-- 会话侧的观察：这条会话（`--root-.kin-KIN--`）在 11-30 之后仍是同一个 session id；压缩成功后 history 会被检查点替换，不需要新开会话。
+- **`MIN_DECLARED_WINDOW`（180,769）处只剩 1 token 余量**高于保留尾部（20,000）：合规但几乎没有余量让检查点压到阈值以下。没人会把预算设到那里，真要设就该同时调小 `retainTokens`。

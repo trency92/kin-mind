@@ -15,6 +15,8 @@ const kin = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = mkdtempSync(join(kin, '.model-regression-'))
 await build({ entryPoints: [process.env.KIN_MODEL_SOURCE || join(kin, 'src/models.ts')], outfile: join(output, 'models.js'), format: 'esm', platform: 'node', bundle: true, packages: 'external' })
 const { KinModel, probe } = await import(join(output, 'models.js'))
+await build({ entryPoints: [join(kin, 'src/model-budget.ts')], outfile: join(output, 'budget.js'), format: 'esm', platform: 'node', bundle: true, packages: 'external' })
+const { estimateRequestTokens } = await import(join(output, 'budget.js'))
 let failures = 0
 async function check(name, run) {
   try { await run(); console.log('✓ ' + name) } catch (error) { failures++; console.error('✗ ' + name + '\n' + error.stack) }
@@ -266,7 +268,7 @@ try {
   })
   await check('verified tool-bearing relay limits skip before generation without reducing other routes or cooling the route', async () => {
     const limited = { ...route('limited'), toolInputLimit: 128000 }
-    const options = { messages: [user('x '.repeat(130000))], tools }
+    const options = { messages: [user('x '.repeat(400000))], tools }
     const { requests, model } = await capture([limited, route('capable')], options)
     assert.deepEqual(requests.map(r => r.model), ['capable'])
     assert.match(model.last.task.failed[0].reason, /tool-input limit/)
@@ -303,11 +305,13 @@ try {
       messages: [user(), informative], toolHistory: { tools: [], updates: [{ messageId: 'update',
         additions: [{ name: 'large', description: 'abcd1234 '.repeat(200000), parameters: {} }] }] } })) {}
     assert.equal(requests.length, 1, 'a request whose wire content fits must reach the provider')
-    // Expanded file text is wire content: it is priced, and here it still fits under the ceiling.
+    // Expanded file text is wire content, so a file whose text is too large is refused like any other input.
     requests.length = 0
-    for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic',
-      messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] })) {}
-    assert.equal(requests.length, 1, 'file expansion is priced, not skipped')
+    const fileChunks = []
+    for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic',
+      messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] })) fileChunks.push(chunk)
+    assert.equal(requests.length, 0, 'file expansion is priced, not skipped')
+    assert.equal(fileChunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
     // Everything that would really exceed each route's own ceiling is refused before any provider starts.
     for (const extra of [{ messages: [user('汉'.repeat(590000))] },
       { tools: [{ name: 'large', description: '汉'.repeat(590000), parameters: {} }] }]) {
@@ -324,6 +328,31 @@ try {
     // route and still fits the 65k-output one — the walk keeps that route instead of refusing the turn.
     assert.equal(requests.length, 1, 'a route whose own output cap leaves room still answers')
     assert.equal(requests[0].maxTokens, 65536, 'the route answer reserves its own capped output')
+  })
+
+  await check('the request bound is cheap and never below a real cl100k count', async () => {
+    const { Tiktoken } = await import('js-tiktoken/lite')
+    const cl100k = (await import('js-tiktoken/ranks/cl100k_base')).default
+    const encoder = new Tiktoken(cl100k)
+    const wire = text => ({ system: '', messages: [{ role: 'user', content: [{ type: 'text', text }] }], tools: [] })
+    const samples = {
+      chinese: '她今天说起小时候的院子，说那棵石榴树每年都结得特别多。'.repeat(200),
+      english: 'The quarterly review covers three topics: latency, cost, and the migration plan. '.repeat(200),
+      code: 'const value = { id: "synthetic", nested: { list: [1, 2, 3] } };\n'.repeat(200),
+      mixed: '主人说今天有点累，想早点睡。'.repeat(120) + 'and then she said: "ok, let us rest early." '.repeat(120),
+    }
+    for (const [name, text] of Object.entries(samples)) {
+      const options = wire(text)
+      const counted = encoder.encode(JSON.stringify(options), [], []).length
+      const bound = estimateRequestTokens(options)
+      assert.ok(bound >= counted, `${name}: bound ${bound} is below a real count of ${counted}`)
+    }
+    // The guard runs on every turn; a 600k-character request must not cost seconds, let alone minutes.
+    const started = Date.now()
+    const big = estimateRequestTokens(wire('她'.repeat(600000)))
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 2_000, `bound took ${elapsed}ms on 600k characters`)
+    assert.ok(big > 1_000_000, `bound on 600k CJK characters was ${big}`)
   })
 
   await check('a narrow budget leaves a priceable window, and a route that cannot be sized is still tried and reported', async () => {

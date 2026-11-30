@@ -1,10 +1,6 @@
-/** Complete-request token estimate and the input budget this adapter declares to its host. */
+/** The input budget, the physical ceiling and a cheap upper bound on one request's cost. */
 import type { GenerateOptions, ImageBlock, LlmImageRequestPricing } from '@deepseek-ai/dsh-llm'
-import { Tiktoken } from 'js-tiktoken/lite'
-import cl100k from 'js-tiktoken/ranks/cl100k_base'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
-
-let tokenizer: Tiktoken | undefined
 
 /** KIN's default input-history budget; a deployment may narrow it with the plugin's `inputBudget`. */
 export const CONTEXT_WINDOW = 648_000
@@ -47,17 +43,28 @@ export function physicalCeiling(window: number, output: number): number {
   return Math.max(0, Math.floor(window - reserve))
 }
 
+/** Characters a BPE vocabulary charges roughly two tokens for: CJK ideographs, kana, hangul, compatibility forms. */
+function isWide(code: number): boolean {
+  return (code >= 0x3040 && code <= 0x30ff) || (code >= 0x3400 && code <= 0x4dbf) || (code >= 0x4e00 && code <= 0x9fff)
+    || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0x20000 && code <= 0x2fa1f)
+}
+
 /**
- * BPE estimate of the complete request, including tool definitions, arguments/results and expanded files.
- * Only what an adapter puts on the wire is counted: content blocks, the system prompt and the tool schemas.
- * Message provenance (`source`, ids, a snapshot's own copy of its text under `source.sections`) and
- * `toolHistory` never leave this process — pricing them inflated a 90k-token request to 600k here and
- * tripped the budget guard long before the provider saw any pressure.
- * Bounded chunks avoid quadratic work on long unbroken strings. Chunk boundaries can slightly
- * overcount; cl100k is a shared estimate, not a claim to reproduce every provider's tokenizer.
+ * An upper bound on what one complete request costs its provider: two tokens per CJK character (the worst any
+ * cl100k-style vocabulary charges, and above what this relay bills), one token per three other ASCII characters,
+ * one per character for anything else, plus a per-message and per-image allowance.
+ *
+ * Only what an adapter puts on the wire is counted — content blocks, the system prompt, the tool schemas — since
+ * message provenance (`source`, with its own copy of a snapshot's text under `sections`) and `toolHistory` never
+ * leave this process; pricing those turned a measured 93k-token turn into a 600k refusal.
+ *
+ * This is deliberately not a tokenizer: the guard it feeds only asks "could this route physically hold it", and a
+ * bound is O(n) — cl100k took 9.5s on a 660k-character request and minutes on repeated characters, while being
+ * wrong about this provider by a factor of three. Base64-shaped content can under-count by half; the headroom and
+ * the provider's own overflow answer cover it.
  */
 export function estimateRequestTokens(options: GenerateOptions, imagePricing?: LlmImageRequestPricing,
-  fileText?: (ref: FileAttachmentRef) => string, cache = new Map<string, number>()): number {
+  fileText?: (ref: FileAttachmentRef) => string): number {
   const images: ImageBlock[] = []
   const messages = options.messages.map(message => ({ role: message.role, content: message.content.map(block => {
     if (block.type === 'image') { images.push(block); return { type: 'image' } }
@@ -69,16 +76,19 @@ export function estimateRequestTokens(options: GenerateOptions, imagePricing?: L
     imageText: prices?.map(price => price.text) })
   // Unknown image routes get a conservative visual allowance; known adapters own exact image projection.
   const visual = prices?.reduce((sum, price) => sum + price.visualTokens, 0) ?? images.length * 16_384
-  tokenizer ??= new Tiktoken(cl100k)
-  let tokens = 0
-  for (let start = 0; start < text.length;) {
-    let end = Math.min(start + 4096, text.length)
-    if (end < text.length && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) end--
-    const chunk = text.slice(start, end)
-    let count = cache.get(chunk)
-    if (count === undefined) { count = tokenizer.encode(chunk, [], []).length; cache.set(chunk, count) }
-    tokens += count
-    start = end
+  let wide = 0
+  let narrow = 0
+  let other = 0
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    // ASCII text and whitespace merge into words (three characters to a token); every other ASCII character —
+    // quotes, braces, commas — is its own token, which is what punctuation-dense code and JSON really cost.
+    if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+      || (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) narrow += 1
+    else if (code < 0x80) other += 1
+    else if (code >= 0xd800 && code <= 0xdbff) { wide += 1; index += 1 }   // an astral pair, two tokens
+    else if (isWide(code)) wide += 1
+    else other += 1
   }
-  return tokens + messages.length * 8 + visual
+  return 2 * wide + Math.ceil(narrow / 3) + other + messages.length * 8 + visual
 }

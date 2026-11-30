@@ -1,3 +1,9 @@
+## 2026-11-30 — Bound a request's cost instead of tokenizing it
+
+- Replace the cl100k count with a character-class upper bound (two tokens per CJK character, one per three ASCII letters/digits/whitespace, one per punctuation or other character, plus per-message and per-image allowances). The guard only needs a bound, and the bound is O(n): the same 660k-character request now costs milliseconds instead of 9.5 seconds, and repeated characters — which cost js-tiktoken 22 seconds per 4096-character chunk — cost nothing extra.
+- `js-tiktoken` leaves the runtime path (it stays in `dev/e2e-models.mjs` as the reference the bound is asserted against): on this install it was slow *and* three times off the provider's own count.
+- Cover the bound with a case that asserts it is never below a real cl100k count on Chinese, English, code and mixed samples, and that 600k characters stay under 2 seconds.
+
 ## 2026-11-30 — Price the window DSH can actually compact, and poll her page less
 
 - Clamp the declared reservation to `declaredWindow - HEADROOM_TOKENS - RETAIN_TOKENS - 1` and give `inputBudget` a floor (`MIN_DECLARED_WINDOW`, 180,769): `dsh-compaction-basic` refuses a target whose window minus reservation minus headroom is not above the retained tail, and a refused target can never compact — with the old clamp every window from 160,768 to 180,768 sat in that dead band.

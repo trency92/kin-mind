@@ -218,7 +218,6 @@ export class KinModel extends LlmAdapter {
       if (content.every((block, i) => block.type !== 'text' || block.text === (message.content[i] as { text: string }).text)) return message
       return { ...message, content, source: { ...message.source, replayState: undefined } }
     })
-    const tokenCache = new Map<string, number>()
     // DSH owns the pressure decision: it prices this conversation with the usage the provider reported and
     // compacts at its own ratio of the window declared above. This guard is only the physical floor — a route
     // whose own window cannot hold the request is skipped, and the turn fails only when every route is over
@@ -235,7 +234,7 @@ export class KinModel extends LlmAdapter {
         const ceiling = physicalCeiling(window, Math.min(options.maxTokens ?? OUTPUT_BUDGET, output))
         const estimate = estimateRequestTokens(
           modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route),
-          this.ctx.llm.imageRequestPricing?.(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref), tokenCache)
+          this.ctx.llm.imageRequestPricing?.(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref))
         if (estimate >= ceiling) ceilings.set(route.provider + '/' + route.model, ceiling)
       }
       if (ceilings.size) {
@@ -273,7 +272,7 @@ export class KinModel extends LlmAdapter {
         if (estimatedTokens !== undefined) return estimatedTokens
         const request = modelRequest({ ...requestOptions, messages, provider: route.provider, model: route.model }, route)
         return estimatedTokens = estimateRequestTokens(request, this.ctx.llm.imageRequestPricing?.(route.provider, route.model),
-          ref => this.ctx.llm.fileRequestText(ref), tokenCache)
+          ref => this.ctx.llm.fileRequestText(ref))
       }
       if (route.toolInputLimit && requestOptions.tools?.length) {
         const estimate = requestEstimate()
