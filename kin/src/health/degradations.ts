@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export type DegradationKind = 'compaction-fallback' | 'reply-boundary' | 'stray-rejection' | 'channel-down'
+export type DegradationKind = 'compaction-fallback' | 'reply-boundary' | 'stray-rejection' | 'channel-down' | 'pressure-throttle'
 
 export interface Degradation { at: string; kind: DegradationKind; detail: string }
 

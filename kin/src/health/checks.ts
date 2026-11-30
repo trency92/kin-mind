@@ -67,6 +67,10 @@ const DEGRADED: Record<DegradationKind, { title: string; todo: string }> = {
     title: '有通道没起来',
     todo: '看它自己的日志；另一条通道和对话不受影响',
   },
+  'pressure-throttle': {
+    title: '内存吃紧，后台已经降档',
+    todo: '占用回到 70% 以下会自动恢复；持续偏高就看是谁在长（systemd 的 MemoryMax 是硬上限）',
+  },
 }
 
 function degraded(dataDir: string): Finding[] {

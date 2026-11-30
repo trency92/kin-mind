@@ -19,6 +19,7 @@ import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
 import { Mind } from './mind.js'
 import { catchStrayRejections } from './log.js'
+import { pressureGovernor } from './pressure.js'
 import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, MIN_DECLARED_WINDOW, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
@@ -723,6 +724,9 @@ export function apply(ctx: Context, config: Config) {
     },
   }
   for (const module of MODULES) module(host)
+  // Too little memory is not her problem to guess at: while the unit is near its ceiling her background lane is
+  // lowered to one, and only then. Nothing else about her changes.
+  pressureGovernor(host)
 
   log(`KIN is home at ${config.dataDir}`)
 }

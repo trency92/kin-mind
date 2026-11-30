@@ -24,6 +24,18 @@ dsh-kin 是**在 dsh-web 进程内**的插件（Core 是独立 Python 进程，�
 - **未捕获异常仍然是致命的**：`uncaughtException` 不接管（进程状态未知），由 systemd `Restart=always` 拉起，代价是所有会话断一次。
 - 真要彻底隔离，只能把插件也拆成独立进程走 IPC——那是架构变更，现在不做。
 
+## 内存：只拦真正的失控
+
+systemd 给 `dsh-web` 设了硬上限（`MemoryMax=1.8G` / `MemoryHigh=1.2G` / `TasksMax=512`，3 GB 主机），那是属于主人的闸。她的部分由插件自己做，不依赖她判断：
+
+- `src/pressure.ts` 每分钟读本进程自己的 cgroup（v2 `memory.current|max`，回退 v1）；
+- **占用 ≥ 90%** → 把 Core 的后台模型容量降到 1（`configure-model-capacity`）、记一条 `pressure-throttle` 降级；
+- **占用 ≤ 70%** → 恢复到 `mind-config.json` 里的值；
+- 中间带不回弹（回差），所以不会在阈值附近抖动；
+- 读不到 cgroup 就什么都不做——不会因为读不到而误伤。
+
+也就是说：压力下她会**少干后台活**（少联系、少探索），但不会变迟钝、不会被 OOM 杀掉。用例 `dev/e2e-pressure.mjs` 用合成 cgroup 覆盖 50%/95%/80%/50% 四步。
+
 ## 怎么查
 
 ```bash

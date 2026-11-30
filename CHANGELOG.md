@@ -1,3 +1,9 @@
+## 2026-11-30 — Only a real runaway is throttled
+
+- `src/pressure.ts` reads the unit's own cgroup every minute and lowers her background model capacity to one lane at 90% of the ceiling, restoring the value from `mind-config.json` at 70%. The bands sit that far apart so a busy afternoon is not mistaken for a leak, and a cgroup that cannot be read changes nothing.
+- A throttle is recorded as a `pressure-throttle` degradation, so her page says why her background work slowed instead of leaving it to be guessed.
+- `dev/e2e-pressure.mjs` drives a synthetic cgroup through 50 / 95 / 80 / 50% and checks the lane count, the hysteresis between the bands and the recorded row.
+
 ## 2026-11-30 — A compaction failure cannot cost her a turn
 
 - Compaction falls back to a mechanical checkpoint built from the records themselves when the summarizer answers twice without a usable checkpoint or its stream errors: the region is still replaced, the retried request goes out, and the reason stays in the deployment log instead of the conversation.
