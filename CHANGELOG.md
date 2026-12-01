@@ -1,3 +1,9 @@
+## 2026-12-01 — A missed review costs minutes, not twelve
+
+- `dev/scenario-contact.mjs` sends every `until()` budget through one `budget()`: at most two real minutes, never longer than the wait it replaces. The review that decides she reaches out runs on Core's clock, which takes no `pace`, so those waits were pure wall-clock headroom — four and eight minutes of it, and a missed review burned all twelve.
+- Nothing uncertain is not something to wait for: when no unknown delivery was seen, the reconciliation wait is skipped rather than spent on an id that never existed.
+- `dev/e2e-contact.mjs` passes its `PACE` to the scenario and bounds its own deadline the same way. A run that misses the friend's review now ends in about three minutes instead of fourteen; the happy path takes two.
+
 ## 2026-12-01 — Her bubbles land one after another
 
 - `src/contact/deliveries.ts` sends a delivery's text parts with a 700 ms breath between them, so a reply she wrote as several bubbles reaches the other person as several messages instead of one burst of notifications in the same second. Her own page (`transport: 'app'`) is not paced.

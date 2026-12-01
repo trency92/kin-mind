@@ -138,6 +138,7 @@ function compression(messages) {
 }
 
 export function apply(ctx, config) {
+  pace = config.pace ?? 1
   ctx.effect(() => ctx.logger.exporter({
     levels: { default: 3 },
     export: (message) => {
@@ -235,7 +236,8 @@ async function run(ctx, config, { wechat, chat, arrive, spoken }) {
 
   // The unknown part is asked about by its own id after a minute, then the rest of that message goes.
   // Unknown-check retries are covered separately in check-stop.mjs; here the first check can confirm it.
-  report.reconciled = await until(() => {
+  // Nothing was uncertain: there is nothing to reconcile, and waiting for it would only hide that.
+  report.reconciled = report.mingUnknown && await until(() => {
     const delivery = deliveries().find((d) => d.id === report.mingUnknown?.id)
     return delivery?.state === 'accepted' ? delivery : undefined
   }, 480_000)
@@ -362,8 +364,17 @@ async function events(ctx, sessionId) {
   return found
 }
 
+/**
+ * How long this run may wait. `dev/env.mjs` sets her pace for the host's own waits (a minute is three
+ * seconds unless `KIN_PACE=1`), but the review that decides she reaches out runs on Core's clock, which
+ * takes no pace: those waits are bounded here at two real minutes instead of the four and eight they used
+ * to burn. Never longer than the wait it replaces, never shorter than what a real-minute cadence needs.
+ */
+let pace = 1
+const budget = (ms) => Math.min(ms, Math.max(120_000, Math.round(ms * pace)))
+
 async function until(probe, ms = 90_000) {
-  for (const end = Date.now() + ms; Date.now() < end; await pause(500)) {
+  for (const end = Date.now() + budget(ms); Date.now() < end; await pause(500)) {
     const value = await probe()
     if (value) return value
   }

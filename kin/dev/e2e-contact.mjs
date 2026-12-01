@@ -5,7 +5,7 @@
 // Usage: node dev/e2e-contact.mjs (after `npm run build`).
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { bootDsh, kinDir, repo } from './env.mjs'
+import { bootDsh, kinDir, repo, PACE } from './env.mjs'
 
 const out = join(repo, '.dev', 'e2e-contact', 'report.json')
 const dataDir = join(repo, '.dev', 'e2e-contact', 'kin-data')
@@ -28,6 +28,7 @@ const { root, mock, dsh, url, logs: readLogs } = await bootDsh({ name: 'e2e-cont
       config:
         out: ${JSON.stringify(out)}
         dataDir: ${JSON.stringify(dataDir)}
+        pace: ${PACE}
 ` })
 
 // The page's routes, called the way the browser calls them: the login link mints a cookie.
@@ -40,7 +41,9 @@ const url_ = await url
 // Her desktop conversation, as the page opens it.
 await api('chat', {})
 
-const deadline = Date.now() + 1_200_000
+/** The pace the suite boots her at: a harness wait must not outlast the scenario it is waiting on. */
+const wait = (ms) => Math.min(ms, Math.max(300_000, Math.round(ms * PACE)))
+const deadline = Date.now() + wait(1_200_000)
 let quietSet = false
 while (!existsSync(out) && Date.now() < deadline && dsh.exitCode === null) {
   if (!quietSet && existsSync(out + '.phase')) {
@@ -54,7 +57,7 @@ while (!existsSync(out) && Date.now() < deadline && dsh.exitCode === null) {
 
 const pages = {}
 if (existsSync(out)) {
-  for (const end = Date.now() + 75_000; Date.now() < end; await new Promise((r) => setTimeout(r, 1000))) {
+  for (const end = Date.now() + wait(75_000); Date.now() < end; await new Promise((r) => setTimeout(r, 1000))) {
     pages.contact = await api('contact')
     if (pages.contact.status?.[OWNER]?.reason === 'quiet-hours') break
   }
