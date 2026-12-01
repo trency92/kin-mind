@@ -1,3 +1,11 @@
+## 2026-12-01 — Her bubbles land one after another
+
+- `src/contact/deliveries.ts` sends a delivery's text parts with a 700 ms breath between them, so a reply she wrote as several bubbles reaches the other person as several messages instead of one burst of notifications in the same second. Her own page (`transport: 'app'`) is not paced.
+- The rhythm belongs to the delivery, not to one `run()`: the streaming path extends a finished paragraph and sends it on its own run, and the breath is measured from when her last words actually went out — so a paragraph that already took the writing a while waits for nothing, and one that arrives hot on the heels of the previous still does.
+- Waiting is shared out over the parts still to go and capped at 3 s of waiting per delivery (send time not counted), so a long message keeps an even ~500 ms rhythm instead of four breaths and a burst at the end.
+- The wait goes through `host.ms`, so a dev host can compress it; the e2e suites run at her real pace and are a few seconds slower. A delivery withdrawn during a breath closes with what already went; a conversation that says stop leaves the rest for the next minute; a breath that cannot be taken is logged and ends this round rather than surfacing as an error.
+- `dev/check-stop.mjs` covers the gap, the cross-run shape (one paragraph per run), the bound and its even sharing, the unpaced page, the withdrawal, the stop, a breath that cannot be taken, and a restart that does not wait again; its host stub gains the `file`/`config` fields the current `Conversations` reads (the check had stopped running).
+
 ## 2026-11-30 — Only a real runaway is throttled
 
 - `src/pressure.ts` reads the unit's own cgroup every minute and lowers her background model capacity to one lane at 90% of the ceiling, restoring the value from `mind-config.json` at 70%. The bands sit that far apart so a busy afternoon is not mistaken for a leak, and a cgroup that cannot be read changes nothing.

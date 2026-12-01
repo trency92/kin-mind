@@ -9,6 +9,10 @@
  * - one that never got a part out is cancelled after a few refused tries; one cut short half way needs review;
  * - a reply on a platform goes out paragraph by paragraph as she writes it: one delivery for the step she is
  *   writing, each finished paragraph its next part (`extend`), and the finished message finds it by that step.
+ * - parts on a platform go out one after another with a breath between (700 ms, shared out so the whole
+ *   message spends at most 3 s of waiting), so a message split into bubbles reaches the other person as
+ *   several messages rather than one burst of rings; the rhythm survives the separate runs that send a
+ *   message paragraph by paragraph, and her own page is not paced — it reads them in one window.
  */
 import type { Address, Part, Sent, Transport } from '../channels/transport.js'
 import type { Host } from '../index.js'
@@ -64,12 +68,26 @@ const TRIES = 3
 const PERMANENT_FAILURE = /ENOENT|no such file|微信上只发|还没在微信上找过|不支持/
 const KEEP_MS = 7 * 24 * 60 * MINUTE
 const FILE = 'deliveries.json'
+/** The quiet between her bubbles: typed one after another, a message arrives as several. */
+const BUBBLE_GAP_MS = 700
+/** However many bubbles she writes, the last of them is on its way within this long. */
+const BUBBLE_SPREAD_MS = 3_000
+
+/** Her bubble rhythm for one delivery, kept across the runs that send it. */
+interface Rhythm {
+  /** When her last text part actually went out (0 before any). */
+  at: number
+  /** Waiting already spent between her bubbles. */
+  spent: number
+}
 
 export const partId = (delivery: Delivery, index: number) => `${delivery.id}:${index}`
 
 export class Deliveries {
   private readonly all: Record<string, Delivery>
   private readonly busy = new Map<string, Promise<Delivery>>()
+  /** The rhythm each delivery's bubbles keep, by delivery id (memory only: a restart starts a fresh message). */
+  private readonly rhythms = new Map<string, Rhythm>()
   private readonly remembering = new Map<string, Promise<void>>()
   /** Opened, with something to settle before it may go (Core's record of the attempt): the minute leaves these alone. */
   private readonly preparing = new Set<string>()
@@ -182,10 +200,34 @@ export class Deliveries {
     const transport = this.transportOf(delivery.transport)
     // Its channel is not up: nothing went out, and it waits.
     if (!transport) return delivery
+    // Bubbles written together are sent one after another, not in one burst: a person typing them takes
+    // a breath between, and a phone that rings four times at once is not that. The rhythm belongs to the
+    // delivery, not to one run — a paragraph extended and sent on its own is still the same message — and
+    // it is measured from when her last words actually went out, so a paragraph that already took the
+    // writing a while needs no wait. Only what goes to a platform is paced: her own page reads the
+    // bubbles in one window.
+    const paced = delivery.transport !== 'app'
+    let rhythm: Rhythm | undefined
     for (let index = delivery.sent.length; index < delivery.parts.length; index++) {
       if (delivery.withdrawn) return this.close(delivery)
       if (!may()) return delivery
-      const sent: Sent = await transport.send(delivery.to, delivery.parts[index]!, partId(delivery, index))
+      const part = delivery.parts[index]!
+      const prior = index > 0 ? delivery.parts[index - 1] : undefined
+      if (paced && prior && 'text' in prior && 'text' in part) {
+        rhythm ??= this.rhythm(delivery.id)
+        const wait = this.breath(rhythm, delivery.parts.length, index)
+        if (wait > 0) {
+          // A breath that cannot be taken is not an error in her conversation: this round stops here and
+          // what is left waits for the next minute, as any other unsettled part does.
+          const held = await this.hold(wait, delivery, may).catch((error: Error) => {
+            this.host.log(`contact: ${delivery.id} paused between bubbles: ${error.message}`)
+            return false
+          })
+          if (!held) return delivery.withdrawn ? this.close(delivery) : delivery
+          rhythm.spent += wait
+        }
+      }
+      const sent: Sent = await transport.send(delivery.to, part, partId(delivery, index))
         .catch((error: Error) => ({ state: 'unknown', reason: error.message }))
       if (sent.state === 'failed') {
         if (delivery.withdrawn) return this.close(delivery)
@@ -205,8 +247,45 @@ export class Deliveries {
         return this.finish(delivery, 'unknown')
       }
       this.save()
+      if (paced && 'text' in part) (rhythm ??= this.rhythm(delivery.id)).at = Date.now()
     }
     return this.finish(delivery, 'accepted')
+  }
+
+  /** The rhythm her bubbles keep, by delivery: one message may be sent by several runs. */
+  private rhythm(id: string): Rhythm {
+    const known = this.rhythms.get(id)
+    if (known) return known
+    const fresh: Rhythm = { at: 0, spent: 0 }
+    this.rhythms.set(id, fresh)
+    return fresh
+  }
+
+  /**
+   * How long this bubble waits: one breath, shared out once the delivery has spent its budget so a long
+   * message keeps an even rhythm instead of bursting at the end, minus the time the writing itself took.
+   */
+  private breath(rhythm: Rhythm, parts: number, index: number): number {
+    const share = Math.min(BUBBLE_GAP_MS, (BUBBLE_SPREAD_MS - rhythm.spent) / Math.max(1, parts - index))
+    return Math.max(0, Math.round(share - (Date.now() - rhythm.at)))
+  }
+
+  /**
+   * The breath between two bubbles, at the host's pace. False when the delivery was taken back or its
+   * conversation said stop while waiting: what is left then does not go.
+   */
+  private async hold(ms: number, delivery: Delivery, may: () => boolean): Promise<boolean> {
+    const until = Date.now() + this.pace(ms)
+    while (Date.now() < until) {
+      if (delivery.withdrawn || !may()) return false
+      await new Promise((resume) => setTimeout(resume, Math.min(50, until - Date.now())))
+    }
+    return !delivery.withdrawn && may()
+  }
+
+  /** The host's waits are its own (dev pace compresses them); a host without one waits in real milliseconds. */
+  private pace(ms: number): number {
+    return Math.max(0, this.host.ms?.(ms) ?? ms)
   }
 
   /**
@@ -286,6 +365,8 @@ export class Deliveries {
     for (const [id, delivery] of Object.entries(this.all)) {
       if ((delivery.state === 'accepted' || delivery.state === 'cancelled') && delivery.remembered && delivery.at < old) delete this.all[id]
     }
+    // A rhythm outlives the run that sent its bubbles (the message may still be extended), not the delivery.
+    for (const id of this.rhythms.keys()) if (!this.all[id]) this.rhythms.delete(id)
     this.host.save(FILE, this.all)
   }
 }

@@ -20,9 +20,11 @@ try {
     stop: id => stopped.push(id),
   }
   const controller = { resolveAgent: async () => ({ agent: { cancel: () => { cancelled = true } } }) }
+  const dataDir = root + '/.dev/check-stop/kin-data'
   const host = {
     ctx: { get: name => name === 'kinSteward' ? steward : name === 'sessionController' ? controller : undefined },
     ready: Promise.resolve(), load: (_name, empty) => empty, save: () => {}, log: () => {},
+    file: name => dataDir + '/' + name, config: { dataDir },
     conversations: () => ({ 'wechat:owner': { sessionId: 'owner-chat' } }),
   }
   const directory = () => ({ people: [{ id: 'person:person_a', accounts: { wechat: 'owner' } }], groups: [] })
@@ -322,6 +324,96 @@ try {
   assert.equal(out.length, 9, 'catching up from the start of the session sends nothing twice')
   assert.equal(sentLive.list().filter(delivery => delivery.written && !delivery.written.known).length, 0)
   console.log('PASS: paragraphs go out as she writes them, each once; a message written again takes back what had not gone and tells her what had; a restart tells her the half that went')
+
+  // Bubbles written together reach a platform one after another, never as one burst, however many there are.
+  const realHost = { ...host, ms: duration => duration }
+  const timed = ms => new Promise(resolve => setTimeout(resolve, ms))
+  const bubblesOf = count => Array.from({ length: count }, (_, index) => ({ text: '第' + (index + 1) + '句' }))
+  const gapsBetween = times => times.slice(1).map((at, index) => at - times[index])
+  const sending = times => ({ send: async (_to, part) => { times.push(Date.now()); return { state: 'accepted', platformId: part.text } } })
+  const pacedAt = []
+  const paced = new Deliveries(realHost, () => sending(pacedAt), async () => {})
+  paced.open({ id: 'bubbles', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: bubblesOf(3) })
+  await paced.send('bubbles')
+  const bubbleGaps = gapsBetween(pacedAt)
+  assert.equal(pacedAt.length, 3)
+  assert.ok(bubbleGaps.length === 2 && bubbleGaps.every(gap => gap >= 600 && gap < 1400), 'each bubble waits for the one before it: ' + bubbleGaps.join())
+  // The streaming path sends each finished paragraph on its own run: the rhythm is the delivery's, not a run's.
+  const acrossAt = []
+  const across = new Deliveries(realHost, () => sending(acrossAt), async () => {})
+  across.open({ id: 'across', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: [{ text: '第一段' }] })
+  await across.send('across')
+  await timed(120)
+  across.extend('across', [{ text: '第二段' }])
+  await across.send('across')
+  const acrossGap = acrossAt[1] - acrossAt[0]
+  assert.ok(acrossAt.length === 2 && acrossGap >= 600 && acrossGap < 1400, 'a paragraph sent by its own run still waits its turn: ' + acrossGap)
+  // However many bubbles, the waiting spent on the whole message stays within the bound, shared out evenly.
+  const manyAt = []
+  const many = new Deliveries(realHost, () => sending(manyAt), async () => {})
+  many.open({ id: 'many-bubbles', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: bubblesOf(7) })
+  await many.send('many-bubbles')
+  const manyGaps = gapsBetween(manyAt)
+  assert.equal(manyAt.length, 7)
+  assert.ok(manyGaps.every(gap => gap >= 350), 'seven bubbles keep an even rhythm: ' + manyGaps.join())
+  assert.ok(manyGaps.reduce((total, gap) => total + gap, 0) <= 3_600, 'the whole message stays within the bound: ' + manyGaps.join())
+  // Her own page is not paced: its bubbles are read in one window.
+  const pageAt = []
+  const page = new Deliveries(realHost, () => sending(pageAt), async () => {})
+  page.open({ id: 'page-bubbles', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'app', to: {}, parts: bubblesOf(3) })
+  await page.send('page-bubbles')
+  assert.ok(pageAt.length === 3 && gapsBetween(pageAt).every(gap => gap < 100), 'the page takes them at once: ' + gapsBetween(pageAt).join())
+  // A delivery taken back during a breath sends nothing more, and ends with what went.
+  const taken = []
+  const withdrawn = new Deliveries({ ...realHost, ms: () => 500 }, () => ({ send: async (_to, part) => {
+    taken.push(part.text); return { state: 'accepted', platformId: part.text }
+  } }), async delivery => withdrawn.mark(delivery.id, { remembered: true }))
+  withdrawn.open({ id: 'withdrawn-bubbles', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: [{ text: '先发的' }, { text: '没发的' }] })
+  const taking = withdrawn.send('withdrawn-bubbles')
+  await timed(80)
+  withdrawn.withdraw('withdrawn-bubbles')
+  await taking
+  assert.deepEqual(taken, ['先发的'], 'a breath cut short sends nothing more')
+  assert.equal(withdrawn.get('withdrawn-bubbles').state, 'accepted', 'what went is what the delivery was')
+  // A conversation that says stop during a breath sends nothing more this round, and the rest goes when it may.
+  const halted = []
+  const haltedDeliveries = new Deliveries(realHost, () => sending(halted), async () => {})
+  haltedDeliveries.open({ id: 'halted', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: bubblesOf(2) })
+  let allowed = true
+  const stopping = haltedDeliveries.send('halted', () => allowed)
+  await timed(60)
+  allowed = false
+  await stopping
+  assert.equal(halted.length, 1, 'a stop during a breath sends nothing more this round')
+  assert.equal(haltedDeliveries.get('halted').state, 'pending', 'what did not go waits for the next minute')
+  await haltedDeliveries.send('halted')
+  assert.equal(halted.length, 2, 'the rest goes once it may')
+  // A breath that cannot be taken ends this round without an error, and the rest goes next time.
+  const failing = []
+  let broken = true
+  const failingDeliveries = new Deliveries({ ...realHost, ms: duration => {
+    if (broken) throw new Error('no clock')
+    return duration
+  } }, () => sending(failing), async () => {})
+  failingDeliveries.open({ id: 'failing', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: bubblesOf(2) })
+  await failingDeliveries.send('failing')
+  assert.equal(failing.length, 1, 'a breath that failed sends nothing more this round')
+  assert.equal(failingDeliveries.get('failing').state, 'pending', 'what did not go waits for the next minute')
+  broken = false
+  await failingDeliveries.send('failing')
+  assert.equal(failing.length, 2, 'the rest goes once the clock is back')
+  // A fresh process has no rhythm to keep: what already went is not waited for again.
+  const restartLedger = {}
+  const keepingHost = { ...realHost, load: (name, empty) => structuredClone(restartLedger[name] ?? empty), save: (name, value) => { restartLedger[name] = structuredClone(value) } }
+  const restartedAt = []
+  const beforeRestart = new Deliveries(keepingHost, () => sending(restartedAt), async () => {})
+  beforeRestart.open({ id: 'restart', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: [{ text: '甲' }] })
+  await beforeRestart.send('restart')
+  const afterRestart = new Deliveries(keepingHost, () => sending(restartedAt), async () => {})
+  afterRestart.extend('restart', [{ text: '乙' }])
+  await afterRestart.send('restart')
+  assert.ok(restartedAt.length === 2 && restartedAt[1] - restartedAt[0] < 100, 'a restart does not wait for what already went: ' + (restartedAt[1] - restartedAt[0]))
+  console.log('PASS: bubbles written together go out one after another on a platform, across runs, within the bound, and a stopped or withdrawn one sends nothing more')
 
   // An arrival her mind could not take in is kept and taken in when it can: the platform does not send it twice.
   let away = true, takenIn = 0
