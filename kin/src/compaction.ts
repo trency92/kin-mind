@@ -7,6 +7,8 @@ import type { Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-token-meter'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { IDLE_COMPACT_MS, IDLE_COMPACT_TOKENS } from './model-budget.js'
 import { noteDegradation } from './health/degradations.js'
 
@@ -42,6 +44,20 @@ Fade with age: the older a record, the less of it belongs here — keep only wha
 
 /** Characters one summary call should carry: this relay counted 279k tokens for 628k characters. */
 const SUMMARY_CHARS = 500_000
+
+/**
+ * The last compaction's size, where her page can read it: how many characters it read, how many it kept. Written
+ * after every part; a row that cannot be written is not worth failing a compaction for.
+ */
+function noteSizing(dataDir: string, session: string, part: number, kept: number, asked: number): void {
+  try {
+    const path = join(dataDir, 'compaction.json')
+    writeFileSync(path, JSON.stringify({
+      at: new Date().toISOString(), session, part, kept, asked,
+      ratio: asked > 0 ? Math.round((kept / asked) * 1000) / 1000 : 0,
+    }, null, 2) + '\n')
+  } catch { /* a page number is not worth failing a compaction for */ }
+}
 
 /** The checkpoint of last resort: what the records themselves say, without a model. History can still be replaced,
  *  so a summarizer outage costs detail rather than the conversation. Older records are sampled instead of dropped —
@@ -363,13 +379,16 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       }
       rawOutput = blocks
       carried = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      // How much of what it read survived, per part: the number the age-fade rule is calibrated against.
+      // How much of what it read survived, per part: the number the age-fade rule is calibrated against, and the
+      // one her page shows.
       try {
         const askedChars = JSON.stringify(asked.map((message: Message) => message.content)).length
         const kept = rawOutput.filter(block => block.type === 'text')
           .reduce((total, block) => total + (block as { text: string }).text.length, 0)
         this.ctx.logger('kin').info('compaction part %d kept %d of %d chars', part, kept, askedChars)
-      } catch { /* a log line is not worth failing the compaction for */ }
+        const dataDir = this.ctx.kin?.dataDir
+        if (dataDir) noteSizing(dataDir, agent.session.id, part, kept, askedChars)
+      } catch { /* a page number is not worth failing the compaction for */ }
     }
     if (!part) throw new Error('compaction had no records to summarize')
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,

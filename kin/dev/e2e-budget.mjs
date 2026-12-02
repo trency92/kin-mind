@@ -11,7 +11,7 @@ import Tools from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { build } from 'esbuild'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 const out = mkdtempSync(join(import.meta.dirname, '../.budget-'))
 await build({ entryPoints: [process.env.KIN_MODEL_SOURCE || join(import.meta.dirname, '../src/models.ts')], outfile: join(out, 'models.mjs'), bundle: true, packages: 'external', format: 'esm', platform: 'node' })
@@ -50,6 +50,10 @@ class Synthetic extends LlmAdapter {
   }
 }
 const ctx = new Context()
+// The page reads the last compaction's size from her data directory; the engine only needs that one field.
+const kinData = join(out, 'kin-data')
+mkdirSync(kinData, { recursive: true })
+ctx.provide('kin', { dataDir: kinData })
 try {
   for (const plugin of [SessionStore, Projections, LlmRuntime, Agents, Tools, TokenMeter]) {
     if (plugin === Tools) await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, includeRuntimeContext: true })
@@ -87,6 +91,10 @@ try {
   assert.equal(events.filter(e => e.type === 'compaction/summary').length, 1)
   assert.equal(events.filter(e => e.type === 'compaction/end' && e.data.error).length, 0,
     'folded usage with unknown counters must still append the summary record')
+  // The page reads this file: what the last compaction read, what it kept, and the share between them.
+  const sizing = JSON.parse(readFileSync(join(kinData, 'compaction.json'), 'utf8'))
+  assert.ok(sizing.asked > 0 && sizing.kept > 0 && sizing.kept < sizing.asked, `sizing ${JSON.stringify(sizing)}`)
+  assert.ok(Math.abs(sizing.ratio - sizing.kept / sizing.asked) < 0.01, 'the ratio is the share it kept')
   const summaryEvent = events.find(e => e.type === 'compaction/summary')
   assert.equal(summaryEvent.data.usage?.inputTokens, 1800, 'the folded usage reached the log')
   assert.equal(Object.hasOwn(summaryEvent.data.usage, 'totalTokens'), false,

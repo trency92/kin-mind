@@ -17,6 +17,8 @@ interface View {
   now: { replying: boolean; delivering: boolean; rounds: { lane: string; name: string; since: string }[]; lastMinute: string | null }
   /** Her latest replies and where their time went, in milliseconds (src/timeline.ts). */
   replies: ({ key: string; at: string; total: number } & Partial<Record<Span, number>>)[]
+  /** How much the last compaction read and kept, in characters (src/compaction.ts). */
+  compaction?: { at: string; kept: number; asked: number; ratio: number }
 }
 
 /** The stretches of one reply, in order, as her page says them. */
@@ -28,6 +30,8 @@ const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} 秒`
 const ROUTE = 'api/kin/health'
 const when = (at: string) => `${day(at)} ${clock(at)}`
 const minutes = (since: string) => `${Math.max(1, Math.round((Date.now() - Date.parse(since)) / 60_000))} 分钟`
+/** Characters as her page says them: ten-thousands once they are big enough to matter. */
+const size = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)} 万字` : `${Math.max(1, Math.round(n / 1000))} 千字`)
 
 export function Health() {
   const { data, error, reload } = useApi<View>(ROUTE, 30_000)
@@ -60,6 +64,7 @@ export function Health() {
           <span className="kin-dim kin-health-times">
             {checked.watch ? <span>5 分钟一看 · {ago(checked.watch)}</span> : null}
             {checked.self ? <span>自检 · {ago(checked.self)}</span> : null}
+            {data.compaction ? <span>上次压缩 · 读了 {size(data.compaction.asked)}，留了 {size(data.compaction.kept)}（{Math.round(data.compaction.ratio * 100)}%）</span> : null}
           </span>
         </div>
         <button type="button" className="kin-btn" disabled={checking}

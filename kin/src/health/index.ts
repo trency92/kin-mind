@@ -8,8 +8,23 @@
  * with it) and the memory worker, and see what is still under way.
  */
 import type { Host } from '../index.js'
+import { readFileSync } from 'node:fs'
 import { strangersToday } from '../contact/strangers.js'
 import { daily, LANE_NAMES, selfCheck, watch, type Finding } from './checks.js'
+
+/**
+ * The last compaction's row, tolerant of a missing or damaged file: a page number is never worth failing the page.
+ * `kept` and `asked` are characters of the checkpoint and of what it replaced.
+ */
+function lastCompaction(path: string): { at: string; kept: number; asked: number; ratio: number } | undefined {
+  try {
+    const row = JSON.parse(readFileSync(path, 'utf8')) as { at?: string; kept?: number; asked?: number; ratio?: number }
+    if (typeof row.at !== 'string' || typeof row.kept !== 'number' || typeof row.asked !== 'number') return undefined
+    return { at: row.at, kept: row.kept, asked: row.asked, ratio: typeof row.ratio === 'number' ? row.ratio : 0 }
+  } catch {
+    return undefined
+  }
+}
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -114,6 +129,8 @@ export function health(host: Host) {
     worker: mind.memoryWorker,
     // Where the time of her latest replies went (timeline.ts).
     replies: host.timeline.list(),
+    // How much of the last compaction survived: read, kept, and the share between them.
+    compaction: lastCompaction(host.file('compaction.json')),
     // Messages from people the directory does not know: not answered, but kept, with today's count.
     strangers: strangersToday(host.file('strangers')),
   })

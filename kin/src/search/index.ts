@@ -5,6 +5,11 @@
  * that log, never a second source of truth: it can be rebuilt from the sessions at any time, and losing it costs
  * nothing. That is what lets compaction be aggressive: what it drops from the surface is still one search away.
  *
+ * Lexical only, on purpose. Her memories are recalled and injected on every turn (the preset's `memory-context`
+ * carries the bge-m3 vectors and the reranker), so the semantic half of "what did we say about that" is already
+ * covered; what the transcript index adds is the exact words, and for those two-character tokens beat an embedding
+ * call. A vector channel here would repeat the recall path and put a remote call on every message and every query.
+ *
  * Chinese has no spaces, and SQLite's trigram tokenizer cannot match a two-character word (most of her words), so
  * each message is also stored as two-character tokens for FTS5 to match; a one-character query falls back to a
  * bounded scan of the text itself.
