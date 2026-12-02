@@ -4,7 +4,7 @@
  * think again; what is left of today on her calendar; what is on her mind and what she wants.
  */
 import { useState } from 'react'
-import { activeWish, openConcern, type Beat, type Dimension, type Home } from './api.js'
+import { activeWish, api, openConcern, useApi, type Beat, type Dimension, type Home, type Intimacy } from './api.js'
 import { Today } from './Calendar.js'
 import { Contact } from './Contact.js'
 import { HealthNote } from './Health.js'
@@ -81,6 +81,8 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
           <GaugeBoard items={group.members.map((key) => state.dimensions[key]).filter(Boolean) as Dimension[]} bare />
         </section>
       )) : null}
+
+      <Closeness />
 
       {thought?.reason ? (
         <article className="kin-paper kin-thought">
@@ -161,6 +163,53 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
         <HealthNote />
       </p>
     </div>
+  )
+}
+
+/** One level per line: 0 not this, 3 the most. Plain words, because she reads them as a list. */
+const LEVELS = ['不要', '可以', '喜欢', '最想要']
+
+/**
+ * 身体 and 性癖: the two categories he sets on 此刻. A change is saved as one level and lands in intimacy.json, where
+ * the next private turn reads it; a group, a helper or a stranger never sees it.
+ */
+function Closeness() {
+  const { data, reload } = useApi<{ intimacy: Intimacy; acts: { key: string; name: string }[]; parts: { key: string; name: string }[] }>('api/kin/intimacy', 30_000)
+  const [busy, setBusy] = useState('')
+  if (!data) return null
+  const of = (kind: 'parts' | 'acts') => (kind === 'parts' ? data.intimacy.body.parts : data.intimacy.acts)
+  const put = (kind: 'parts' | 'acts', key: string, level: number) => {
+    const next = kind === 'parts'
+      ? { ...data.intimacy, body: { ...data.intimacy.body, parts: { ...data.intimacy.body.parts, [key]: level } } }
+      : { ...data.intimacy, acts: { ...data.intimacy.acts, [key]: level } }
+    setBusy(`${kind}:${key}`)
+    void api('api/kin/intimacy', next).then(() => reload(), () => undefined).finally(() => setBusy(''))
+  }
+  const rows = (kind: 'parts' | 'acts', items: { key: string; name: string }[]) => items.map((item) => (
+    <div key={item.key} className="kin-switch-row">
+      <div><p>{item.name}</p></div>
+      <div className="kin-row-end">
+        {LEVELS.map((label, level) => (
+          <button key={label} type="button" className="kin-btn" disabled={busy === `${kind}:${item.key}`}
+            data-primary={(of(kind)[item.key] ?? 0) === level ? '' : undefined}
+            onClick={() => put(kind, item.key, level)}>{label}</button>
+        ))}
+      </div>
+    </div>
+  ))
+  return (
+    <>
+      <section className="kin-card">
+        <h3 className="kin-card-title">身体 <span className="kin-dim">· 他常碰的地方</span></h3>
+        {data.intimacy.body.note ? <p className="kin-hint">{data.intimacy.body.note}</p> : null}
+        {rows('parts', data.parts)}
+      </section>
+      <section className="kin-card">
+        <h3 className="kin-card-title">性癖 <span className="kin-dim">· 他想要的</span></h3>
+        {rows('acts', data.acts)}
+        {!data.intimacy.enabled ? <p className="kin-hint">还没开启：这些只在打开以后、且只在那两处私聊里被她读到。</p> : null}
+      </section>
+    </>
   )
 }
 

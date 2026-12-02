@@ -87,7 +87,7 @@ export function Settings({ decor, setDecor }: { decor: boolean; setDecor: (next:
           <Features features={data.features} onSaved={reload} />
           <TalkSettings />
           <EnergySettings />
-          <IntimacyCard value={data.intimacy} topics={data.intimacyTopics} onSaved={reload} />
+          <IntimacyCard value={data.intimacy} onSaved={reload} />
         </>
       ) : null}
       {tab === 'models' ? (
@@ -514,7 +514,7 @@ const LEVELS = ['不要', '可以', '喜欢', '很想要']
  * His own words on closeness, and where they may reach. Not prose in the persona: the point is that she reads a few
  * bounded lines in the two private places he named, and nothing at all anywhere else.
  */
-function IntimacyCard({ value, topics, onSaved }: { value: Intimacy; topics: Data['intimacyTopics']; onSaved: () => void }) {
+function IntimacyCard({ value, onSaved }: { value: Intimacy; onSaved: () => void }) {
   const [form, setForm] = useState(value)
   const [soft, setSoft] = useState(value.soft.join('，'))
   const [hard, setHard] = useState(value.hard.join('，'))
@@ -553,22 +553,7 @@ function IntimacyCard({ value, topics, onSaved }: { value: Intimacy; topics: Dat
         <div><p>微信私聊</p><span className="kin-dim">只对私聊，群聊不算</span></div>
         {toggle(form.scopes.includes('wechat'), '微信私聊', () => scope('wechat', !form.scopes.includes('wechat')))}
       </div>
-      <label className="kin-hint" htmlFor="kin-intimacy-body">身体（你自己的话，可留空）</label>
-      <textarea id="kin-intimacy-body" className="kin-persona" rows={3} maxLength={1200} value={form.body}
-        onChange={(event) => put({ body: event.target.value })} />
-      <p className="kin-hint">清单：每一件对她是什么程度</p>
-      {topics.map((topic) => (
-        <div key={topic.key} className="kin-switch-row">
-          <div><p>{topic.name}</p><span className="kin-dim">{topic.note}</span></div>
-          <div className="kin-row-end">
-            {LEVELS.map((label, level) => (
-              <button key={label} type="button" className="kin-btn"
-                data-primary={(form.likes[topic.key] ?? 0) === level ? '' : undefined}
-                onClick={() => put({ likes: { ...form.likes, [topic.key]: level } })}>{label}</button>
-            ))}
-          </div>
-        </div>
-      ))}
+      <p className="kin-hint">身体和性癖的具体指标在「此刻」那张表里改：两栏，每一句一个程度。这里只管开关、界限和节奏。</p>
       <label className="kin-hint" htmlFor="kin-intimacy-soft">要慢一点、先问过的（用逗号分开，可留空）</label>
       <textarea id="kin-intimacy-soft" className="kin-persona" rows={2} value={soft} onChange={(event) => setSoft(event.target.value)} />
       <label className="kin-hint" htmlFor="kin-intimacy-hard">绝对不做的（无论他说什么）</label>

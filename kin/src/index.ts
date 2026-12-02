@@ -30,7 +30,7 @@ import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
 import { SearchIndex } from './search/index.js'
 import { backfill } from './search/backfill.js'
-import { blockFor, loadIntimacy, saveIntimacy, TOPICS, type Intimacy } from './intimacy.js'
+import { ACTS, blockFor, loadIntimacy, PARTS, saveIntimacy, type Intimacy } from './intimacy.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -628,6 +628,7 @@ export function apply(ctx: Context, config: Config) {
   // Settings live on KIN's own page: who she is, which models she speaks with, which inner-life parts are on.
   // The owner's own words on intimacy: saved here, and shown only in the two private places he named.
   route('/api/kin/intimacy', {
+    GET: async () => ({ intimacy: loadIntimacy(config.dataDir), acts: ACTS, parts: PARTS }),
     POST: async (request) => {
       const next = await body<Intimacy>(request)
       const saved = saveIntimacy(config.dataDir, next ?? {})
@@ -675,7 +676,8 @@ export function apply(ctx: Context, config: Config) {
         },
         dataDir: config.dataDir,
         intimacy: loadIntimacy(config.dataDir),
-        intimacyTopics: TOPICS,
+        intimacyTopics: ACTS,
+        bodyParts: PARTS,
       }
     },
   })

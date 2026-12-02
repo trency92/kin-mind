@@ -1,4 +1,4 @@
-// Offline check of the intimacy settings: where they may reach, and what she is told when they do.
+// Offline check of the intimacy settings: two categories (身体/性癖), where they may reach, and what she is told.
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -13,7 +13,7 @@ const check = (name, run) => {
 
 try {
   await build({ entryPoints: [join(kin, 'src/intimacy.ts')], outfile: join(out, 'intimacy.mjs'), format: 'esm', platform: 'node', bundle: true, packages: 'external' })
-  const { defaultIntimacy, loadIntimacy, saveIntimacy, blockFor, TOPICS } = await import(join(out, 'intimacy.mjs'))
+  const { defaultIntimacy, loadIntimacy, saveIntimacy, blockFor, PARTS, ACTS } = await import(join(out, 'intimacy.mjs'))
   const base = defaultIntimacy()
 
   check('off by default, and off means nothing is said', () => {
@@ -21,8 +21,10 @@ try {
     assert.equal(blockFor(base, { channel: 'app', recipient: 'person:person_a' }), undefined)
   })
   check('the desktop chat sees it when it is on', () => {
-    const said = blockFor({ ...base, enabled: true, body: '旧羊毛衫和木头的味道' }, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said && said.includes('旧羊毛衫'), String(said))
+    const said = blockFor({ ...base, enabled: true, body: { parts: { chest: 3 }, note: '旧羊毛衫和木头的味道' } },
+      { channel: 'app', recipient: 'person:person_a' })
+    assert.ok(said && said.includes('胸'), String(said))
+    assert.ok(said.includes('旧羊毛衫'), String(said))
   })
   check('a private chat on WeChat sees it, a group never does', () => {
     const value = { ...base, enabled: true }
@@ -40,40 +42,55 @@ try {
   check('hard limits are in the block even with no preferences at all', () => {
     const value = { ...base, enabled: true, hard: ['不伤害身体'] }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said.includes('绝对不做'), said)
-    assert.ok(said.includes('不伤害身体'), said)
+    assert.ok(said.includes('绝对不做') && said.includes('不伤害身体'), said)
   })
-  check('only topics rated two or more are named', () => {
-    const value = { ...base, enabled: true, likes: { whisper: 3, tease: 1, hands: 2 } }
+  check('only items rated two or more are named, and the body says which parts', () => {
+    const value = { ...base, enabled: true, body: { parts: { hip: 3, ear: 1, neck: 2 }, note: '' }, acts: { oral: 2, spank: 1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said.includes('耳语与气息') && said.includes('手与触碰'), said)
-    assert.ok(!said.includes('言语挑逗'), said)
+    assert.ok(said.includes('臀') && said.includes('脖子'), said)
+    assert.ok(!said.includes('耳朵'), said)
+    assert.ok(said.includes('口交'), said)
+    assert.ok(!said.includes('打屁股'), said)
   })
-  check('a saved file round-trips, clamps and drops unknown topics', () => {
+  check('a saved file round-trips, clamps and drops unknown items', () => {
     const dir = mkdtempSync(join(out, 'data-'))
     try {
-      const saved = saveIntimacy(dir, { enabled: true, scopes: ['app', 'wechat', 'own'], body: 'x'.repeat(5_000),
-        likes: { whisper: 3, nonsense: 2, hands: 9 }, soft: ['慢一点', ''], hard: ['不伤害'], pacing: 'p'.repeat(999) })
-      assert.equal(saved.body.length, 1_200)
+      const saved = saveIntimacy(dir, {
+        enabled: true, scopes: ['app', 'wechat', 'own'],
+        body: { parts: { chest: 3, nonsense: 2, ear: 9 }, note: 'n'.repeat(5_000) },
+        acts: { oral: 3, bogus: 2 }, soft: ['慢一点', ''], hard: ['不伤害'], pacing: 'p'.repeat(999),
+      })
+      assert.equal(saved.body.note.length, 1_200)
       assert.equal(saved.pacing.length, 300)
       assert.deepEqual(saved.scopes, ['app', 'wechat'])
-      assert.equal(saved.likes.nonsense, undefined)
-      assert.equal(saved.likes.hands, undefined)
-      assert.equal(loadIntimacy(dir).likes.whisper, 3)
-      assert.ok(TOPICS.length >= 8)
+      assert.equal(saved.body.parts.nonsense, undefined)
+      assert.equal(saved.body.parts.ear, undefined, 'a level above three is not a statement')
+      assert.equal(saved.acts.bogus, undefined)
+      assert.equal(loadIntimacy(dir).acts.oral, 3)
+      assert.ok(PARTS.length >= 8 && ACTS.length >= 12)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+  check('a file from before the split keeps his words and his levels', () => {
+    const dir = mkdtempSync(join(out, 'old-'))
+    try {
+      writeFileSync(join(dir, 'intimacy.json'), JSON.stringify({
+        enabled: true, body: '她腰很细', likes: { oral: 3 }, scopes: ['app'],
+      }))
+      const read = loadIntimacy(dir)
+      assert.equal(read.body.note, '她腰很细')
+      assert.equal(read.acts.oral, 3, 'a level he set about an act survives the rename')
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
   check('a damaged file leaves the defaults rather than guessing', () => {
     const dir = mkdtempSync(join(out, 'bad-'))
     try {
       saveIntimacy(dir, { enabled: true })
-      const broken = join(dir, 'intimacy.json')
-      writeFileSync(broken, '{not json')
+      writeFileSync(join(dir, 'intimacy.json'), '{not json')
       assert.equal(loadIntimacy(dir).enabled, false)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
-  for (const [name, ok] of checks) console.log(`${ok === true && !(ok instanceof Error) ? '✓' : '✗'} ${name}${ok instanceof Error ? `\n${ok.stack}` : ''}`)
+  for (const [name, ok] of checks) console.log(`${ok === true ? '✓' : '✗'} ${name}${ok instanceof Error ? `\n${ok.stack}` : ''}`)
   process.exit(checks.every(([, ok]) => ok === true) ? 0 : 1)
 } finally {
   rmSync(out, { recursive: true, force: true })

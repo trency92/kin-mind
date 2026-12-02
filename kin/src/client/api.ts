@@ -228,7 +228,8 @@ export interface Settings {
   features: Record<Feature, boolean>
   /** What he is warmed to and what she will not cross; shown only in the private places he named. */
   intimacy: Intimacy
-  intimacyTopics: { key: string; name: string; note: string }[]
+  intimacyTopics: { key: string; name: string }[]
+  bodyParts: { key: string; name: string }[]
   models: {
     budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }
     lanes: { chat: LaneState; task: LaneState }
@@ -242,8 +243,10 @@ export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversa
 export interface Intimacy {
   enabled: boolean
   scopes: ('app' | 'wechat')[]
-  body: string
-  likes: Record<string, number>
+  /** Which parts of her body, and how much (0–3); `note` is his own line about her. */
+  body: { parts: Record<string, number>; note: string }
+  /** Which acts, and how much (0–3). */
+  acts: Record<string, number>
   soft: string[]
   hard: string[]
   pacing: string
