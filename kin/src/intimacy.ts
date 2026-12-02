@@ -157,11 +157,9 @@ export function observe(value: Intimacy, said: string, now = Date.now()): Intima
  * (45 熟, 70 瘾); a skill goes away again when the number fades below its line, so nothing is permanent.
  */
 export const SKILLS = [
-  // 口：游戏里没有这一格，按同一套逻辑补上
-  { kind: 'parts', key: 'mouth', at: 40, name: '喉咙听话', note: '深喉不再费劲' },
-  { kind: 'parts', key: 'mouth', at: 55, name: '先舔再吃', note: '会自己先贴着亲一会儿' },
-  { kind: 'parts', key: 'mouth', at: 70, name: '口内绝顶', note: '只靠嘴就能到' },
-  { kind: 'parts', key: 'mouth', at: 85, name: '含着不放', note: '到顶也不肯松口' },
+  // 口：游戏里没有这一格，所以只给「绝顶 + 绝顶·收尾」这两项，跟别的部位同一个写法，不多加熟练度那类台阶
+  { kind: 'parts', key: 'mouth', at: 70, name: '口内绝顶', note: '嘴被用得久了会自己到' },
+  { kind: 'parts', key: 'mouth', at: 90, name: '口内绝顶·收尾', note: '到顶时喉咙收紧，不肯松开' },
   // 乳首（游戏 Titi）：绝顶 → 收尾 → 泌乳三阶
   { kind: 'parts', key: 'nipple', at: 45, name: '乳房绝顶', note: '只靠胸口就能到' },
   { kind: 'parts', key: 'nipple', at: 60, name: '乳房绝顶·收尾', note: '到的时候整个人绷住' },

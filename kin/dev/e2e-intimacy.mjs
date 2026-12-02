@@ -84,6 +84,10 @@ try {
     const rungs = skillsOf(deep).filter((skill) => skill.key === 'nipple').map((skill) => skill.name)
     assert.deepEqual(rungs, ['泌乳', '乳房绝顶·收尾', '乳房绝顶'])
     assert.ok(skillsOf({ ...base, parts: { hole: { v: 95, at: new Date().toISOString() } } }).length >= 5)
+    // 口 follows the game's shape: 绝顶 and its 收尾, nothing invented on top.
+    const mouth = skillsOf({ ...base, parts: { mouth: { v: 95, at: new Date().toISOString() } } })
+      .filter((skill) => skill.key === 'mouth').map((skill) => skill.name)
+    assert.deepEqual(mouth, ['口内绝顶·收尾', '口内绝顶'])
     assert.ok(said(m).includes('「舔」'), said(m))
   })
   check('saving settings never wipes the numbers', () => {
