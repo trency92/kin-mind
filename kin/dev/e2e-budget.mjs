@@ -83,6 +83,10 @@ try {
   assert.equal(events.filter(e => e.type === 'compaction/summary').length, 1)
   assert.equal(events.filter(e => e.type === 'compaction/end' && e.data.error).length, 0,
     'folded usage with unknown counters must still append the summary record')
+  const summaryEvent = events.find(e => e.type === 'compaction/summary')
+  assert.equal(summaryEvent.data.usage?.inputTokens, 1800, 'the folded usage reached the log')
+  assert.equal(Object.hasOwn(summaryEvent.data.usage, 'totalTokens'), false,
+    'an unknown counter is left out, not written as undefined')
   const summaryCalls = requests.filter(r => r.purpose === 'compaction')
   assert.ok(summaryCalls.length >= 2, 'a record set larger than one call is folded, not sent as one huge request')
   assert.ok(summaryCalls.every(r => JSON.stringify(r.messages).length < 700_000), 'each fold stays within the per-call character cap')

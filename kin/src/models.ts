@@ -221,18 +221,21 @@ export class KinModel extends LlmAdapter {
     })
     // DSH owns the pressure decision: it prices this conversation with the usage the provider reported and
     // compacts at its own ratio of the window declared above. This guard only steers a request toward a route that
-    // can hold it: a route whose own window is smaller than the request is *estimated* to be is skipped while
-    // another route is left. The estimate is an upper bound, not a measurement, so a request over every ceiling is
-    // still sent to the roomiest route and the provider answers for itself — a real overflow comes back as
+    // can hold it: a route whose own window is smaller than the request is *estimated* to be is skipped while a
+    // wider route is left. The estimate is an upper bound, not a measurement, so when every route is over it no
+    // route is dropped: her own order is tried and the provider answers for itself — a real overflow comes back as
     // CONTEXT_WINDOW_EXCEEDED, which is what asks the host to compact. Failing a turn on the bound alone threw away
     // replies a relay would have carried.
+    const routes = this.routes(lane)
+    // Each route's own input room, priced while the request is sized; empty when this request is not preflighted.
+    const ceilingOf = new Map<string, number>()
     let eligible: Set<string> | undefined
     if (options.sessionId && !options.purpose) {
       const sized = await this.sizedRoutes(lane, options.signal)
       // A route whose facts cannot be resolved stays in the walk: it is tried, fails, and its reason shows on
       // her page like any other. Only a route that is known to be too small for this request is left out.
-      const ceilingOf = new Map<string, number>()
       const over = new Set<string>()
+      let worst = 0
       for (const { route, window, output } of sized) {
         const id = route.provider + '/' + route.model
         // The output this request reserves there, capped the way the send path caps it.
@@ -241,19 +244,18 @@ export class KinModel extends LlmAdapter {
           modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route),
           this.ctx.llm.imageRequestPricing?.(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref))
         ceilingOf.set(id, ceiling)
+        worst = Math.max(worst, estimate)
         if (estimate >= ceiling) over.add(id)
       }
       if (over.size) {
-        const left = this.routes(lane).map((route) => route.provider + '/' + route.model).filter((id) => !over.has(id))
-        // Over every ceiling is still only the bound speaking, and the bound is not a measurement: rather than fail
-        // the turn on a guess, her routes are tried as usual (the lane's own order, widest first when she put it
-        // there) and the provider's answer decides. A real overflow comes back as CONTEXT_WINDOW_EXCEEDED, which is
-        // what asks the host to compact and retries this turn on a smaller history.
+        const left = routes.map((route) => route.provider + '/' + route.model).filter((id) => !over.has(id))
         if (left.length) eligible = new Set(left)
+        // Over every ceiling is only the bound speaking, and the bound is not a measurement: rather than fail the
+        // turn on a guess, her routes are tried as usual and the provider's answer decides.
         else {
           try {
-            this.ctx.logger('kin').warn('preflight: estimated over every route ceiling (tightest %d tokens); trying her routes anyway',
-              Math.min(...ceilingOf.values()))
+            this.ctx.logger('kin').warn('preflight: estimated %d tokens over every route ceiling (tightest %d) for %s; trying her routes anyway',
+              worst, Math.min(...ceilingOf.values()), options.sessionId)
           } catch { /* the walk continues without a log */ }
         }
       }
@@ -270,13 +272,22 @@ export class KinModel extends LlmAdapter {
     }
     const failed: LastCall['failed'] = []
     let failure: LlmFailure | undefined
+    // The first "this history is too long" answer, kept because the host compacts on that code alone.
+    let overflow: LlmFailure | undefined
+    let overflowRoom: number | undefined
     const key = (route: Route) => route.provider + '/' + route.model
     const cool = (route: Route) => (this.cooling.get(key(route))?.until ?? 0) > Date.now()
-    const routes = this.routes(lane)
     const allowed = (route: Route) => eligible === undefined || eligible.has(key(route))
     const order = [...routes.filter((route) => !cool(route) && allowed(route)), ...routes.filter((route) => cool(route) && allowed(route))]
     for (const [index, route] of order.entries()) {
       if (options.signal?.aborted) return
+      const room = ceilingOf.get(key(route))
+      // No route that is not wider than the one that already overflowed can hold this request either: sending the
+      // same oversized prompt there buys nothing but another refusal and another upload.
+      if (overflowRoom !== undefined && room !== undefined && room <= overflowRoom) {
+        failed.push({ route, reason: `skipped: ${overflowRoom}-token overflow already showed this request does not fit a ${room}-token room` })
+        continue
+      }
       const withReplyTool = Boolean(target && this.replyTool && !this.noReplyTool.has(key(route)) && !this.noTools.has(key(route)))
       const hasOtherTools = Boolean(options.tools?.length || options.toolHistory?.tools.length)
       const initialMode: RequestMode = withReplyTool ? 'reply' : this.noTools.has(key(route)) ? 'plain' : 'tools'
@@ -458,6 +469,12 @@ export class KinModel extends LlmAdapter {
       }
       const reason = timedOut === 'first' ? `${patience / 1000} 秒未收到首个 token（含思考）`
         : timedOut === 'idle' ? '120 秒未收到后续输出' : describe(failure)
+      // "This history is too long" is the one failure the host can act on (it compacts and retries), so it survives
+      // a later route's timeout or quota error instead of being replaced by it.
+      if (failure.code === 'CONTEXT_WINDOW_EXCEEDED') {
+        overflow ??= failure
+        overflowRoom ??= room
+      }
       // A route that answered "this history is too long" is healthy: the request is what does not fit, and the host
       // is about to compact for it. Cooling the route would push her own first choice behind the backups for five
       // minutes over a history problem it did not cause.
@@ -467,7 +484,7 @@ export class KinModel extends LlmAdapter {
     this.last[lane] = { at: new Date().toISOString(), answered: null, failed }
     yield {
       type: 'finish',
-      reason: { kind: 'error', failure: failure ?? { code: 'NO_ROUTE', message: 'KIN 还没有可用的模型路线' } },
+      reason: { kind: 'error', failure: overflow ?? failure ?? { code: 'NO_ROUTE', message: 'KIN 还没有可用的模型路线' } },
     }
   }
 }

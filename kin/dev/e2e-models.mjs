@@ -339,7 +339,7 @@ try {
     const ctx = { llm: {
       resolveModelInfo: async (provider, model) => ({ provider, id: model,
         context: { contextWindow: model === 'narrow' ? 131072 : 1048576 }, defaultMaxTokens: 32768 }),
-      imageRequestPricing: () => undefined, fileRequestText: () => '',
+      imageRequestPricing: () => undefined, fileRequestText: () => 'expanded file '.repeat(30000),
       async *stream(request) { requests.push(request); yield { type: 'text-delta', index: 0, text: 'answer.' }
         yield { type: 'finish', reason: { kind: 'stop' } } },
     } }
@@ -349,6 +349,45 @@ try {
       messages: [user('汉'.repeat(60000))] })) {}
     assert.deepEqual(requests.map((request) => request.model), ['wide'],
       'the narrow route is skipped and the wide one answers')
+    // The same goes for text an attachment expands to: it is wire content, so it is priced with the rest.
+    requests.length = 0
+    const file = createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })
+    for await (const _ of model.stream({ provider: 'kin', model: 'task', sessionId: 'synthetic', messages: [file] })) {}
+    assert.deepEqual(requests.map((request) => request.model), ['wide'],
+      'expanded file text counts toward the room the narrow route does not have')
+  })
+
+  // A real overflow is the one answer the host can act on: it must not be replaced by a later route's error, and no
+  // route narrower than the one that overflowed is worth another upload of the same oversized request.
+  await check('an overflow survives a later failure and leaves narrower routes untouched', async () => {
+    const requests = []
+    const windows = { wide: 1048576, wider: 2097152, narrow: 262144 }
+    const ctx = { llm: {
+      resolveModelInfo: async (provider, model) => ({ provider, id: model,
+        context: { contextWindow: windows[model] }, defaultMaxTokens: 32768 }),
+      imageRequestPricing: () => undefined, fileRequestText: () => '',
+      async *stream(request) {
+        requests.push(request)
+        if (request.model === 'wide') {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long', status: 400 } } }
+          return
+        }
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'timed out' } } }
+      },
+    } }
+    const chunks = []
+    const twoWide = new KinModel(ctx, () => [route('wide'), route('wider')])
+    for await (const chunk of twoWide.stream({ provider: 'kin', model: 'task', sessionId: 'synthetic',
+      messages: [user('汉'.repeat(60000))] })) chunks.push(chunk)
+    assert.deepEqual(requests.map((request) => request.model), ['wide', 'wider'])
+    assert.equal(chunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED',
+      'the host still sees the overflow, not the later timeout')
+    requests.length = 0
+    const withNarrow = new KinModel(ctx, () => [route('wide'), route('narrow')])
+    for await (const _ of withNarrow.stream({ provider: 'kin', model: 'task', sessionId: 'synthetic',
+      messages: [user('汉'.repeat(60000))] })) {}
+    assert.deepEqual(requests.map((request) => request.model), ['wide'],
+      'the narrower route is not asked after the overflow')
   })
 
   await check('the request bound is cheap and never below a real cl100k count', async () => {
