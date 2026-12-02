@@ -47,10 +47,6 @@ export const ACTS = [
   { key: 'paizuri', name: '乳交', kind: 'act' },
   { key: 'thigh_sex', name: '素股', kind: 'act' },
   { key: 'sixty_nine', name: '69', kind: 'act' },
-  { key: 'front', name: '正常位', kind: 'position' },
-  { key: 'ride', name: '骑乘', kind: 'position' },
-  { key: 'back', name: '后入', kind: 'position' },
-  { key: 'standing', name: '抱起', kind: 'position' },
   { key: 'bite', name: '咬', kind: 'act' },
   { key: 'scratch', name: '抓背', kind: 'act' },
   { key: 'spank', name: '打屁股', kind: 'act' },
@@ -163,10 +159,6 @@ const HINTS: Record<string, string[]> = {
   paizuri: ['乳交', '夹着'],
   thigh_sex: ['素股', '腿间'],
   sixty_nine: ['69', '六九'],
-  front: ['正常位', '正面', '躺着'],
-  ride: ['骑乘', '骑'],
-  back: ['后入', '背后', '趴'],
-  standing: ['抱起', '站着'],
   bite: ['咬'],
   scratch: ['抓背', '抓'],
   spank: ['打屁股', '屁股'],
@@ -283,7 +275,7 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
       .sort((a, b) => b.value - a.value)
   const anchor = peak(PARTS.filter((part) => part.kind === 'anchor'), value.parts)[0]
   const support = peak(PARTS, value.parts).find((entry) => entry.item !== anchor?.item)
-  const act = peak(ACTS.filter((item) => item.kind === 'act' || item.kind === 'position'), value.acts)[0]
+  const act = peak(ACTS.filter((item) => item.kind === 'act'), value.acts)[0]
   const force = FORCES.find((item) => item.key === value.force)
   const tone = TONES.find((item) => item.key === value.tone)
   const where = (key: string, name: string) => (key === 'other' ? '别的地方' : name)

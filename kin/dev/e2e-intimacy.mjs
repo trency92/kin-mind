@@ -104,7 +104,7 @@ try {
   check('the places are six and the acts now carry the whole eroge vocabulary he asked for', () => {
     assert.equal(PARTS.length, 6)
     const names = ACTS.map((act) => act.name)
-    for (const name of ['口交', '深喉', '乳交', '素股', '手交', '69', '骑乘', '后入', '抱起', '内射']) {
+    for (const name of ['口交', '深喉', '乳交', '素股', '手交', '69', '内射', '绳缚']) {
       assert.ok(names.includes(name), `missing ${name}`)
     }
   })
