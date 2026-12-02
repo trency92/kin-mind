@@ -45,19 +45,19 @@ try {
     assert.ok(said.includes('绝对不做') && said.includes('不伤害身体'), said)
   })
   check('only items rated two or more are staged, and one scene is not a list', () => {
-    const value = { ...base, enabled: true, body: { parts: { hip: 3, ear: 1, neck: 2 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
+    const value = { ...base, enabled: true, body: { parts: { hip: 3, thigh: 1, neck: 2 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
     assert.ok(said.includes('臀') && said.includes('脖子'), said)
-    assert.ok(!said.includes('耳朵'), said)
+    assert.ok(!said.includes('大腿内侧'), said)
     assert.ok(said.includes('给他口'), said)
     assert.ok(!said.includes('打屁股'), said)
     assert.ok(!said.includes('、他想要的：'), 'no list header: the block is a scene')
   })
   check('禁止 is said as a limit, never staged', () => {
-    const value = { ...base, enabled: true, body: { parts: { hip: 3, feet: -1 }, note: '' }, acts: { choke: -1 } }
+    const value = { ...base, enabled: true, body: { parts: { hip: 3, privates: -1 }, note: '' }, acts: { choke: -1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said.includes('绝对不做') && said.includes('脚') && said.includes('掐脖'), said)
-    assert.ok(!said.includes('吻过他常碰的脚'), said)
+    assert.ok(said.includes('绝对不做') && said.includes('私处') && said.includes('掐脖'), said)
+    assert.ok(!said.includes('吻过他常碰的私处'), said)
   })
   check('force and tone are one choice each, and ride along with the scene', () => {
     const value = { ...base, enabled: true, body: { parts: { neck: 3 }, note: '' }, force: 'real', tone: 'order' }
@@ -70,7 +70,7 @@ try {
     try {
       const saved = saveIntimacy(dir, {
         enabled: true, scopes: ['app', 'wechat', 'own'],
-        body: { parts: { chest: 3, nonsense: 2, ear: 9 }, note: 'n'.repeat(5_000) },
+        body: { parts: { chest: 3, nonsense: 2, mouth: 9 }, note: 'n'.repeat(5_000) },
         acts: { oral_him: 3, bogus: 2 }, force: 'rough', tone: 'nowhere',
         soft: ['慢一点', ''], hard: ['不伤害'], pacing: 'p'.repeat(999),
       })
@@ -78,7 +78,7 @@ try {
       assert.equal(saved.pacing.length, 300)
       assert.deepEqual(saved.scopes, ['app', 'wechat'])
       assert.equal(saved.body.parts.nonsense, undefined)
-      assert.equal(saved.body.parts.ear, undefined, 'a level above three is not a statement')
+      assert.equal(saved.body.parts.mouth, undefined, 'a level above three is not a statement')
       assert.equal(saved.acts.bogus, undefined)
       assert.equal(saved.force, 'rough')
       assert.equal(saved.tone, '', 'a tone that is not on the list is not a tone')

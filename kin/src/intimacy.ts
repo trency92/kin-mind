@@ -16,24 +16,17 @@ const FILE = 'intimacy.json'
 /** -1 禁止 (never, not even as a joke), 0 不要, 1 可以, 2 喜欢, 3 最想要. */
 export type Level = -1 | 0 | 1 | 2 | 3
 
-/** Places on her body; `anchor` and `support` are what a turn may stage. */
+/** Places on her body, a short list: the ones that actually change how a turn goes. */
 export const PARTS = [
   { key: 'nape', name: '后颈', kind: 'anchor' },
   { key: 'neck', name: '脖子', kind: 'anchor' },
   { key: 'collar', name: '锁骨', kind: 'anchor' },
   { key: 'chest', name: '胸', kind: 'anchor' },
   { key: 'waist', name: '腰', kind: 'anchor' },
-  { key: 'lower_back', name: '后腰', kind: 'support' },
-  { key: 'belly', name: '小腹', kind: 'support' },
   { key: 'hip', name: '臀', kind: 'support' },
   { key: 'thigh', name: '大腿内侧', kind: 'support' },
-  { key: 'back', name: '背', kind: 'support' },
-  { key: 'hair', name: '头发', kind: 'support' },
-  { key: 'ear', name: '耳朵', kind: 'support' },
   { key: 'mouth', name: '嘴和舌', kind: 'anchor' },
-  { key: 'feet', name: '脚', kind: 'support' },
-  { key: 'outer', name: '私处外侧', kind: 'support' },
-  { key: 'entry', name: '进入', kind: 'anchor' },
+  { key: 'privates', name: '私处', kind: 'support' },
 ] as const
 
 /** What he wants done; positions compete for one slot, 情境 for none. */
@@ -144,6 +137,12 @@ export function loadIntimacy(dataDir: string): Intimacy {
     for (const part of PARTS) {
       const level = levelOf(savedParts?.[part.key])
       if (level) parts[part.key] = level
+    }
+    // The shorter list must not lose what he said: 私处 was two halves before, and keeps the stronger one.
+    if (!parts.privates) {
+      const halves = [levelOf(savedParts?.outer), levelOf(savedParts?.entry)]
+        .filter((level): level is Level => level !== undefined)
+      if (halves.length) parts.privates = Math.max(...halves) as Level
     }
     const acts: Partial<Record<ActKey, Level>> = {}
     for (const act of ACTS) {
