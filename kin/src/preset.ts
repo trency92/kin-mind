@@ -341,9 +341,6 @@ export function apply(ctx: Context) {
 
   async function record(agent: Agent) {
     const session = agent.session
-    // A session KIN never mapped (a plugin's review run, a stale id) is not one of her conversations: writing its
-    // text under the owner's desktop scope is how other work used to end up in her memory as "和主人的对话".
-    if (!kin.known(session.id)) return
     const end = Number(session.seq)
     const scope = kin.scopeOf(session.id)
     for (let seq = kin.recorded(session.id); seq < end; seq++) {

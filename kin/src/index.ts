@@ -50,11 +50,9 @@ export interface Kin {
   channelOf(sessionId: string): string
   /**
    * Whose conversation a session is, as Core takes it with each call (`recipient_person_id`, `conversation_key`):
-   * its channel, its person or group, and its key. Sessions KIN did not open are the owner's desktop chats.
+   * its channel, its person or group, and its key. A session KIN never opened keeps a scope of its own.
    */
   scopeOf(sessionId: string): Scope
-  /** Whether this session is one of her conversations. A session KIN did not map writes no memory. */
-  known(sessionId: string): boolean
   /** First session log position not yet written to memory. */
   recorded(sessionId: string): number
   markRecorded(sessionId: string, seq: number): void
@@ -381,10 +379,16 @@ export function apply(ctx: Context, config: Config) {
     dimensions: () => dimensions,
     channelOf: (sessionId) => Object.values(sessions).find((entry) => entry.sessionId === sessionId)?.channel ?? 'app',
     scopeOf(sessionId) {
-      const [key, entry] = Object.entries(sessions).find(([, entry]) => entry.sessionId === sessionId) ?? ['app', { channel: 'app' }]
-      return { channel: entry.channel, recipient_person_id: entry.recipient ?? OWNER, conversation_key: key }
+      const found = Object.entries(sessions).find(([, entry]) => entry.sessionId === sessionId)
+      if (found) {
+        const [key, entry] = found
+        return { channel: entry.channel, recipient_person_id: entry.recipient ?? OWNER, conversation_key: key }
+      }
+      // A session KIN never opened (a plugin's review run, a chat started in the harness UI) is not one of her known
+      // conversations: it keeps its own scope, so what it says is remembered without being read back as a talk with
+      // the owner. Nothing disappears, and nothing is attributed to the wrong conversation.
+      return { channel: 'app', recipient_person_id: OWNER, conversation_key: 'session:' + sessionId }
     },
-    known: (sessionId) => Object.values(sessions).some((entry) => entry.sessionId === sessionId),
     recorded: (sessionId) => recorded[sessionId] ?? 0,
     markRecorded(sessionId, seq) {
       recorded[sessionId] = seq
