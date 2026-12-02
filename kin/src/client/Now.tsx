@@ -180,6 +180,7 @@ function Closeness() {
     acts: { key: string; name: string; group?: string }[]
     parts: { key: string; name: string }[]
     skills: { key: string; name: string; note: string }[]
+    actsVisible?: boolean
   }>('api/kin/intimacy', 30_000)
   if (!data) return null
   const learned = new Map(data.skills.map((skill) => [skill.key, skill.name]))
@@ -204,7 +205,7 @@ function Closeness() {
         {data.intimacy.note ? <p className="kin-hint">{data.intimacy.note}</p> : null}
         {gauges(data.parts, data.values.parts)}
       </section>
-      <section className="kin-card">
+      {data.actsVisible ? <section className="kin-card">
         <h3 className="kin-card-title">性癖</h3>
         {groups.map((group) => (
           <div key={group} className="kin-close-group">
@@ -212,7 +213,7 @@ function Closeness() {
             {gauges(data.acts.filter((act) => (act.group ?? '其他') === group), data.values.acts)}
           </div>
         ))}
-      </section>
+      </section> : null}
     </>
   )
 }

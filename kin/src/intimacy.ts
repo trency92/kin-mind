@@ -13,6 +13,12 @@ import { dirname, join } from 'node:path'
 
 const FILE = 'intimacy.json'
 
+/**
+ * 性癖 is on hold: he asked to hide it until he says otherwise. The numbers still move quietly in the file so nothing
+ * has to be rebuilt later, but nothing acts on them — no act in the scene, no act skill, no section on her page.
+ */
+export const ACTS_LIVE = false
+
 /** A point a mention adds, and a point a day takes back. Rate, not truth: it decides how fast the page moves. */
 export const MENTION = 14
 export const DECAY_PER_DAY = 4
@@ -168,6 +174,7 @@ export const SKILLS = [
 /** What her body can do now, newest rung first. */
 export function skillsOf(value: Intimacy, now = Date.now()) {
   return SKILLS.filter((skill) => {
+    if (!ACTS_LIVE && skill.kind === 'acts') return false
     const reading = skill.kind === 'parts'
       ? value.parts[skill.key as PartKey]
       : value.acts[skill.key as ActKey]
@@ -304,7 +311,7 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
       .sort((a, b) => b.value - a.value)
   const anchor = peak(PARTS.filter((part) => part.kind === 'anchor'), value.parts)[0]
   const support = peak(PARTS, value.parts).find((entry) => entry.item !== anchor?.item)
-  const act = peak(ACTS.filter((item) => item.kind === 'act'), value.acts)[0]
+  const act = ACTS_LIVE ? peak(ACTS.filter((item) => item.kind === 'act'), value.acts)[0] : undefined
   const skills = skillsOf(value, now)
   const force = FORCES.find((item) => item.key === value.force)
   const tone = TONES.find((item) => item.key === value.tone)
