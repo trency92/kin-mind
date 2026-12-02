@@ -76,13 +76,13 @@ try {
     assert.ok(!skillsOf(stale).some((skill) => skill.name === '阴蒂绝顶'))
     // 性癖 shows, but always in 「」: a named thing she knows about herself, not an instruction.
     const m = { ...base, acts: { submissive: { v: 90, at: new Date().toISOString() }, lick_her: { v: 90, at: new Date().toISOString() } } }
-    assert.ok(skillsOf(m).some((skill) => skill.name === '抖M'))
-    assert.ok(said(m).includes('「抖M」'), said(m))
+    assert.ok(skillsOf(m).some((skill) => skill.name === '受虐'))
+    assert.ok(said(m).includes('「受虐」'), said(m))
     // The ladder is not one rung per place: 24 of them, at 40 through 85.
     assert.ok(m.skills ?? true)
     const deep = { ...base, parts: { nipple: { v: 78, at: new Date().toISOString() } } }
     const rungs = skillsOf(deep).filter((skill) => skill.key === 'nipple').map((skill) => skill.name)
-    assert.deepEqual(rungs, ['泌乳', '一碰就湿', '乳首绝顶'])
+    assert.deepEqual(rungs, ['泌乳', '乳房绝顶·收尾', '乳房绝顶'])
     assert.ok(skillsOf({ ...base, parts: { hole: { v: 95, at: new Date().toISOString() } } }).length >= 5)
     assert.ok(said(m).includes('「舔」'), said(m))
   })
