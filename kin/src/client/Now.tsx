@@ -183,7 +183,9 @@ function Closeness() {
     actsVisible?: boolean
   }>('api/kin/intimacy', 30_000)
   if (!data) return null
-  const learned = new Map(data.skills.map((skill) => [skill.key, skill.name]))
+  // The skills arrive newest first; the tag shows the highest rung reached, not the lowest.
+  const learned = new Map<string, string>()
+  for (const skill of data.skills) if (!learned.has(skill.key)) learned.set(skill.key, skill.name)
   const gauges = (items: { key: string; name: string }[], numbers: Record<string, number>) => (
     <div className="kin-gauges" data-bare="">
       {items.map((item) => (
