@@ -21,9 +21,9 @@ try {
     assert.equal(blockFor(base, { channel: 'app', recipient: 'person:person_a' }), undefined)
   })
   check('the desktop chat sees it when it is on', () => {
-    const said = blockFor({ ...base, enabled: true, body: { parts: { chest: 3 }, note: '旧羊毛衫和木头的味道' } },
+    const said = blockFor({ ...base, enabled: true, body: { parts: { nipple: 3 }, note: '旧羊毛衫和木头的味道' } },
       { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said && said.includes('胸'), String(said))
+    assert.ok(said && said.includes('乳首'), String(said))
     assert.ok(said.includes('旧羊毛衫'), String(said))
   })
   check('a private chat on WeChat sees it, a group never does', () => {
@@ -45,19 +45,19 @@ try {
     assert.ok(said.includes('绝对不做') && said.includes('不伤害身体'), said)
   })
   check('only items rated two or more are staged, and one scene is not a list', () => {
-    const value = { ...base, enabled: true, body: { parts: { hip: 3, thigh: 1, neck: 2 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
+    const value = { ...base, enabled: true, body: { parts: { waist: 3, mouth: 2, nipple: 1 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said.includes('臀') && said.includes('脖子'), said)
-    assert.ok(!said.includes('大腿内侧'), said)
+    assert.ok(said.includes('腰') && said.includes('口'), said)
+    assert.ok(!said.includes('乳首'), said)
     assert.ok(said.includes('给他口'), said)
     assert.ok(!said.includes('打屁股'), said)
     assert.ok(!said.includes('、他想要的：'), 'no list header: the block is a scene')
   })
   check('禁止 is said as a limit, never staged', () => {
-    const value = { ...base, enabled: true, body: { parts: { hip: 3, privates: -1 }, note: '' }, acts: { choke: -1 } }
+    const value = { ...base, enabled: true, body: { parts: { waist: 3, anus: -1 }, note: '' }, acts: { choke: -1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said.includes('绝对不做') && said.includes('私处') && said.includes('掐脖'), said)
-    assert.ok(!said.includes('吻过他常碰的私处'), said)
+    assert.ok(said.includes('绝对不做') && said.includes('肛门') && said.includes('掐脖'), said)
+    assert.ok(!said.includes('吻过他常碰的肛门'), said)
   })
   check('force and tone are one choice each, and ride along with the scene', () => {
     const value = { ...base, enabled: true, body: { parts: { neck: 3 }, note: '' }, force: 'real', tone: 'order' }
@@ -83,7 +83,8 @@ try {
       assert.equal(saved.force, 'rough')
       assert.equal(saved.tone, '', 'a tone that is not on the list is not a tone')
       assert.equal(loadIntimacy(dir).acts.oral_him, 3)
-      assert.ok(PARTS.length >= 8 && ACTS.length >= 12)
+      assert.equal(PARTS.length, 6)
+      assert.ok(ACTS.length >= 12)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
   check('a file from before the split keeps his words and his levels', () => {
