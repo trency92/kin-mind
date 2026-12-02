@@ -19,6 +19,10 @@ const FILE = 'intimacy.json'
  */
 export const ACTS_LIVE = true
 
+/** Whether 性癖 gets its own section on her page. It does not right now: he asked for it to be off the page only,
+ * while it keeps working in the conversation. */
+export const ACTS_SHOWN = false
+
 /** A point a mention adds, and a point a day takes back. Rate, not truth: it decides how fast the page moves. */
 export const MENTION = 14
 export const DECAY_PER_DAY = 4
