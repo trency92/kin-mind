@@ -117,10 +117,27 @@ export class Deliveries {
   open(given: Pick<Delivery, 'id' | 'kind' | 'key' | 'recipient' | 'transport' | 'to' | 'parts'> & Pick<Delivery, 'notBefore' | 'written'>): Delivery {
     const known = this.all[given.id]
     if (known && (known.sent.length || known.state !== 'pending')) return known
-    const excerpt = given.parts.map((part) => ('text' in part ? part.text : `[${PART_WORDS[part.kind]}]`)).join(' ').slice(0, 80)
-    this.all[given.id] = { ...given, sent: [], state: 'pending', at: known?.at ?? new Date().toISOString(), excerpt }
+    const parts = this.collapse(given.parts, given.transport)
+    const excerpt = parts.map((part) => ('text' in part ? part.text : `[${PART_WORDS[part.kind]}]`)).join(' ').slice(0, 80)
+    this.all[given.id] = { ...given, parts, sent: [], state: 'pending', at: known?.at ?? new Date().toISOString(), excerpt }
     this.save()
     return this.all[given.id]!
+  }
+
+  /**
+   * Her bubbles as one message where the platform counts replies per message rather than per bubble (QQ: four
+   * an hour per message that came in). Only what is written in one batch is joined: a part already sent stays
+   * as it was sent.
+   */
+  private collapse(parts: Part[], transport: string): Part[] {
+    if (!this.transportOf(transport)?.combine) return parts
+    const out: Part[] = []
+    for (const part of parts) {
+      const last = out[out.length - 1]
+      if ('text' in part && last && 'text' in last) last.text += '\n' + part.text
+      else out.push('text' in part ? { text: part.text } : { ...part })
+    }
+    return out
   }
 
   /** What must be settled between opening a delivery and sending it, kept from the minute's own sending meanwhile. */
@@ -145,7 +162,7 @@ export class Deliveries {
   extend(id: string, parts: Part[]): Delivery {
     const delivery = this.all[id]!
     if (!parts.length || delivery.withdrawn) return delivery
-    delivery.parts.push(...parts)
+    delivery.parts.push(...this.collapse(parts, delivery.transport))
     if (delivery.state === 'accepted') delivery.state = 'pending'
     this.save()
     return delivery

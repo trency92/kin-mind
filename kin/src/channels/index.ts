@@ -15,6 +15,7 @@ import type { Host } from '../index.js'
 import { noteDegradation } from '../health/degradations.js'
 import { appendLog, fileLogExporter, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
+import { QQ, type QQAccount } from './qq.js'
 import { quoteFinder } from './quoted.js'
 import { markUsed, stickers } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
@@ -30,11 +31,12 @@ declare module '@deepseek-ai/cordis' {
 interface Accounts {
   wechat?: WeChatAccount
   feishu?: FeishuAccount
+  qq?: QQAccount
   voice?: VoiceConfig
   hearing?: { python: string; model?: string }
 }
 
-type Id = 'wechat' | 'feishu'
+type Id = 'wechat' | 'feishu' | 'qq'
 
 const address = (value: unknown): value is string => typeof value === 'string' && /^https?:\/\/\S+$/.test(value.trim())
 
@@ -43,9 +45,17 @@ export function channels(host: Host) {
   // process; route it into one file before anything of hers starts, and keep one line per start.
   fileLogExporter(host.ctx, host.config.dataDir)
   const accounts = host.load<Accounts>('channels.json', {})
+  // QQ's AppID and secret may come from the deployment (KIN_QQ_APP_ID / KIN_QQ_APP_SECRET) instead of her page:
+  // a bot's secret is not something to retype, and the file that holds it is already owner-only.
+  const qqAccount = (): QQAccount | undefined => {
+    if (accounts.qq?.appId && accounts.qq?.appSecret) return accounts.qq
+    const appId = process.env.KIN_QQ_APP_ID?.trim()
+    const appSecret = process.env.KIN_QQ_APP_SECRET?.trim()
+    return appId && appSecret ? { appId, appSecret } : undefined
+  }
   appendLog(logFile(host.config.dataDir), 'start', {
     pid: process.pid,
-    channels: (['wechat', 'feishu'] as const).filter((id) => accounts[id]),
+    channels: [...(['wechat', 'feishu'] as const).filter((id) => accounts[id]), ...(qqAccount() ? ['qq'] : [])],
   })
   const save = () => {
     const file = host.file('channels.json')
@@ -76,9 +86,12 @@ export function channels(host: Host) {
     await running.get(id)?.close()
     running.delete(id)
     const dir = host.file(join('channels', id))
+    const qq = id === 'qq' ? qqAccount() : undefined
     const transport = id === 'wechat'
       ? accounts.wechat && new WeChat(accounts.wechat, dir, save, host.log, quoteFinder({ root: host.mind.root, dataDir: host.config.dataDir }))
-      : accounts.feishu && new Feishu(accounts.feishu, dir, host.log)
+      : id === 'qq'
+        ? qq && new QQ(qq, dir, host.log)
+        : accounts.feishu && new Feishu(accounts.feishu, dir, host.log)
     if (!transport) return
     running.set(id, transport)
     // A channel that cannot start is the owner's business, not a line in a log: without it she looks fine and simply
@@ -95,6 +108,10 @@ export function channels(host: Host) {
   void open('feishu').catch((error: Error) => {
     host.log(`feishu did not open: ${error.message}`)
     noteDegradation(host.config.dataDir, 'channel-down', `feishu: ${error.message}`)
+  })
+  void open('qq').catch((error: Error) => {
+    host.log(`qq did not open: ${error.message}`)
+    noteDegradation(host.config.dataDir, 'channel-down', `qq: ${error.message}`)
   })
 
   const voiceDir = host.file('voice')
@@ -258,11 +275,13 @@ export function channels(host: Host) {
   const view = async () => {
     const status = (id: Id) => running.get(id)?.status() ?? { state: 'stopped' as const }
     const { wechat, feishu, voice: speech } = accounts
+    const qq = qqAccount()
     const hasKey = Boolean(await deepseekKey())
     const effectiveVoice = speech ?? (hasKey ? { provider: 'deepseek' as const, voiceId: 'stella', ffmpeg: ffmpegPath() } : null)
     return {
       wechat: wechat ? { baseUrl: wechat.baseUrl, cdnBaseUrl: wechat.cdnBaseUrl, userId: wechat.userId ?? null, status: status('wechat') } : null,
       feishu: feishu ? { appId: feishu.appId, domain: feishu.domain, status: status('feishu') } : null,
+      qq: qq ? { appId: qq.appId, status: status('qq') } : null,
       voice: effectiveVoice,
       hasDeepSeekKey: hasKey,
     }
@@ -298,6 +317,18 @@ export function channels(host: Host) {
       return view()
     },
   })
+  host.route('/api/kin/channels/qq', {
+    POST: async (request) => {
+      const { appId, appSecret } = await host.body<QQAccount>(request)
+      // A secret left empty keeps the one already saved (or the deployment's).
+      const secret = appSecret?.trim() || accounts.qq?.appSecret || process.env.KIN_QQ_APP_SECRET?.trim()
+      if (!appId?.trim() || !secret) throw new Error('AppID 和 AppSecret 都要填')
+      accounts.qq = { appId: appId.trim(), appSecret: secret }
+      save()
+      await open('qq')
+      return view()
+    },
+  })
   host.route('/api/kin/channels/voice', {
     POST: async (request) => {
       const { provider, voiceId, python, model, ffmpeg, voice: speaker, clear } = await host.body<VoiceConfig & { clear?: boolean }>(request)
@@ -326,7 +357,7 @@ export function channels(host: Host) {
   host.route('/api/kin/channels/remove', {
     POST: async (request) => {
       const { id } = await host.body<{ id: Id }>(request)
-      if (id !== 'wechat' && id !== 'feishu') throw new Error('没有这个渠道')
+      if (id !== 'wechat' && id !== 'feishu' && id !== 'qq') throw new Error('没有这个渠道')
       await running.get(id)?.close()
       running.delete(id)
       delete accounts[id]

@@ -1,3 +1,11 @@
+## 2026-12-02 — QQ, the official bot channel, where her voice is a voice bubble
+
+- `src/channels/qq.ts`: the official bot API — `AppID`/`AppSecret` for a two-hour token, the WebSocket gateway with heartbeat and resume, inbound `C2C_MESSAGE_CREATE` (text, images, files, and voice: QQ hands over a WAV and its own transcript), and outbound messages. What she says answers the message that came in for as long as the platform allows (60 minutes, four replies); outside that window it goes as an active message, which the person can switch off in QQ.
+- Her voice goes up as the platform's own 语音 (`file_type` 3) and out as rich media (`msg_type` 7): the client draws a voice bubble, not a file. Five megabytes go inline; a bigger file is refused with its size rather than silently dropped.
+- `Transport.combine`: four passive replies per message is the whole budget, so a batch of her bubbles is joined into one message. Only what is written in one batch is joined — a part already sent stays as it was sent.
+- `src/channels/index.ts`: a `qq` account from `channels.json` or `KIN_QQ_APP_ID`/`KIN_QQ_APP_SECRET`, opened at boot beside WeChat and Feishu, with `POST /api/kin/channels/qq` and its own row in the channel view (no secret on the page).
+- `dev/fake-platforms.mjs` gains `fakeQQ` (token, gateway, uploads, sends) and `dev/e2e-channels.mjs` five checks: the intent and token of the connection, a text and a voice arriving once with their transcript and WAV, the reply sequence per incoming message, the voice uploaded as type 3 and sent as rich media, and a file nobody asked for refused.
+
 ## 2026-12-02 — Her voice reaches WeChat as a file the phone will play
 
 - `src/channels/wechat.ts` sends a voice part as an MP3 named for the day (`语音-1206-1715.mp3`) through `mp3Of` in `src/channels/voice.ts`. A native voice item is accepted by iLink and then never shown on the other side (Tencent/openclaw-weixin#215, reproduced on the owner's own account with `media_type=4`, `encode_type=6`, SILK, 24 kHz), so one is never sent; if ffmpeg cannot convert, the original file goes as before and the reason lands in the deployment log.

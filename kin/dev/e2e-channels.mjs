@@ -9,18 +9,19 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, st
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { bootDsh, kinDir, repo } from './env.mjs'
-import { fakeFeishu, fakeWeChat } from './fake-platforms.mjs'
+import { fakeFeishu, fakeQQ, fakeWeChat } from './fake-platforms.mjs'
 
 const root = join(repo, '.dev', 'channels-test')
 rmSync(root, { recursive: true, force: true })
 mkdirSync(join(root, 'files'), { recursive: true })
 await build({
-  entryPoints: ['feishu', 'wechat', 'quoted', 'voice', 'stickers', 'feishu-socket'].map((name) => join(kinDir, 'src/channels', name + '.ts')),
+  entryPoints: ['feishu', 'wechat', 'qq', 'quoted', 'voice', 'stickers', 'feishu-socket'].map((name) => join(kinDir, 'src/channels', name + '.ts')),
   outdir: join(root, 'lib'), bundle: true, splitting: true, format: 'esm', platform: 'node', target: 'node24', packages: 'external', logLevel: 'warning',
 })
 const lib = async (name) => import(pathToFileURL(join(root, 'lib', name + '.js')).href)
 const { Feishu } = await lib('feishu')
 const { WeChat } = await lib('wechat')
+const { QQ } = await lib('qq')
 const { quoteFinder } = await lib('quoted')
 const { Voice, sweepVoice, oggDuration, isSilk } = await lib('voice')
 const { stickers } = await lib('stickers')
@@ -222,6 +223,50 @@ if (process.platform === 'darwin') {
 }
 await wechat.close()
 ilink.close()
+
+// ── QQ (the official bot API) ───────────────────────────────────────────────────────────────────────
+console.log('QQ')
+const qqServer = await fakeQQ()
+const qqWav = (() => {
+  const pcm = Buffer.alloc(3200)
+  const head = Buffer.alloc(44)
+  head.write('RIFF', 0); head.writeUInt32LE(36 + pcm.length, 4); head.write('WAVE', 8)
+  head.write('fmt ', 12); head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22)
+  head.writeUInt32LE(16_000, 24); head.writeUInt32LE(32_000, 28); head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34)
+  head.write('data', 36); head.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([head, pcm])
+})()
+qqServer.media('voice.wav', qqWav)
+const fromQQ = []
+const qq = new QQ({ appId: 'app_fake', appSecret: 'secret_fake', baseUrl: qqServer.base }, join(root, 'data/channels/qq'), log)
+await qq.start((message) => fromQQ.push(message))
+await until('the QQ gateway', () => qq.status().state === 'connected')
+checks['qq: the gateway is identified with the one intent and the bot token'] = qqServer.state.identify?.intents === (1 << 25)
+  && String(qqServer.state.identify?.token).startsWith('QQBot ')
+qqServer.push({
+  id: 'QQ-1', author: { user_openid: 'QQUSER' }, content: '在吗', message_type: 0, timestamp: new Date().toISOString(),
+  attachments: [{ content_type: 'voice', url: `${qqServer.base}/media/voice.wav`, voice_wav_url: `${qqServer.base}/media/voice.wav`, asr_refer_text: '今天好累呀' }],
+})
+await until('the QQ message', () => fromQQ.length >= 1)
+qqServer.push({ id: 'QQ-1', author: { user_openid: 'QQUSER' }, content: '重复投递', message_type: 0, timestamp: new Date().toISOString() })
+await sleep(400)
+const told = fromQQ[0]
+checks['qq: text and a voice (with its transcript and its WAV) arrive, once'] = fromQQ.length === 1
+  && told.text === '在吗' && told.chat === 'QQUSER' && told.files?.[0]?.kind === 'voice'
+  && told.files[0].transcript === '今天好累呀' && readFileSync(told.files[0].path).equals(qqWav)
+const qqText = await qq.send({ chat: 'QQUSER', kind: 'direct' }, { text: '收到啦' }, 'qq-text-1')
+const qqSecond = await qq.send({ chat: 'QQUSER', kind: 'direct' }, { text: '还有一句' }, 'qq-text-2')
+const qqVoice = await qq.send({ chat: 'QQUSER', kind: 'direct' }, { file: files.ogg, kind: 'voice' }, 'qq-voice')
+const qqFile = await qq.send({ chat: 'QQUSER', kind: 'direct' }, { file: files.pdf, kind: 'file' }, 'qq-file')
+const [firstText, secondText, voiceMessage] = qqServer.state.sent
+checks['qq: what she says answers the message that came in, a reply at a time'] = qqText.state === 'accepted' && qqSecond.state === 'accepted'
+  && firstText.msg_id === 'QQ-1' && firstText.msg_seq === 1 && secondText.msg_seq === 2 && firstText.msg_type === 0
+checks['qq: her voice goes up as the platform voice type and is sent as rich media'] = qqVoice.state === 'accepted'
+  && qqServer.state.uploads[0].file_type === 3 && voiceMessage.msg_type === 7 && voiceMessage.media?.file_info === 'FILEINFO_1'
+checks['qq: a file nobody asked for is refused; her bubbles would be joined here'] = qqFile.state === 'failed'
+  && qqFile.reason.includes('点名') && qq.combine === true
+await qq.close()
+qqServer.close()
 
 // ── Her voice and stickers ─────────────────────────────────────────────────────────────────────────
 console.log('Voice and stickers')

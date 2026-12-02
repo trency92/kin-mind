@@ -61,6 +61,11 @@ export interface Transport {
   check?(to: Address, id: string): Promise<Sent>
   /** "Typing…" while she writes, where the platform has it. */
   typing?(to: Address, on: boolean): Promise<void>
+  /**
+   * One message for a batch of her bubbles: this platform allows only a few replies per message that came in
+   * (QQ: four in an hour), so her bubbles are joined rather than sent apart.
+   */
+  readonly combine?: boolean
   /** For her page: connected or not, logged in or waiting for a QR scan, and why. */
   status(): { state: 'connected' | 'connecting' | 'login-required' | 'stopped' | 'failed'; reason?: string; qr?: string }
 }

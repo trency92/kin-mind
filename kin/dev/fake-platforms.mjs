@@ -144,3 +144,63 @@ export async function fakeWeChat() {
   }
   return { base, state, media, close: () => server.close() }
 }
+
+/**
+ * QQ's official bot API as far as KIN uses it: app token, the gateway socket (hello, identify, heartbeat),
+ * one inbound message pushed by the test, the rich-media upload and the two ways a message goes out
+ * (a reply to the message that came in, or an active one).
+ */
+export async function fakeQQ() {
+  const state = { token: 'qq-token', uploads: [], sent: [], sockets: [], seq: 0, identify: null, media: new Map() }
+  const wss = new WebSocketServer({ noServer: true })
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://fake')
+    const path = url.pathname
+    const raw = await body(request)
+    if (path === '/app/getAppAccessToken') {
+      const { appId, clientSecret } = JSON.parse(raw)
+      return json(response, appId === 'app_fake' && clientSecret === 'secret_fake'
+        ? { access_token: state.token, expires_in: '7200' }
+        : { code: 100016, message: 'invalid appid or secret' })
+    }
+    if (path.startsWith('/media/')) {
+      response.writeHead(200, { 'content-type': 'audio/wav' })
+      return response.end(state.media.get(path.slice(7)) ?? Buffer.alloc(0))
+    }
+    if (request.headers.authorization !== `QQBot ${state.token}`) return json(response, { code: 401, message: 'bad token' }, 401)
+    if (path === '/gateway') return json(response, { url: `ws://127.0.0.1:${server.address().port}/ws` })
+    const messages = /^\/v2\/users\/([^/]+)\/messages$/.exec(path)
+    if (messages) {
+      const payload = JSON.parse(raw)
+      state.sent.push({ chat: decodeURIComponent(messages[1]), ...payload })
+      return json(response, { id: 'QMSG' + (++state.seq), timestamp: new Date().toISOString() })
+    }
+    const files = /^\/v2\/users\/([^/]+)\/files$/.exec(path)
+    if (files) {
+      const payload = JSON.parse(raw)
+      const bytes = Buffer.from(payload.file_data ?? '', 'base64')
+      state.uploads.push({ chat: decodeURIComponent(files[1]), file_type: payload.file_type, name: payload.file_name, size: bytes.length, head: bytes.subarray(0, 4).toString('latin1') })
+      return json(response, { file_info: 'FILEINFO_' + state.uploads.length, ttl: 300 })
+    }
+    return json(response, { code: 404, message: 'no such path' }, 404)
+  })
+  server.on('upgrade', (request, socket, head) => wss.handleUpgrade(request, socket, head, (ws) => {
+    wss.emit('connection', ws, request)
+    state.sockets.push(ws)
+    ws.on('message', (data) => {
+      const frame = JSON.parse(String(data))
+      if (frame.op === 1) return ws.send(JSON.stringify({ op: 11 }))
+      if (frame.op === 2) {
+        state.identify = frame.d
+        ws.send(JSON.stringify({ op: 0, s: 1, t: 'READY', d: { session_id: 'sess-fake', user: { id: 'bot-fake', bot: true } } }))
+      }
+    })
+    ws.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+  }))
+  const base = await listen(server)
+  const push = (d) => {
+    state.seq += 1
+    for (const ws of state.sockets) ws.send(JSON.stringify({ op: 0, s: 100 + state.seq, t: 'C2C_MESSAGE_CREATE', d }))
+  }
+  return { base, state, push, media: (name, bytes) => state.media.set(name, bytes), close: () => { wss.clients.forEach((ws) => ws.terminate()); server.close() } }
+}
