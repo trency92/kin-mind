@@ -45,16 +45,16 @@ try {
     assert.ok(said.includes('绝对不做') && said.includes('不伤害身体'), said)
   })
   check('only items rated two or more are staged, and one scene is not a list', () => {
-    const value = { ...base, enabled: true, body: { parts: { waist: 3, mouth: 2, nipple: 1 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
+    const value = { ...base, enabled: true, body: { parts: { other: 3, mouth: 2, nipple: 1 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said.includes('腰') && said.includes('口'), said)
+    assert.ok(said.includes('别的地方') && said.includes('口'), said)
     assert.ok(!said.includes('乳首'), said)
     assert.ok(said.includes('给他口'), said)
     assert.ok(!said.includes('打屁股'), said)
     assert.ok(!said.includes('、他想要的：'), 'no list header: the block is a scene')
   })
   check('禁止 is said as a limit, never staged', () => {
-    const value = { ...base, enabled: true, body: { parts: { waist: 3, anus: -1 }, note: '' }, acts: { choke: -1 } }
+    const value = { ...base, enabled: true, body: { parts: { other: 3, anus: -1 }, note: '' }, acts: { choke: -1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
     assert.ok(said.includes('绝对不做') && said.includes('肛门') && said.includes('掐脖'), said)
     assert.ok(!said.includes('吻过他常碰的肛门'), said)

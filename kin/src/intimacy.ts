@@ -17,15 +17,16 @@ const FILE = 'intimacy.json'
 export type Level = -1 | 0 | 1 | 2 | 3
 
 /**
- * Six places, the ones he named plus the three he asked to keep apart: 口、乳首、腰，and 阴蒂、小穴、肛门.
+ * Six places: the ones he named, the three he asked to keep apart, and 其他 last as the catch-all for anything he did
+ * not want to spell out.
  */
 export const PARTS = [
   { key: 'mouth', name: '口', kind: 'anchor' },
   { key: 'nipple', name: '乳首', kind: 'anchor' },
-  { key: 'waist', name: '腰', kind: 'anchor' },
   { key: 'clit', name: '阴蒂', kind: 'support' },
   { key: 'hole', name: '小穴', kind: 'support' },
   { key: 'anus', name: '肛门', kind: 'support' },
+  { key: 'other', name: '其他', kind: 'support' },
 ] as const
 
 /** What he wants done; positions compete for one slot, 情境 for none. */
@@ -137,9 +138,10 @@ export function loadIntimacy(dataDir: string): Intimacy {
       const level = levelOf(savedParts?.[part.key])
       if (level) parts[part.key] = level
     }
-    // The shorter list must not lose what he said: 胸 becomes 乳首, and 私处's halves go where they were meant —
-    // 外侧 to 阴蒂, 进入 to 小穴.
+    // The shorter list must not lose what he said: 胸 becomes 乳首, 腰 becomes 其他, and 私处's halves go where they were
+    // meant — 外侧 to 阴蒂, 进入 to 小穴.
     if (!parts.nipple && levelOf(savedParts?.chest) !== undefined) parts.nipple = levelOf(savedParts?.chest) as Level
+    if (!parts.other && levelOf(savedParts?.waist) !== undefined) parts.other = levelOf(savedParts?.waist) as Level
     const privates = levelOf(savedParts?.privates)
     const outer = levelOf(savedParts?.outer) ?? privates
     const entry = levelOf(savedParts?.entry) ?? privates
@@ -227,9 +229,12 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
     ...PARTS.filter((part) => value.body.parts[part.key] === -1).map((part) => part.name),
     ...ACTS.filter((item) => value.acts[item.key] === -1).map((item) => item.name),
   ]
+  const where = (part: { key: string; name: string } | undefined) => part
+    ? (part.key === 'other' ? '别的地方' : part.name)
+    : undefined
   const scene = [
-    anchor ? `吻过他常碰的${anchor.name}` : '',
-    support ? `手停在${support.name}` : '',
+    anchor ? `吻过他常碰的${where(anchor)}` : '',
+    support ? `手停在${where(support)}` : '',
     act ? `他要的是${act.name}` : '',
   ].filter(Boolean).join('，')
   const block = [
