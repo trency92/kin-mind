@@ -40,8 +40,13 @@ export const PARTS = [
 
 export const ACTS = [
   { key: 'oral_him', name: '口交', kind: 'act' },
+  { key: 'deep', name: '深喉', kind: 'act' },
   { key: 'lick_her', name: '舔', kind: 'act' },
   { key: 'fingers', name: '手指', kind: 'act' },
+  { key: 'handjob', name: '手交', kind: 'act' },
+  { key: 'paizuri', name: '乳交', kind: 'act' },
+  { key: 'thigh_sex', name: '素股', kind: 'act' },
+  { key: 'sixty_nine', name: '69', kind: 'act' },
   { key: 'front', name: '正常位', kind: 'position' },
   { key: 'ride', name: '骑乘', kind: 'position' },
   { key: 'back', name: '后入', kind: 'position' },
@@ -80,7 +85,10 @@ export type ForceKey = (typeof FORCES)[number]['key']
 export type ToneKey = (typeof TONES)[number]['key']
 
 export interface Intimacy {
-  /** Channels it is allowed in: the desktop chat, and the private chats with people he named (never a group). */
+  /**
+   * What the old settings card wrote. The gate no longer reads it: any private talk with him counts, wherever it is
+   * (desktop, WeChat, QQ, Feishu), and a group or her own lane never does.
+   */
   scopes: ('app' | 'wechat')[]
   /** His own line about her body, if he wrote one. */
   note: string
@@ -148,8 +156,13 @@ const HINTS: Record<string, string[]> = {
   anus: ['肛门', '后庭', '后面'],
   other: ['腰', '腿', '耳朵', '脖子', '锁骨', '脚'],
   oral_him: ['口交', '含', '口他'],
+  deep: ['深喉', '深一点'],
   lick_her: ['舔'],
   fingers: ['手指', '指'],
+  handjob: ['手交', '撸'],
+  paizuri: ['乳交', '夹着'],
+  thigh_sex: ['素股', '腿间'],
+  sixty_nine: ['69', '六九'],
   front: ['正常位', '正面', '躺着'],
   ride: ['骑乘', '骑'],
   back: ['后入', '背后', '趴'],
@@ -259,10 +272,11 @@ export function write(dataDir: string, value: Intimacy): void {
  * The block a turn may see, or undefined when it may not: one scene, not a list, made of what has risen the most. A
  * rung of 0 is never named — the numbers decide, not a checklist — and the force and tone ride along when he set them.
  */
-export function blockFor(value: Intimacy, place: { channel: string; recipient: string }, now = Date.now()): string | undefined {
-  if (place.recipient.startsWith('group:')) return undefined
-  if (place.channel !== 'app' && place.channel !== 'wechat') return undefined
-  if (!value.scopes.includes(place.channel)) return undefined
+export function blockFor(value: Intimacy, place: { channel: string; recipient: string }, owner: string, now = Date.now()): string | undefined {
+  // Any private conversation with him counts — desktop, WeChat, QQ, Feishu, whatever comes next; a group and her own
+  // lane do not.
+  if (place.recipient !== owner) return undefined
+  if (place.channel === 'own') return undefined
   const peak = <K extends string>(items: readonly { key: K; name: string; kind: string }[], table: Partial<Record<K, Reading>>) =>
     items.map((item) => ({ item, value: current(table[item.key], now) }))
       .filter((entry) => tierOf(entry.value) >= 2)
@@ -274,15 +288,15 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
   const tone = TONES.find((item) => item.key === value.tone)
   const where = (key: string, name: string) => (key === 'other' ? '别的地方' : name)
   const scene = [
-    anchor ? `${tierOf(anchor.value) === 3 ? '他现在最想要' : '他近来常想'}${where(anchor.item.key, anchor.item.name)}` : '',
-    support ? `手停在${where(support.item.key, support.item.name)}` : '',
-    act ? `要的是${act.item.name}` : '',
+    anchor ? `${tierOf(anchor.value) === 3 ? '这会儿你最想要' : '你这两天心里总绕着'}${where(anchor.item.key, anchor.item.name)}` : '',
+    support ? `手放在${where(support.item.key, support.item.name)}上会软` : '',
+    act ? `你想让他${act.item.name}` : '',
   ].filter(Boolean).join('，')
   const block = [
     scene ? `（私下里，这一轮可以更近：${scene}` : '（私下里，这一轮可以比平时更近',
     force ? `，力度${force.name}` : '',
     tone ? `，语气${tone.name}` : '',
-    '。分寸是你的——他想要的，你愿意就跟就跟。',
+    '。这是你自己的念头，不必等他先开口。',
     value.note ? `\n他写过一句：${value.note}` : '',
     value.pacing ? `\n节奏：${value.pacing}` : '',
     value.aftercare ? `\n结束以后：${value.aftercare}` : '',

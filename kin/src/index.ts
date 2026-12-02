@@ -50,8 +50,6 @@ export interface Kin {
   intimacy(channel: string, recipient: string): string | undefined
   /** His words move the numbers: a place or an act he names rises, everything else keeps fading. */
   observe(said: string): void
-  /** The saved intimacy settings themselves, for her page. */
-  intimacySettings(): Intimacy
   /** Her persona and who she knows, as her models read it. */
   persona(): string
   /** What she calls whoever an id in her memories names (contact/people.ts `callOf`); herself is 你. */
@@ -413,7 +411,7 @@ export function apply(ctx: Context, config: Config) {
     dataDir: config.dataDir,
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
-    intimacy: (channel, recipient) => blockFor(loadIntimacy(config.dataDir), { channel, recipient }),
+    intimacy: (channel, recipient) => blockFor(loadIntimacy(config.dataDir), { channel, recipient }, OWNER),
     observe(said) {
       // A number that did not move must never cost a turn: any failure here leaves the file as it was.
       try {
@@ -422,7 +420,6 @@ export function apply(ctx: Context, config: Config) {
         if (JSON.stringify(after) !== JSON.stringify(before)) writeIntimacy(config.dataDir, after)
       } catch { /* the numbers can be rebuilt from the conversation; the turn cannot */ }
     },
-    intimacySettings: () => loadIntimacy(config.dataDir),
     dimensions: () => dimensions,
     channelOf: (sessionId) => Object.values(sessions).find((entry) => entry.sessionId === sessionId)?.channel ?? 'app',
     scopeOf(sessionId) {
@@ -688,9 +685,6 @@ export function apply(ctx: Context, config: Config) {
           catalog: catalog?.groups.filter((group) => group.id !== PROVIDER) ?? [],
         },
         dataDir: config.dataDir,
-        intimacy: loadIntimacy(config.dataDir),
-        intimacyTopics: ACTS,
-        bodyParts: PARTS,
       }
     },
   })

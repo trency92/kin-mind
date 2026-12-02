@@ -1,5 +1,5 @@
 // Offline check of the intimacy numbers: they rise when he names a place or an act, fade with the days, and only a
-// high enough number reaches her.
+// high enough number reaches her — in any private conversation of theirs, whatever the platform.
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,6 +7,7 @@ import { build } from 'esbuild'
 
 const kin = new URL('..', import.meta.url).pathname
 const out = mkdtempSync(join(kin, '.intimacy-'))
+const OWNER = 'person:person_a'
 const checks = []
 const check = (name, run) => {
   try { run(); checks.push([name, true]) } catch (error) { checks.push([name, error]) }
@@ -17,13 +18,14 @@ try {
   await build({ entryPoints: [join(kin, 'src/intimacy.ts')], outfile: join(out, 'intimacy.mjs'), format: 'esm', platform: 'node', bundle: true, packages: 'external' })
   const { defaultIntimacy, loadIntimacy, saveIntimacy, blockFor, observe, current, tierOf, values, write, PARTS, ACTS, DECAY_PER_DAY, MENTION } = await import(join(out, 'intimacy.mjs'))
   const base = defaultIntimacy()
+  const said = (value, place = { channel: 'app', recipient: OWNER }) => blockFor(value, place, OWNER)
 
   check('nothing has been said yet: every number is zero, and nothing is staged', () => {
     const numbers = values(base)
     assert.ok(Object.values(numbers.parts).every((n) => n === 0))
     assert.ok(Object.values(numbers.acts).every((n) => n === 0))
-    const said = blockFor(base, { channel: 'app', recipient: 'person:person_a' })
-    assert.ok(said && !said.includes(ACTS[0].name), String(said))
+    const block = said(base)
+    assert.ok(block && !block.includes(ACTS[0].name), String(block))
   })
   check('his words raise the numbers they name, and only those', () => {
     const after = observe(base, '想舔你的小穴，口交也可以')
@@ -44,28 +46,33 @@ try {
     assert.equal(tierOf(69), 2)
     assert.equal(tierOf(70), 3)
   })
-  check('a low number is never named, a high one is staged, and the sharpest reads differently', () => {
+  check('a low number is never named, a high one is hers to say, and the sharpest reads as her wanting', () => {
     const quiet = observe(observe(base, '小穴'), '小穴')
-    assert.ok(!blockFor(quiet, { channel: 'app', recipient: 'person:person_a' }).includes('小穴'), '28 is not yet staged')
+    assert.ok(!said(quiet).includes('小穴'), '28 is not yet staged')
     const warm = { ...base, parts: { mouth: { v: 48, at: new Date().toISOString() } } }
-    assert.ok(blockFor(warm, { channel: 'app', recipient: 'person:person_a' }).includes('他近来常想口'))
-    const hot = { ...base, parts: { mouth: { v: 88, at: new Date().toISOString() } } }
-    assert.ok(blockFor(hot, { channel: 'app', recipient: 'person:person_a' }).includes('他现在最想要口'))
+    assert.ok(said(warm).includes('你这两天心里总绕着口'), said(warm))
+    const hot = { ...base, parts: { mouth: { v: 88, at: new Date().toISOString() } }, acts: { lick_her: { v: 60, at: new Date().toISOString() } } }
+    const block = said(hot)
+    assert.ok(block.includes('这会儿你最想要口'), block)
+    assert.ok(block.includes('你想让他舔'), block)
+    assert.ok(!block.includes('他现在'), 'it is her wanting, not his order')
   })
-  check('the places decide where it is said at all', () => {
+  check('any private conversation with him counts; a group, another person and her own lane do not', () => {
     const warm = { ...base, parts: { mouth: { v: 90, at: new Date().toISOString() } } }
-    assert.ok(blockFor(warm, { channel: 'app', recipient: 'person:person_a' }))
-    assert.equal(blockFor(warm, { channel: 'wechat', recipient: 'group:family' }), undefined)
-    assert.equal(blockFor(warm, { channel: 'own', recipient: 'person:person_a' }), undefined)
-    assert.equal(blockFor({ ...warm, scopes: ['app'] }, { channel: 'wechat', recipient: 'person:person_a' }), undefined)
+    assert.ok(said(warm))
+    assert.ok(said(warm, { channel: 'wechat', recipient: OWNER }))
+    assert.ok(said(warm, { channel: 'qq', recipient: OWNER }))
+    assert.ok(said(warm, { channel: 'feishu', recipient: OWNER }))
+    assert.equal(said(warm, { channel: 'wechat', recipient: 'group:family' }), undefined)
+    assert.equal(said(warm, { channel: 'wechat', recipient: 'person:stranger' }), undefined, 'not with anyone else')
+    assert.equal(said(warm, { channel: 'own', recipient: OWNER }), undefined)
   })
   check('saving settings never wipes the numbers', () => {
     const dir = mkdtempSync(join(out, 'data-'))
     try {
       const risen = observe(base, '打屁股，后入')
       write(dir, risen)
-      const saved = saveIntimacy(dir, { scopes: ['app', 'wechat', 'own'], soft: ['慢一点', ''], pacing: 'p'.repeat(999) })
-      assert.deepEqual(saved.scopes, ['app', 'wechat'])
+      const saved = saveIntimacy(dir, { soft: ['慢一点', ''], pacing: 'p'.repeat(999) })
       assert.equal(saved.pacing.length, 300)
       assert.equal(Math.round(values(saved).acts.spank), MENTION, 'a number survives a settings save')
       assert.equal(loadIntimacy(dir).parts.hole, undefined, 'nothing was invented for a place he never named')
@@ -75,7 +82,7 @@ try {
     const dir = mkdtempSync(join(out, 'old-'))
     try {
       writeFileSync(join(dir, 'intimacy.json'), JSON.stringify({
-        body: { parts: { mouth: 3, chest: 2 }, note: '她腰很细' }, likes: { fingers: 3 }, scopes: ['app'],
+        body: { parts: { mouth: 3, chest: 2 }, note: '她腰很细' }, likes: { fingers: 3 },
       }))
       const read = loadIntimacy(dir)
       assert.equal(read.note, '她腰很细')
@@ -91,12 +98,15 @@ try {
       writeFileSync(join(dir, 'intimacy.json'), '{not json')
       const read = loadIntimacy(dir)
       assert.deepEqual(read.hard, [])
-      assert.deepEqual(read.scopes, ['app', 'wechat'])
+      assert.ok(PARTS.length === 6)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
-  check('six places and the whole act list are still there', () => {
+  check('the places are six and the acts now carry the whole eroge vocabulary he asked for', () => {
     assert.equal(PARTS.length, 6)
-    assert.ok(ACTS.length >= 19)
+    const names = ACTS.map((act) => act.name)
+    for (const name of ['口交', '深喉', '乳交', '素股', '手交', '69', '骑乘', '后入', '抱起', '内射']) {
+      assert.ok(names.includes(name), `missing ${name}`)
+    }
   })
 
   for (const [name, ok] of checks) console.log(`${ok === true ? '✓' : '✗'} ${name}${ok instanceof Error ? `\n${ok.stack}` : ''}`)

@@ -226,10 +226,6 @@ export interface Settings {
   /** Her name, set by the owner; the persona's `{{name}}` is filled with it. */
   name: string
   features: Record<Feature, boolean>
-  /** What he is warmed to and what she will not cross; shown only in the private places he named. */
-  intimacy: Intimacy
-  intimacyTopics: { key: string; name: string }[]
-  bodyParts: { key: string; name: string }[]
   models: {
     budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }
     lanes: { chat: LaneState; task: LaneState }
