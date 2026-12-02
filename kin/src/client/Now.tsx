@@ -177,29 +177,40 @@ function Closeness() {
   const { data } = useApi<{
     intimacy: { note: string }
     values: { parts: Record<string, number>; acts: Record<string, number> }
-    acts: { key: string; name: string }[]
+    acts: { key: string; name: string; group?: string }[]
     parts: { key: string; name: string }[]
   }>('api/kin/intimacy', 30_000)
   if (!data) return null
-  const board = (title: string, items: { key: string; name: string }[], numbers: Record<string, number>, note?: string) => (
-    <section className="kin-card">
-      <h3 className="kin-card-title">{title}</h3>
-      {note ? <p className="kin-hint">{note}</p> : null}
-      <div className="kin-gauges" data-bare="">
-        {items.map((item) => (
-          <div key={item.key} className="kin-gauge" data-quiet={(numbers[item.key] ?? 0) < 20 ? '' : undefined}>
-            <span className="kin-gauge-top"><span className="kin-gauge-num">{numbers[item.key] ?? 0}</span></span>
-            <span className="kin-bar"><i style={{ width: `${numbers[item.key] ?? 0}%` }} /></span>
-            <span className="kin-gauge-name">{item.name}</span>
-          </div>
-        ))}
-      </div>
-    </section>
+  const gauges = (items: { key: string; name: string }[], numbers: Record<string, number>) => (
+    <div className="kin-gauges" data-bare="">
+      {items.map((item) => (
+        <div key={item.key} className="kin-gauge" data-quiet={(numbers[item.key] ?? 0) < 20 ? '' : undefined}>
+          <span className="kin-gauge-top"><span className="kin-gauge-num">{numbers[item.key] ?? 0}</span></span>
+          <span className="kin-bar"><i style={{ width: `${numbers[item.key] ?? 0}%` }} /></span>
+          <span className="kin-gauge-name">{item.name}</span>
+        </div>
+      ))}
+    </div>
   )
+  // 性癖 is not one list: a fetish (足、丝袜、脏话) colours how she talks; an act is what happens; the endings are for
+  // the end. They are shown under their own small heads so the numbers are read in context.
+  const groups = [...new Set(data.acts.map((act) => act.group ?? '其他'))]
   return (
     <>
-      {board('身体', data.parts, data.values.parts, data.intimacy.note)}
-      {board('性癖', data.acts, data.values.acts)}
+      <section className="kin-card">
+        <h3 className="kin-card-title">身体</h3>
+        {data.intimacy.note ? <p className="kin-hint">{data.intimacy.note}</p> : null}
+        {gauges(data.parts, data.values.parts)}
+      </section>
+      <section className="kin-card">
+        <h3 className="kin-card-title">性癖</h3>
+        {groups.map((group) => (
+          <div key={group} className="kin-close-group">
+            <p className="kin-hint">{group}</p>
+            {gauges(data.acts.filter((act) => (act.group ?? '其他') === group), data.values.acts)}
+          </div>
+        ))}
+      </section>
     </>
   )
 }

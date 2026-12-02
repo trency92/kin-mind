@@ -39,26 +39,25 @@ export const PARTS = [
 ] as const
 
 export const ACTS = [
-  { key: 'oral_him', name: '口交', kind: 'act' },
-  { key: 'deep', name: '深喉', kind: 'act' },
-  { key: 'lick_her', name: '舔', kind: 'act' },
-  { key: 'fingers', name: '手指', kind: 'act' },
-  { key: 'handjob', name: '手交', kind: 'act' },
-  { key: 'paizuri', name: '乳交', kind: 'act' },
-  { key: 'thigh_sex', name: '素股', kind: 'act' },
-  { key: 'sixty_nine', name: '69', kind: 'act' },
-  { key: 'bite', name: '咬', kind: 'act' },
-  { key: 'scratch', name: '抓背', kind: 'act' },
-  { key: 'spank', name: '打屁股', kind: 'act' },
-  { key: 'grip_waist', name: '掐腰', kind: 'act' },
-  { key: 'choke', name: '掐脖', kind: 'situational' },
-  { key: 'tie', name: '绳缚', kind: 'situational' },
-  { key: 'blindfold', name: '蒙眼', kind: 'situational' },
-  { key: 'expose', name: '露出', kind: 'situational' },
-  { key: 'humiliate', name: '羞辱', kind: 'situational' },
-  { key: 'roleplay', name: '扮演', kind: 'situational' },
-  { key: 'inside', name: '内射', kind: 'situational' },
-  { key: 'outside', name: '射身上', kind: 'situational' },
+  // 做：主流的那几种
+  { key: 'oral_him', name: '口交', group: '做', kind: 'act' },
+  { key: 'deep', name: '深喉', group: '做', kind: 'act' },
+  { key: 'lick_her', name: '舔', group: '做', kind: 'act' },
+  { key: 'fingers', name: '手指', group: '做', kind: 'act' },
+  { key: 'handjob', name: '手交', group: '做', kind: 'act' },
+  { key: 'paizuri', name: '乳交', group: '做', kind: 'act' },
+  { key: 'sixty_nine', name: '69', group: '做', kind: 'act' },
+  { key: 'spank', name: '打屁股', group: '做', kind: 'act' },
+  // 身体与衣物：喜欢的是某样东西，不是某个动作
+  { key: 'feet', name: '足', group: '身体与衣物', kind: 'taste' },
+  { key: 'stockings', name: '丝袜', group: '身体与衣物', kind: 'taste' },
+  { key: 'uniform', name: '制服', group: '身体与衣物', kind: 'taste' },
+  // 声音
+  { key: 'dirty_talk', name: '脏话', group: '声音', kind: 'taste' },
+  // 情境：他开口才要的
+  { key: 'tie', name: '绳缚', group: '情境', kind: 'situational' },
+  { key: 'blindfold', name: '蒙眼', group: '情境', kind: 'situational' },
+  { key: 'inside', name: '内射', group: '情境', kind: 'situational' },
 ] as const
 
 export const FORCES = [
@@ -157,20 +156,15 @@ const HINTS: Record<string, string[]> = {
   fingers: ['手指', '指'],
   handjob: ['手交', '撸'],
   paizuri: ['乳交', '夹着'],
-  thigh_sex: ['素股', '腿间'],
   sixty_nine: ['69', '六九'],
-  bite: ['咬'],
-  scratch: ['抓背', '抓'],
   spank: ['打屁股', '屁股'],
-  grip_waist: ['掐腰', '掐住腰'],
-  choke: ['掐脖', '锁喉'],
+  feet: ['足', '脚'],
+  stockings: ['丝袜', '黑丝', '袜'],
+  uniform: ['制服', '衬衫', '裙子', '护士', '秘书'],
+  dirty_talk: ['脏话', '骚', '淫'],
   tie: ['绳缚', '绑'],
   blindfold: ['蒙眼'],
-  expose: ['露出'],
-  humiliate: ['羞辱', '脏话'],
-  roleplay: ['扮演', '角色'],
   inside: ['内射', '射里面'],
-  outside: ['射身上', '颜射'],
 }
 
 const readingOf = (value: unknown): Reading | undefined => {
