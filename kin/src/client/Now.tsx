@@ -75,14 +75,17 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
         <GaugeBoard items={standout.slice(0, 8)} bare />
       </section>
       <button type="button" className="kin-link kin-more" onClick={() => setAll(!all)}>{all ? '收起' : '看看每一样'}</button>
-      {all ? state.dimension_groups.map((group) => (
-        <section key={group.id} className="kin-card">
-          <h3 className="kin-card-title">{group.label}</h3>
-          <GaugeBoard items={group.members.map((key) => state.dimensions[key]).filter(Boolean) as Dimension[]} bare />
-        </section>
-      )) : null}
-
-      <Closeness />
+      {all ? (
+        <>
+          {state.dimension_groups.map((group) => (
+            <section key={group.id} className="kin-card">
+              <h3 className="kin-card-title">{group.label}</h3>
+              <GaugeBoard items={group.members.map((key) => state.dimensions[key]).filter(Boolean) as Dimension[]} bare />
+            </section>
+          ))}
+          <Closeness />
+        </>
+      ) : null}
 
       {thought?.reason ? (
         <article className="kin-paper kin-thought">
@@ -199,18 +202,26 @@ function Closeness() {
     void api('api/kin/intimacy', { ...data.intimacy, [field]: data.intimacy[field] === key ? '' : key })
       .then(() => reload(), () => undefined).finally(() => setBusy(''))
   }
-  const rows = (kind: 'parts' | 'acts', items: { key: string; name: string }[]) => items.map((item) => (
-    <div key={item.key} className="kin-switch-row">
-      <div><p>{item.name}</p></div>
-      <div className="kin-row-end">
-        {LEVELS.map(({ value, label }) => (
-          <button key={value} type="button" className="kin-btn" disabled={busy === `${kind}:${item.key}`}
-            data-primary={(of(kind)[item.key] ?? 0) === value ? '' : undefined}
-            onClick={() => put(kind, item.key, value)}>{label}</button>
-        ))}
+  const rows = (kind: 'parts' | 'acts', items: { key: string; name: string }[]) => items.map((item) => {
+    const level = of(kind)[item.key] ?? 0
+    return (
+      <div key={item.key} className="kin-switch-row">
+        <div>
+          <p>
+            <span className="kin-gauge-num">{level === -1 ? '禁' : level}</span> {item.name}
+          </p>
+          <span className="kin-bar"><i style={{ width: `${Math.max(0, level) / 3 * 100}%` }} /></span>
+        </div>
+        <div className="kin-row-end">
+          {LEVELS.map(({ value, label }) => (
+            <button key={value} type="button" className="kin-btn" disabled={busy === `${kind}:${item.key}`}
+              data-primary={level === value ? '' : undefined}
+              onClick={() => put(kind, item.key, value)}>{label}</button>
+          ))}
+        </div>
       </div>
-    </div>
-  ))
+    )
+  })
   const pick = (field: 'force' | 'tone', items: { key: string; name: string }[]) => (
     <div className="kin-row-end">
       {items.map((item) => (
