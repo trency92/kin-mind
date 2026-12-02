@@ -31,25 +31,25 @@ export const PARTS = [
 
 /** What he wants done; positions compete for one slot, 情境 for none. */
 export const ACTS = [
-  { key: 'oral_him', name: '给他口', kind: 'act' },
-  { key: 'lick_her', name: '舔她', kind: 'act' },
+  { key: 'oral_him', name: '口交', kind: 'act' },
+  { key: 'lick_her', name: '舔', kind: 'act' },
   { key: 'fingers', name: '手指', kind: 'act' },
-  { key: 'front', name: '正面', kind: 'position' },
+  { key: 'front', name: '正常位', kind: 'position' },
   { key: 'ride', name: '骑乘', kind: 'position' },
   { key: 'back', name: '后入', kind: 'position' },
-  { key: 'standing', name: '抱起来', kind: 'position' },
+  { key: 'standing', name: '抱起', kind: 'position' },
   { key: 'bite', name: '咬', kind: 'act' },
   { key: 'scratch', name: '抓背', kind: 'act' },
   { key: 'spank', name: '打屁股', kind: 'act' },
   { key: 'grip_waist', name: '掐腰', kind: 'act' },
   { key: 'choke', name: '掐脖', kind: 'situational' },
-  { key: 'tie', name: '绑起来', kind: 'situational' },
+  { key: 'tie', name: '绳缚', kind: 'situational' },
   { key: 'blindfold', name: '蒙眼', kind: 'situational' },
   { key: 'expose', name: '露出', kind: 'situational' },
-  { key: 'humiliate', name: '说脏话羞辱', kind: 'situational' },
-  { key: 'roleplay', name: '角色扮演', kind: 'situational' },
-  { key: 'inside', name: '体内', kind: 'situational' },
-  { key: 'outside', name: '弄到身上', kind: 'situational' },
+  { key: 'humiliate', name: '羞辱', kind: 'situational' },
+  { key: 'roleplay', name: '扮演', kind: 'situational' },
+  { key: 'inside', name: '内射', kind: 'situational' },
+  { key: 'outside', name: '射身上', kind: 'situational' },
 ] as const
 
 /** How hard the night goes: one choice, not a menu. */

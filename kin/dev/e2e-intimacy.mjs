@@ -49,7 +49,7 @@ try {
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
     assert.ok(said.includes('别的地方') && said.includes('口'), said)
     assert.ok(!said.includes('乳首'), said)
-    assert.ok(said.includes('给他口'), said)
+    assert.ok(said.includes('口交'), said)
     assert.ok(!said.includes('打屁股'), said)
     assert.ok(!said.includes('、他想要的：'), 'no list header: the block is a scene')
   })
