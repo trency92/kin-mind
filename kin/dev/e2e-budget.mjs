@@ -20,12 +20,26 @@ await build({ entryPoints: [process.env.KIN_COMPACTION_SOURCE || join(import.met
 const { default: KinCompaction } = await import(join(out, 'compaction.mjs'))
 const sections = ['Primary Request and Intent', 'Key Technical Concepts', 'Files and Code', 'Errors and Fixes', 'Pending Jobs', 'Current Work', 'Next Step', 'Critical Context']
 const summary = sections.map(s => `## ${s}\n- Synthetic retained fact.`).join('\n\n')
-let requests = [], partial = false, vandal = false
+let requests = [], partial = false, vandal = false, summaryParts = 0
 class Synthetic extends LlmAdapter {
   async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 1048576 }, defaultMaxTokens: 128000 } }
   async *stream(options) {
     requests.push(options)
+    // A real provider answers for its own window: a request that does not fit comes back as CONTEXT_WINDOW_EXCEEDED,
+    // which is the harness's cue to compact. The preflight only steers; it never fails a turn on its own bound.
+    if (JSON.stringify(options.messages).length > 550_000) {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Synthetic request over the provider window' } } }
+      return
+    }
     const text = options.purpose === 'compaction' ? (vandal ? '## unrelated heading\n- not a checkpoint' : summary) : partial ? 'Synthetic paragraph.\n\nUnfinished' : 'Synthetic answer.'
+    // Relays report partial usage: the first folded part has no cache counters, a later one does. Folding them used
+    // to leave `undefined` fields in the logged usage, which the session log refuses to keep as JSON.
+    if (options.purpose === 'compaction') {
+      yield { type: 'usage', usage: summaryParts === 0
+        ? { inputTokens: 1000, outputTokens: 200 }
+        : { inputTokens: 800, outputTokens: 300, cacheReadTokens: 40 } }
+      summaryParts += 1
+    }
     yield { type: 'text-delta', index: 0, text }
     yield { type: 'block-end', index: 0, block: { type: 'text', text } }
     yield { type: 'finish', reason: partial && options.purpose !== 'compaction' ? { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Synthetic late overflow' } } : { kind: 'stop' } }
@@ -67,6 +81,8 @@ try {
   assert.equal(events.at(-1).type, 'turn/end')
   assert.equal(events.at(-1).data.reason.kind, 'completed', JSON.stringify(events.at(-1).data.reason))
   assert.equal(events.filter(e => e.type === 'compaction/summary').length, 1)
+  assert.equal(events.filter(e => e.type === 'compaction/end' && e.data.error).length, 0,
+    'folded usage with unknown counters must still append the summary record')
   const summaryCalls = requests.filter(r => r.purpose === 'compaction')
   assert.ok(summaryCalls.length >= 2, 'a record set larger than one call is folded, not sent as one huge request')
   assert.ok(summaryCalls.every(r => JSON.stringify(r.messages).length < 700_000), 'each fold stays within the per-call character cap')
@@ -74,8 +90,9 @@ try {
   assert.ok(folded.includes('Checkpoint so far, to carry forward:'), 'the last part carries the checkpoint the earlier ones wrote')
   assert.ok(folded.includes('This is the last part.'), 'the last part is told it is the last, not an intermediate one')
   const answers = requests.filter(r => !r.purpose)
-  assert.equal(answers.length, 1, 'the oversized attempt must never reach the underlying provider')
-  assert.ok(JSON.stringify(answers[0].messages).length < 10000)
+  assert.equal(answers.length, 2, 'the oversized attempt reaches the provider, which refuses it, and the compacted retry is answered')
+  assert.ok(JSON.stringify(answers[0].messages).length > 550_000, 'the first attempt is the one the provider had to refuse')
+  assert.ok(JSON.stringify(answers.at(-1).messages).length < 10000)
   const attempt = events.findIndex(e => e.type === 'assistant/attempt' && assistantStreamChunks(e.data.stream, 'finish').some(c => c.reason.kind === 'error' && c.reason.failure.code === 'CONTEXT_WINDOW_EXCEEDED'))
   assert.ok(attempt >= 0 && attempt < events.findIndex(e => e.type === 'compaction/start'), 'preflight overflow must precede compaction')
   assert.ok(answers[0].messages.some(m => m.role === 'user' && m.source?.kind === 'user' && m.content.some(b => b.type === 'text' && b.text === 'Latest synthetic request.')), 'current user remains a separate exact user message')

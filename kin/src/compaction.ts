@@ -67,19 +67,29 @@ function takeBatch(records: Message[], from: number, limit: number): [Message[],
   return [records.slice(from, index), index]
 }
 
+/** A field missing on either side stays unknown, and an unknown field is left out rather than written as
+ *  `undefined`: the session log keeps every event as lossless JSON, where a key holding `undefined` makes the whole
+ *  `compaction/summary` unappendable — so the compaction lands nowhere, history is never replaced, and the overflow
+ *  retries are spent on a request that never shrinks. A count that is not a finite number is left out for the same
+ *  reason (JSON has no `NaN`), which also covers an adapter that reports a usage missing a required counter. */
+function withoutUnknown<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined
+    && !(typeof field === 'number' && !Number.isFinite(field)))) as T
+}
+
 /** Fold one call's usage into the running total; a field missing on either side stays unknown. */
 function addUsage(previous: BlockAssembler['usage'], next: BlockAssembler['usage']): BlockAssembler['usage'] {
   if (!previous) return next
   if (!next) return previous
   const sum = (a?: number, b?: number) => (a === undefined || b === undefined ? undefined : a + b)
-  return {
+  return withoutUnknown({
     inputTokens: previous.inputTokens + next.inputTokens,
     outputTokens: previous.outputTokens + next.outputTokens,
     totalTokens: sum(previous.totalTokens, next.totalTokens),
     cacheReadTokens: sum(previous.cacheReadTokens, next.cacheReadTokens),
     cacheWriteTokens: sum(previous.cacheWriteTokens, next.cacheWriteTokens),
     reasoningTokens: sum(previous.reasoningTokens, next.reasoningTokens),
-  }
+  })
 }
 
 /**
@@ -296,7 +306,7 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     }
     if (!part) throw new Error('compaction had no records to summarize')
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
-      provider, model, maxTokens, ...(usage ? { usage } : {}) }
+      provider, model, maxTokens, ...(usage ? { usage: withoutUnknown(usage) } : {}) }
   }
 
   /** Leave the rejected checkpoint's own words in the deployment log; the owner reads that file after a failure. */

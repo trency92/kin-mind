@@ -281,7 +281,7 @@ try {
     for await (const chunk of none.stream({ provider: 'kin', model: 'task', ...options })) chunks.push(chunk)
     assert.equal(chunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
   })
-  await check('the declared 648k window is what DSH prices; only a request over every route physical ceiling is refused', async () => {
+  await check('the declared 648k window is what DSH prices; an over-estimate never fails the turn', async () => {
     const requests = []
     const ctx = { llm: {
       resolveModelInfo: async (provider, model) => ({ provider, id: model, context: { contextWindow: 1048576 }, defaultMaxTokens: model.startsWith('gemini') ? 65536 : 384000 }),
@@ -305,22 +305,24 @@ try {
       messages: [user(), informative], toolHistory: { tools: [], updates: [{ messageId: 'update',
         additions: [{ name: 'large', description: 'abcd1234 '.repeat(200000), parameters: {} }] }] } })) {}
     assert.equal(requests.length, 1, 'a request whose wire content fits must reach the provider')
-    // Expanded file text is wire content, so a file whose text is too large is refused like any other input.
+    // Expanded file text is wire content, so it is priced. A request over every estimated ceiling is still sent,
+    // through her own route order: the provider's answer, not the bound, decides whether it fits.
     requests.length = 0
     const fileChunks = []
     for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic',
       messages: [createUserMessage({ content: [{ type: 'file', attachment: { attachmentId: 'synthetic-file' } }] })] })) fileChunks.push(chunk)
-    assert.equal(requests.length, 0, 'file expansion is priced, not skipped')
-    assert.equal(fileChunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
-    // Everything that would really exceed each route's own ceiling is refused before any provider starts.
+    assert.equal(requests.length, 1, 'file expansion is priced, and the route still gets the request')
+    assert.equal(requests[0].model, 'gemini-test', "her lane's own order decides, not the bound")
+    assert.equal(fileChunks.at(-1).reason.kind, 'stop')
+    // A request estimated over every ceiling does not fail the turn: the routes are tried in her order.
     for (const extra of [{ messages: [user('汉'.repeat(590000))] },
       { tools: [{ name: 'large', description: '汉'.repeat(590000), parameters: {} }] }]) {
       requests.length = 0
       const chunks = []
       for await (const chunk of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', messages: [user()], ...extra })) chunks.push(chunk)
-      assert.equal(requests.length, 0, 'preflight must run before any provider starts')
-      assert.equal(chunks.at(-1).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
-      assert.match(chunks.at(-1).reason.failure.message, /tightest 887808/)
+      assert.equal(requests.length, 1, 'the turn is never failed on the estimate alone')
+      assert.equal(requests[0].model, 'gemini-test', 'the first route of the lane was tried')
+      assert.equal(chunks.at(-1).reason.kind, 'stop')
     }
     requests.length = 0
     for await (const _ of model.stream({ provider: 'kin', model: 'chat', sessionId: 'synthetic', maxTokens: 600000, messages: [user('汉'.repeat(450000))] })) {}
@@ -328,6 +330,25 @@ try {
     // route and still fits the 65k-output one — the walk keeps that route instead of refusing the turn.
     assert.equal(requests.length, 1, 'a route whose own output cap leaves room still answers')
     assert.equal(requests[0].maxTokens, 65536, 'the route answer reserves its own capped output')
+  })
+
+  // The bound still has to *steer*: the case above cannot tell the guard from no guard, because the first route of
+  // that lane is also the widest. Here the narrow route is first, so only a real skip keeps it from being asked.
+  await check('a route whose own window is too small is skipped while a wider route is left', async () => {
+    const requests = []
+    const ctx = { llm: {
+      resolveModelInfo: async (provider, model) => ({ provider, id: model,
+        context: { contextWindow: model === 'narrow' ? 131072 : 1048576 }, defaultMaxTokens: 32768 }),
+      imageRequestPricing: () => undefined, fileRequestText: () => '',
+      async *stream(request) { requests.push(request); yield { type: 'text-delta', index: 0, text: 'answer.' }
+        yield { type: 'finish', reason: { kind: 'stop' } } },
+    } }
+    const model = new KinModel(ctx, () => [route('narrow'), route('wide')])
+    // 60k CJK characters are estimated near 120k tokens: over the narrow route's 65k room, far under the wide one's.
+    for await (const _ of model.stream({ provider: 'kin', model: 'task', sessionId: 'synthetic',
+      messages: [user('汉'.repeat(60000))] })) {}
+    assert.deepEqual(requests.map((request) => request.model), ['wide'],
+      'the narrow route is skipped and the wide one answers')
   })
 
   await check('the request bound is cheap and never below a real cl100k count', async () => {

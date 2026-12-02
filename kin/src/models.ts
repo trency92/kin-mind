@@ -220,37 +220,41 @@ export class KinModel extends LlmAdapter {
       return { ...message, content, source: { ...message.source, replayState: undefined } }
     })
     // DSH owns the pressure decision: it prices this conversation with the usage the provider reported and
-    // compacts at its own ratio of the window declared above. This guard is only the physical floor — a route
-    // whose own window cannot hold the request is skipped, and the turn fails only when every route is over its
-    // ceiling, which is what asks the host to compact. It never asks for a compression DSH has decided is not due.
+    // compacts at its own ratio of the window declared above. This guard only steers a request toward a route that
+    // can hold it: a route whose own window is smaller than the request is *estimated* to be is skipped while
+    // another route is left. The estimate is an upper bound, not a measurement, so a request over every ceiling is
+    // still sent to the roomiest route and the provider answers for itself — a real overflow comes back as
+    // CONTEXT_WINDOW_EXCEEDED, which is what asks the host to compact. Failing a turn on the bound alone threw away
+    // replies a relay would have carried.
     let eligible: Set<string> | undefined
     if (options.sessionId && !options.purpose) {
       const sized = await this.sizedRoutes(lane, options.signal)
-      const info = this.describe(lane, sized)
       // A route whose facts cannot be resolved stays in the walk: it is tried, fails, and its reason shows on
       // her page like any other. Only a route that is known to be too small for this request is left out.
-      const ceilings = new Map<string, number>()
+      const ceilingOf = new Map<string, number>()
+      const over = new Set<string>()
       for (const { route, window, output } of sized) {
+        const id = route.provider + '/' + route.model
         // The output this request reserves there, capped the way the send path caps it.
         const ceiling = physicalCeiling(window, Math.min(options.maxTokens ?? OUTPUT_BUDGET, output))
         const estimate = estimateRequestTokens(
           modelRequest({ ...options, messages, provider: route.provider, model: route.model }, route),
           this.ctx.llm.imageRequestPricing?.(route.provider, route.model), ref => this.ctx.llm.fileRequestText(ref))
-        if (estimate >= ceiling) ceilings.set(route.provider + '/' + route.model, ceiling)
+        ceilingOf.set(id, ceiling)
+        if (estimate >= ceiling) over.add(id)
       }
-      if (ceilings.size) {
-        eligible = new Set(this.routes(lane).filter((route) => !ceilings.has(route.provider + '/' + route.model)).map((route) => route.provider + '/' + route.model))
-        if (!eligible.size) {
-          // Refusing is what tells the host to compact, and its compaction now always lands (see compaction.ts):
-          // the turn is retried on a smaller history instead of answering from a silently trimmed transcript.
-          this.last[lane] = { at: new Date().toISOString(), answered: null,
-            failed: this.routes(lane).flatMap((route) => {
-              const room = ceilings.get(route.provider + '/' + route.model)
-              return room === undefined ? [] : [{ route, reason: `this request does not fit the route's ${room}-token input room` }]
-            }) }
-          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED',
-            message: `Request preflight: no route can physically hold this request (tightest ${Math.min(...ceilings.values())}); context ${info.context?.contextWindow ?? 0}, output reservation ${options.maxTokens ?? OUTPUT_BUDGET}.` } } }
-          return
+      if (over.size) {
+        const left = this.routes(lane).map((route) => route.provider + '/' + route.model).filter((id) => !over.has(id))
+        // Over every ceiling is still only the bound speaking, and the bound is not a measurement: rather than fail
+        // the turn on a guess, her routes are tried as usual (the lane's own order, widest first when she put it
+        // there) and the provider's answer decides. A real overflow comes back as CONTEXT_WINDOW_EXCEEDED, which is
+        // what asks the host to compact and retries this turn on a smaller history.
+        if (left.length) eligible = new Set(left)
+        else {
+          try {
+            this.ctx.logger('kin').warn('preflight: estimated over every route ceiling (tightest %d tokens); trying her routes anyway',
+              Math.min(...ceilingOf.values()))
+          } catch { /* the walk continues without a log */ }
         }
       }
     }
@@ -454,7 +458,10 @@ export class KinModel extends LlmAdapter {
       }
       const reason = timedOut === 'first' ? `${patience / 1000} 秒未收到首个 token（含思考）`
         : timedOut === 'idle' ? '120 秒未收到后续输出' : describe(failure)
-      this.cooling.set(key(route), { until: Date.now() + COOL_MS, reason })
+      // A route that answered "this history is too long" is healthy: the request is what does not fit, and the host
+      // is about to compact for it. Cooling the route would push her own first choice behind the backups for five
+      // minutes over a history problem it did not cause.
+      if (failure.code !== 'CONTEXT_WINDOW_EXCEEDED') this.cooling.set(key(route), { until: Date.now() + COOL_MS, reason })
       failed.push({ route, reason })
     }
     this.last[lane] = { at: new Date().toISOString(), answered: null, failed }
