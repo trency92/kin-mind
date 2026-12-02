@@ -247,6 +247,9 @@ export interface Intimacy {
   body: { parts: Record<string, number>; note: string }
   /** Which acts, and how much (0–3). */
   acts: Record<string, number>
+  /** The night's force and tone, one each; empty means she reads it off his words. */
+  force: string
+  tone: string
   soft: string[]
   hard: string[]
   pacing: string

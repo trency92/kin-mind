@@ -44,13 +44,26 @@ try {
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
     assert.ok(said.includes('绝对不做') && said.includes('不伤害身体'), said)
   })
-  check('only items rated two or more are named, and the body says which parts', () => {
-    const value = { ...base, enabled: true, body: { parts: { hip: 3, ear: 1, neck: 2 }, note: '' }, acts: { oral: 2, spank: 1 } }
+  check('only items rated two or more are staged, and one scene is not a list', () => {
+    const value = { ...base, enabled: true, body: { parts: { hip: 3, ear: 1, neck: 2 }, note: '' }, acts: { oral_him: 2, spank: 1 } }
     const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
     assert.ok(said.includes('臀') && said.includes('脖子'), said)
     assert.ok(!said.includes('耳朵'), said)
-    assert.ok(said.includes('口交'), said)
+    assert.ok(said.includes('给他口'), said)
     assert.ok(!said.includes('打屁股'), said)
+    assert.ok(!said.includes('、他想要的：'), 'no list header: the block is a scene')
+  })
+  check('禁止 is said as a limit, never staged', () => {
+    const value = { ...base, enabled: true, body: { parts: { hip: 3, feet: -1 }, note: '' }, acts: { choke: -1 } }
+    const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
+    assert.ok(said.includes('绝对不做') && said.includes('脚') && said.includes('掐脖'), said)
+    assert.ok(!said.includes('吻过他常碰的脚'), said)
+  })
+  check('force and tone are one choice each, and ride along with the scene', () => {
+    const value = { ...base, enabled: true, body: { parts: { neck: 3 }, note: '' }, force: 'real', tone: 'order' }
+    const said = blockFor(value, { channel: 'app', recipient: 'person:person_a' })
+    assert.ok(said.includes('力度实'), said)
+    assert.ok(said.includes('语气命令'), said)
   })
   check('a saved file round-trips, clamps and drops unknown items', () => {
     const dir = mkdtempSync(join(out, 'data-'))
@@ -58,7 +71,8 @@ try {
       const saved = saveIntimacy(dir, {
         enabled: true, scopes: ['app', 'wechat', 'own'],
         body: { parts: { chest: 3, nonsense: 2, ear: 9 }, note: 'n'.repeat(5_000) },
-        acts: { oral: 3, bogus: 2 }, soft: ['慢一点', ''], hard: ['不伤害'], pacing: 'p'.repeat(999),
+        acts: { oral_him: 3, bogus: 2 }, force: 'rough', tone: 'nowhere',
+        soft: ['慢一点', ''], hard: ['不伤害'], pacing: 'p'.repeat(999),
       })
       assert.equal(saved.body.note.length, 1_200)
       assert.equal(saved.pacing.length, 300)
@@ -66,7 +80,9 @@ try {
       assert.equal(saved.body.parts.nonsense, undefined)
       assert.equal(saved.body.parts.ear, undefined, 'a level above three is not a statement')
       assert.equal(saved.acts.bogus, undefined)
-      assert.equal(loadIntimacy(dir).acts.oral, 3)
+      assert.equal(saved.force, 'rough')
+      assert.equal(saved.tone, '', 'a tone that is not on the list is not a tone')
+      assert.equal(loadIntimacy(dir).acts.oral_him, 3)
       assert.ok(PARTS.length >= 8 && ACTS.length >= 12)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
@@ -74,11 +90,11 @@ try {
     const dir = mkdtempSync(join(out, 'old-'))
     try {
       writeFileSync(join(dir, 'intimacy.json'), JSON.stringify({
-        enabled: true, body: '她腰很细', likes: { oral: 3 }, scopes: ['app'],
+        enabled: true, body: '她腰很细', likes: { fingers: 3 }, scopes: ['app'],
       }))
       const read = loadIntimacy(dir)
       assert.equal(read.body.note, '她腰很细')
-      assert.equal(read.acts.oral, 3, 'a level he set about an act survives the rename')
+      assert.equal(read.acts.fingers, 3, 'a level he set about an act survives the rename')
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
   check('a damaged file leaves the defaults rather than guessing', () => {
