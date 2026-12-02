@@ -87,7 +87,7 @@ try {
     // 口 follows the game's shape: 绝顶 and its 收尾, nothing invented on top.
     const mouth = skillsOf({ ...base, parts: { mouth: { v: 95, at: new Date().toISOString() } } })
       .filter((skill) => skill.key === 'mouth').map((skill) => skill.name)
-    assert.deepEqual(mouth, ['深喉·收尾', '深喉'])
+    assert.deepEqual(mouth, ['深喉绝顶·收尾', '深喉绝顶'])
     assert.ok(said(m).includes('「舔」'), said(m))
   })
   check('saving settings never wipes the numbers', () => {

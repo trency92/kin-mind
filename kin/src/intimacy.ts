@@ -158,8 +158,8 @@ export function observe(value: Intimacy, said: string, now = Date.now()): Intima
  */
 export const SKILLS = [
   // 口：游戏没有这一格，就照它的写法只写「绝顶 + 收尾」，名字用现象本身
-  { kind: 'parts', key: 'mouth', at: 70, name: '深喉', note: '含着能吃到根' },
-  { kind: 'parts', key: 'mouth', at: 90, name: '深喉·收尾', note: '到顶时喉咙收紧，含住不放' },
+  { kind: 'parts', key: 'mouth', at: 70, name: '深喉绝顶', note: '只靠口就能到' },
+  { kind: 'parts', key: 'mouth', at: 90, name: '深喉绝顶·收尾', note: '到的时候喉咙收紧' },
   // 乳首（Titi）
   { kind: 'parts', key: 'nipple', at: 45, name: '乳房绝顶', note: '只靠胸口就能到' },
   { kind: 'parts', key: 'nipple', at: 65, name: '乳房绝顶·收尾', note: '到的时候整个人绷住' },
