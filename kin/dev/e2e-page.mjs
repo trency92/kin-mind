@@ -77,6 +77,13 @@ try {
     }
     return true
   })())
+  check('the word search answers with hits and a count, and an unheard word is empty, not an error', await (async () => {
+    const said = await time('api/kin/search?q=' + encodeURIComponent('的'))
+    const nobody = await time('api/kin/search?q=' + encodeURIComponent('这种词没人说过xyzzy'))
+    if (said.status !== 200 || nobody.status !== 200) return false
+    if (typeof said.body.count !== 'number' || !Array.isArray(said.body.hits)) return false
+    return nobody.body.hits.length === 0
+  })())
 } finally {
   dsh.kill('SIGTERM')
   await Promise.race([new Promise((done) => dsh.once('exit', done)), new Promise((done) => setTimeout(done, 5000))])

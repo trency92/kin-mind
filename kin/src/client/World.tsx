@@ -6,7 +6,7 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import {
   activeWish, api, useApi, useDiary,
-  type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type Home, type Letters, type Memory, type Plans, type Wish,
+  type CreationArtifact, type CreationItem, type Diary, type DiaryEntry, type Dreams, type Explore, type Home, type Letters, type Memory, type Plans, type SearchHit, type Wish,
 } from './api.js'
 import { CalendarView, dayKey, useWeek } from './Calendar.js'
 import { Back, Bubble, Craft, Mail, Moon, Search, Sparkle } from './icons.js'
@@ -512,7 +512,7 @@ function Remembered({ memory, onCorrected }: { memory: Memory; onCorrected: () =
 
 function Recall() {
   const [query, setQuery] = useState('')
-  const [found, setFound] = useState<{ query: string; memories: Memory[] }>()
+  const [found, setFound] = useState<{ query: string; memories: Memory[]; hits: SearchHit[] }>()
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
   const ask = (value = query) => {
@@ -520,8 +520,13 @@ function Recall() {
     setQuery(value)
     setError(undefined)
     setBusy(true)
-    api<{ memories: Memory[] }>('api/kin/recall', { query: value.trim() })
-      .then(({ memories }) => setFound({ query: value.trim(), memories }))
+    const asked = value.trim()
+    // Both halves of "do you remember": the memories she kept, and her own words from the log, which reach what
+    // compaction has since shadowed. Either half may fail without taking the other with it.
+    Promise.all([
+      api<{ memories: Memory[] }>('api/kin/recall', { query: asked }).catch(() => ({ memories: [] as Memory[] })),
+      api<{ hits: SearchHit[] }>(`api/kin/search?q=${encodeURIComponent(asked)}&limit=8`).catch(() => ({ hits: [] as SearchHit[] })),
+    ]).then(([kept, said]) => setFound({ query: asked, memories: kept.memories, hits: said.hits }))
       .catch((reason: Error) => {
         setError(reason.message || '回忆读不出来')
         setFound(undefined)
@@ -539,11 +544,27 @@ function Recall() {
       {busy ? <Quiet>她在想…</Quiet> : null}
       {!busy && error ? <Failed error={error} retry={() => ask()} /> : null}
       {!busy && !error && found ? (
-        found.memories.length ? (
-          <ul className="kin-memories">
-            {found.memories.map((memory, i) => <Remembered key={memory.id ?? i} memory={memory} onCorrected={() => ask(found.query)} />)}
-          </ul>
-        ) : <Quiet>关于「{found.query}」，她没想起什么。</Quiet>
+        <>
+          {found.memories.length ? (
+            <ul className="kin-memories">
+              {found.memories.map((memory, i) => <Remembered key={memory.id ?? i} memory={memory} onCorrected={() => ask(found.query)} />)}
+            </ul>
+          ) : null}
+          {found.hits.length ? (
+            <>
+              <p className="kin-hint">原话</p>
+              <ul className="kin-memories">
+                {found.hits.map((hit) => (
+                  <li key={`${hit.session}:${hit.seq}`} className="kin-hint">
+                    <span className="kin-dim">{hit.at.slice(0, 10)} · {hit.role === 'assistant' ? '她' : '你'}</span><br />
+                    {hit.text.length > 200 ? `${hit.text.slice(0, 200)}…` : hit.text}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : null}
+          {!found.memories.length && !found.hits.length ? <Quiet>关于「{found.query}」，她没想起什么，原话里也没有。</Quiet> : null}
+        </>
       ) : null}
       {!found && !busy && !error ? <Quiet>她记得你们聊过的事。输入一个词、一个人或一段时间试试。</Quiet> : null}
     </>
