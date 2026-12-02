@@ -67,6 +67,7 @@ if (!existsSync(out)) {
   process.exit(1)
 }
 const report = JSON.parse(readFileSync(out, 'utf8'))
+const kinLog = existsSync(out + '.log') ? readFileSync(out + '.log', 'utf8') : ''
 if (report.error) {
   console.error('Scenario failed:\n' + report.error + '\n\nlog tail:\n' + logs.split('\n').slice(-30).join('\n'))
   process.exit(1)
@@ -79,9 +80,12 @@ const toolsOf = (body) => (body?.tools ?? []).map((tool) => tool.name ?? tool.fu
 const coding = mock.requests.find((request) => JSON.stringify(request.body).includes('看看这里有什么'))?.body
 const said = (turn) => turn.events.filter((e) => e.type === 'assistant/message' && e.text).map((e) => e.text)
 const OWN = ['read_autonomous_plans', 'manage_autonomous_plan', 'manage_desire', 'read_affective_state', 'read_letters', 'read_diary',
-  'read_graph', 'kin_reply', 'kin_note', 'kin_persona', 'kin_recall']
+  'read_graph', 'kin_reply', 'kin_hold', 'kin_note', 'kin_persona', 'kin_recall']
 
 const checks = {
+  // A scripted route that falls over to a real provider makes every behavioural check below meaningless (and spends
+  // real tokens), so the harness fails on the one line her own health watch writes for it.
+  'every turn answered on the scripted route, not a real provider': !kinLog.includes('路线不通'),
   'relay input limits survive route reorder and persisted settings': pages.routeBudget,
   'her tools ride in her requests': OWN.every((tool) => report.chatTools.includes(tool) && toolsOf(measured).includes(tool)),
   'a coding session gets none of them': coding !== undefined && !toolsOf(coding).some((tool) => OWN.includes(tool)),

@@ -48,8 +48,10 @@ export async function apply(ctx: Context) {
 
   // Whether, and when, to answer what was just said is hers: Core keeps the choice (habits.py) and says
   // whether the owner has left it to her. A reply held back ends her turn without words.
+  // Its own name, apart from the `kin_reply` envelope tool that delivers a reply: the envelope tool is added to
+  // every request and replaces a tool of the same name, which silently made "later/silent/merge" unreachable.
   ctx.tools.register(defineTool({
-    name: 'kin_reply',
+    name: 'kin_hold',
     description: '这次不想马上回时用，想回就直接回、不用它。silent：不回；later：晚点再回，到时候会叫你接着回；'
       + 'merge：先不回，等对方下一句一起回。用它之前别先说话。',
     parameters: {

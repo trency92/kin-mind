@@ -1085,7 +1085,7 @@ function actOf(name: string, raw: string): string {
     case 'kin_voice': return '用语音说' + said('text')
     case 'kin_sticker': return '发了个表情' + said('meaning')
     case 'kin_conversations': return args.who ? '看了看和' + args.who + '的对话' : '看了看别处的对话'
-    case 'kin_reply': return args.choice === 'later' ? '想晚点再回' : args.choice === 'merge' ? '等你下一句一起回' : '这次先不回'
+    case 'kin_hold': return args.choice === 'later' ? '想晚点再回' : args.choice === 'merge' ? '等你下一句一起回' : '这次先不回'
     case 'kin_note': return '在心里记了一笔'
     case 'kin_persona': return '更新自己的人设'
     case 'read_autonomous_plans': return '翻了翻自己的计划'

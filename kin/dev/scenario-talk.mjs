@@ -49,7 +49,7 @@ class Chat extends LlmAdapter {
       return yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SCRIPTED', message: 'this one goes to the next route' } } }
     }
     const source = /src_[0-9a-f]{32}/.exec(notes)?.[0]
-    if (said.includes('晚点回我')) return yield* call('kin_reply', { choice: 'later', reason: '想好好想想再回', minutes: 5 })
+    if (said.includes('晚点回我')) return yield* call('kin_hold', { choice: 'later', reason: '想好好想想再回', minutes: 5 })
     if (said.includes('记个计划')) {
       return yield* call('manage_autonomous_plan', { request: {
         command_id: 'e2e-plan-1', action: 'create', key: 'read-together', goal: '这周和对方一起读完那本书', motivation: '对方想一起读',

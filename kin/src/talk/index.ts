@@ -94,7 +94,7 @@ export function talk(host: Host) {
         const agent = await agentOf(reply.sessionId)
         if (!reply.handed) {
           const text = `（${stamp(reply.at)}，你想晚点再回这条：「${reply.text}」——当时想的是：${reply.reason}。`
-            + '现在可以接着回了；已经不必回的话，用 kin_reply 选不回。）'
+            + '现在可以接着回了；已经不必回的话，用 kin_hold 选不回。）'
           agent.followup(createUserMessage({
             content: [{ type: 'text', text }], source: { kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }] },
           }))
