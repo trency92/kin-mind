@@ -55,6 +55,10 @@ const DEGRADED: Record<DegradationKind, { title: string; todo: string }> = {
     title: '压缩退化为机械检查点',
     todo: '摘要模型没给出合格的检查点，历史仍被压缩但细节变少。看 /var/log/kin.log 里 compaction 的 warn，多半是摘要路线不稳',
   },
+  'compaction-salvaged': {
+    title: '压缩保留了自由格式的检查点',
+    todo: '摘要模型写了内容但没按八个小节分段，KIN 把原文收进「关键上下文」保住了。不丢内容，但结构不如标准检查点；反复出现就看摘要路线',
+  },
   'reply-boundary': {
     title: '有一次回复没走回复封套',
     todo: '会话输出边界未就绪，那条回复按纯文本发出。偶发可以忽略，反复出现就看会话日志',

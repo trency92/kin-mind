@@ -20,7 +20,7 @@ await build({ entryPoints: [process.env.KIN_COMPACTION_SOURCE || join(import.met
 const { default: KinCompaction } = await import(join(out, 'compaction.mjs'))
 const sections = ['Primary Request and Intent', 'Key Technical Concepts', 'Files and Code', 'Errors and Fixes', 'Pending Jobs', 'Current Work', 'Next Step', 'Critical Context']
 const summary = sections.map(s => `## ${s}\n- Synthetic retained fact.`).join('\n\n')
-let requests = [], partial = false, vandal = false, summaryParts = 0
+let requests = [], partial = false, vandal = false, prose = false, summaryParts = 0
 class Synthetic extends LlmAdapter {
   async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 1048576 }, defaultMaxTokens: 128000 } }
   async *stream(options) {
@@ -31,7 +31,11 @@ class Synthetic extends LlmAdapter {
       yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Synthetic request over the provider window' } } }
       return
     }
-    const text = options.purpose === 'compaction' ? (vandal ? '## unrelated heading\n- not a checkpoint' : summary) : partial ? 'Synthetic paragraph.\n\nUnfinished' : 'Synthetic answer.'
+    const text = options.purpose === 'compaction'
+      ? (vandal ? '## unrelated heading\n- not a checkpoint'
+        : prose ? ('（这一段是凭印象写的总结，没有小标题。）' + '她说过想早点睡，也提过周五要带上蓝色笔记本。'.repeat(120))
+          : summary)
+      : partial ? 'Synthetic paragraph.\n\nUnfinished' : 'Synthetic answer.'
     // Relays report partial usage: the first folded part has no cache counters, a later one does. Folding them used
     // to leave `undefined` fields in the logged usage, which the session log refuses to keep as JSON.
     if (options.purpose === 'compaction') {
@@ -132,4 +136,25 @@ try {
   assert.equal(stubbornEvents.filter(e => e.type === 'compaction/end' && e.data.error).length, 0, 'compaction must not end in an error')
   assert.ok(stubbornEvents.some(e => e.type === 'compaction/summary'), 'the mechanical checkpoint replaced the region')
   console.log('✓ a summarizer that cannot write a checkpoint falls back to a mechanical one and the turn still completes')
+
+  // A summarizer that writes the conversation in free form still wrote it down: keep its words under the one section
+  // free text can fill, instead of throwing them away for a dozen clipped lines.
+  requests = []; prose = true; vandal = false
+  const proseSeed = Session.create(SessionId('synthetic-seed-prose'))
+  for (let turn = 1; turn <= 4; turn++) {
+    proseSeed.append('turn/start', { turn })
+    proseSeed.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '汉'.repeat(150000) }] }), { surfaceOp: 'append' })
+    proseSeed.append('step/start', { turn, step: 1 })
+    proseSeed.append('assistant/message', { turn, step: 1, stream: [], message: createAssistantMessage({ content: [{ type: 'text', text: 'Recorded synthetic answer.' }], source: { provider: 'kin', model: 'task' } }) }, { surfaceOp: 'append' })
+    proseSeed.append('step/end', { turn, step: 1 }); proseSeed.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const { agent: chatty } = await ctx.agents.create({ sessionId: SessionId('synthetic-prose'), seed: proseSeed.snapshotEvents(), agentOptions: { provider: 'kin', model: 'task' } })
+  chatty.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Synthetic request under a free-form summarizer.' }] }))
+  await chatty.whenIdle()
+  const chattyEvents = chatty.session.snapshotEvents()
+  const keptSummary = (chattyEvents.find(e => e.type === 'compaction/summary')?.data.summary ?? []).map(b => b.text).join('\n')
+  assert.equal(chattyEvents.at(-1).data.reason.kind, 'completed', JSON.stringify(chattyEvents.at(-1).data.reason))
+  assert.ok(keptSummary.includes('凭印象写的总结'), 'the free-form checkpoint kept the words the model actually wrote')
+  assert.ok(!keptSummary.includes('(mechanical checkpoint)'), 'a substantive answer is not replaced by the stub')
+  console.log('✓ a free-form checkpoint is kept instead of being thrown away for its shape')
 } finally { await ctx.fiber.dispose(); rmSync(out, { recursive: true, force: true }) }

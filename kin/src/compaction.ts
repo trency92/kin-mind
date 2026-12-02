@@ -32,23 +32,56 @@ Critical Context includes personal and relational context, not just engineering.
 /** Characters one summary call should carry: this relay counted 279k tokens for 628k characters. */
 const SUMMARY_CHARS = 500_000
 
-/**
- * The checkpoint of last resort: what the records themselves say, without a model. History can still be
- * replaced, so a summarizer outage costs detail rather than the conversation.
- */
+/** The checkpoint of last resort: what the records themselves say, without a model. History can still be replaced,
+ *  so a summarizer outage costs detail rather than the conversation. Older records are sampled instead of dropped —
+ *  one line from every stretch of ten — so a long batch still leaves a trail of what it contained. */
 function mechanicalCheckpoint(records: readonly Message[]): string {
-  const recent = records.slice(-12).flatMap((record) => {
+  const line = (record: Message): string | undefined => {
     const text = record.content
       .filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
       .map((block) => block.text).join(' ').replace(/\s+/g, ' ').trim()
-    return text ? [text.slice(0, 160)] : []
-  })
+    return text ? text.slice(0, 200) : undefined
+  }
+  const older = records.slice(0, Math.max(0, records.length - 12))
+  const sampled = older.filter((_, index) => index % 10 === 0 || index % 10 === 9)
+    .map(line).filter((text): text is string => text !== undefined).slice(0, 180)
+  const recent = records.slice(-12).map(line).filter((text): text is string => text !== undefined)
+  const kept = [...sampled, ...recent]
   const section = (name: string, bullets: string[]) =>
     `## ${name}\n${bullets.length ? bullets.map((line) => `- ${line}`).join('\n') : '- (none)'}`
   return [
-    section(SECTIONS[0]!, ['(mechanical checkpoint) the summarizer could not write one; the newest records are kept verbatim below.']),
+    section(SECTIONS[0]!, ['(mechanical checkpoint) the summarizer could not write one; older records are sampled and the newest are kept verbatim below.']),
     ...SECTIONS.slice(1, 7).map((name) => section(name, [])),
-    section(SECTIONS[7]!, recent.length ? recent : ['(mechanical checkpoint) no record text was available.']),
+    section(SECTIONS[7]!, kept.length ? kept : ['(mechanical checkpoint) no record text was available.']),
+  ].join('\n\n')
+}
+
+/** A reply shorter than this is a refusal or an acknowledgement, not the summary the batch called for. */
+const SALVAGE_MIN_CHARS = 2_000
+/** A checkpoint must be smaller than the history it replaces; past this, the tail is cut with a note. */
+const SALVAGE_MAX_CHARS = 12_000
+
+/**
+ * A model that wrote a real summary without the eight headings still wrote down what she remembered. Keep its words
+ * under the one section free-form text can honestly fill, instead of discarding them for a dozen clipped lines: the
+ * eight-section shape is this engine's contract, not evidence about the content. Undefined when the reply is too short
+ * to be a summary, so a refusal still falls through to the mechanical checkpoint.
+ */
+function salvagedCheckpoint(blocks: ReturnType<BlockAssembler['blocks']>): string | undefined {
+  if (blocks.some(block => block.type !== 'text')) return undefined
+  const text = blocks.filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
+    .map(block => block.text).join('\n').trim()
+  if (text.length < SALVAGE_MIN_CHARS) return undefined
+  const body = text.length > SALVAGE_MAX_CHARS
+    ? `${text.slice(0, SALVAGE_MAX_CHARS)}\n（这一段太长，为了让它比被替换的历史更短，余下的部分没收进来。）`
+    : text
+  const [first, ...rest] = body.split('\n')
+  const section = (name: string, bullets: string[]) =>
+    `## ${name}\n${bullets.length ? bullets.map((line) => `- ${line}`).join('\n') : '- (none)'}`
+  return [
+    section(SECTIONS[0]!, ['(kept from a checkpoint written in free form: it carried the conversation, but not the eight required sections.)']),
+    ...SECTIONS.slice(1, 7).map((name) => section(name, [])),
+    section(SECTIONS[7]!, [first?.trim() || '(none)', ...rest]),
   ].join('\n\n')
 }
 
@@ -287,8 +320,16 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
           problem = checkpointProblem(reply.blocks)
           if (problem) this.reject(agent, problem, reply.blocks, again)
         }
-        if (problem) throw new Error(`compaction returned ${problem}`)
-        blocks = reply.blocks
+        if (problem) {
+          // The words matter more than the shape: a substantive answer in free form is kept, and the fact is said out
+          // loud. Only a reply too short to be a summary falls through to the mechanical checkpoint.
+          const kept = salvagedCheckpoint(reply.blocks)
+          if (kept === undefined) throw new Error(`compaction returned ${problem}`)
+          this.kept(agent, problem, kept)
+          blocks = [{ type: 'text' as const, text: kept }]
+        } else {
+          blocks = reply.blocks
+        }
       } catch (error) {
         // A summarizer that cannot answer must not cost the owner the turn: fall back to a checkpoint built from
         // the records themselves. It is poorer than a written one, and it is still better than an error nobody
@@ -307,6 +348,16 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
     if (!part) throw new Error('compaction had no records to summarize')
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
       provider, model, maxTokens, ...(usage ? { usage: withoutUnknown(usage) } : {}) }
+  }
+
+  /** Say that a free-form answer was kept as a checkpoint, in the deployment log and on her page. */
+  private kept(agent: Agent, problem: string, text: string): void {
+    try {
+      this.ctx.logger('kin').warn('compaction kept a free-form checkpoint for %s: %s (%d chars kept)',
+        agent.session.id, problem.slice(0, 200), text.length)
+      const dataDir = this.ctx.kin?.dataDir
+      if (dataDir) noteDegradation(dataDir, 'compaction-salvaged', problem)
+    } catch { /* a logger without exporters must not break recovery */ }
   }
 
   /** Leave the rejected checkpoint's own words in the deployment log; the owner reads that file after a failure. */

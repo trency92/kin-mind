@@ -45,7 +45,7 @@
                 config:
                   thresholdRatio: 0.9
                   headroomTokens: 32768
-                  maxTokens: 16384
+                  maxTokens: 32768
                   summarizationProvider: kin
                   summarizationModel: task
                   retainTokens: 20000
@@ -142,7 +142,7 @@
                 config:
                   thresholdRatio: 0.9
                   headroomTokens: 32768
-                  maxTokens: 16384
+                  maxTokens: 32768
                   summarizationProvider: kin
                   summarizationModel: task
                   retainTokens: 20000
