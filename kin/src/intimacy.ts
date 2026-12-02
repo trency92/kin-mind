@@ -54,10 +54,14 @@ export const ACTS = [
   { key: 'uniform', name: '制服', group: '身体与衣物', kind: 'taste' },
   // 声音
   { key: 'dirty_talk', name: '脏话', group: '声音', kind: 'taste' },
+  // 关系里站哪一边：M 不是某个动作，是谁说了算
+  { key: 'submissive', name: '被支配', group: '关系', kind: 'taste' },
   // 情境：他开口才要的
   { key: 'tie', name: '绳缚', group: '情境', kind: 'situational' },
   { key: 'blindfold', name: '蒙眼', group: '情境', kind: 'situational' },
   { key: 'inside', name: '内射', group: '情境', kind: 'situational' },
+  // 需要第三个人存在的东西：只能是她和他演出来的，不是真的
+  { key: 'ntr', name: 'NTR扮演', group: '情境', kind: 'situational' },
 ] as const
 
 export const FORCES = [
@@ -162,6 +166,8 @@ const HINTS: Record<string, string[]> = {
   stockings: ['丝袜', '黑丝', '袜'],
   uniform: ['制服', '衬衫', '裙子', '护士', '秘书'],
   dirty_talk: ['脏话', '骚', '淫'],
+  submissive: ['被虐', '受罚', '听你', '臣服', 'M'],
+  ntr: ['ntr', '别人', '第三者', '绿帽'],
   tie: ['绳缚', '绑'],
   blindfold: ['蒙眼'],
   inside: ['内射', '射里面'],

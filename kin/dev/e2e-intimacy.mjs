@@ -103,7 +103,7 @@ try {
   })
   check('the places are six and the acts are the mainstream few', () => {
     assert.equal(PARTS.length, 6)
-    assert.ok(ACTS.length <= 16, `${ACTS.length} acts is too many`)
+    assert.ok(ACTS.length <= 18, `${ACTS.length} acts is too many`)
     const names = ACTS.map((act) => act.name)
     for (const name of ['口交', '深喉', '乳交', '手交', '69', '内射', '绳缚', '丝袜']) {
       assert.ok(names.includes(name), `missing ${name}`)
