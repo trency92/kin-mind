@@ -28,6 +28,8 @@ import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
 import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
+import { SearchIndex } from './search/index.js'
+import { backfill } from './search/backfill.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -41,6 +43,8 @@ export interface Kin {
   readonly mind: Mind
   /** Her data directory: where the paths that degrade leave a row the health watch reads. */
   readonly dataDir: string
+  /** Her own words, searchable: a cache over the session logs, rebuildable at any time. */
+  readonly search: SearchIndex
   /** Her persona and who she knows, as her models read it. */
   persona(): string
   /** What she calls whoever an id in her memories names (contact/people.ts `callOf`); herself is 你. */
@@ -81,6 +85,8 @@ export interface Host {
   readonly config: Config
   readonly mind: Mind
   readonly heartbeat: Heartbeat
+  /** Her own words, searchable: a cache over the session logs, rebuildable at any time. */
+  readonly search: SearchIndex
   /** Her two model lanes; `last` says how each lane's latest call went. */
   readonly model: KinModel
   /** The loopback relay Core reaches the plugin through; `serve` adds a route beside its model calls. */
@@ -234,6 +240,15 @@ export function apply(ctx: Context, config: Config) {
   const sessions = load<Record<string, Conversation>>('sessions.json', {})
   const recorded = load<Record<string, number>>('recorded.json', {})
   const routes = load<Record<Lane, Route[]>>('models.json', { chat: [], task: [] })
+  // Her own words, searchable. A cache over the session logs — the logs stay the source of truth, so this can be
+  // rebuilt at any time — which is what lets compaction drop detail from the surface without losing it.
+  const search = new SearchIndex(config.dataDir)
+  ctx.effect(() => () => search.close(), 'kin search index')
+  if (!search.backfilled) {
+    void backfill(search, undefined, (message) => ctx.logger('kin').warn('%s', message))
+      .then((count) => { search.markBackfilled(); log(`search index backfilled with ${count} messages`) })
+      .catch((error: Error) => log('search backfill failed: ' + error.message))
+  }
 
   // KIN's conversations ask for `kin/chat` (preset.ts) and her helpers for `kin/task` (cordis.patch.yml);
   // this is where each walks its own route list.
@@ -373,6 +388,7 @@ export function apply(ctx: Context, config: Config) {
 
   ctx.provide('kin', {
     mind,
+    search,
     dataDir: config.dataDir,
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
@@ -589,6 +605,16 @@ export function apply(ctx: Context, config: Config) {
   })
 
   // Settings live on KIN's own page: who she is, which models she speaks with, which inner-life parts are on.
+  // What she actually said, from the raw log: a search reaches what compaction has since shadowed.
+  route('/api/kin/search', {
+    GET: async (request) => {
+      const url = new URL(request.url)
+      const query = url.searchParams.get('q') ?? ''
+      const session = url.searchParams.get('session') ?? undefined
+      const limit = Number(url.searchParams.get('limit') ?? 20)
+      return { query, count: search.size(session), hits: search.search(query, { session, limit }) }
+    },
+  })
   route('/api/kin/settings', {
     GET: async (request) => {
       const refresh = new URL(request.url).searchParams.get('refresh') === '1'
@@ -717,7 +743,7 @@ export function apply(ctx: Context, config: Config) {
   })
 
   const host: Host = {
-    ctx, config, mind, heartbeat, model, bridge, ready, replying: () => replying.size > 0, timeline, conversation, conversations: () => sessions,
+    ctx, config, mind, heartbeat, model, bridge, ready, search, replying: () => replying.size > 0, timeline, conversation, conversations: () => sessions,
     leave(key) {
       if (!sessions[key]?.address) return
       const { address: _left, ...kept } = sessions[key]

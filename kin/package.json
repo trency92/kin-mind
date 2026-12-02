@@ -39,6 +39,7 @@
     "e2e:channels": "node dev/e2e-channels.mjs",
     "e2e:world": "node dev/e2e-world.mjs",
     "e2e:memory": "node dev/e2e-memory.mjs",
+    "e2e:search": "node dev/e2e-search.mjs",
     "e2e:all": "node build.mjs && node dev/e2e-all.mjs",
     "dev": "node dev/serve.mjs",
     "e2e:embed-health": "node dev/e2e-embed-health.mjs"

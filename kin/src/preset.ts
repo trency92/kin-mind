@@ -348,6 +348,24 @@ export function apply(ctx: Context) {
     return source
   }
 
+  /** What of one logged event is worth searching for later: speech, and the words a reply tool carried. */
+  function searchable(event: SessionEvent | undefined): string {
+    if (!event) return ''
+    if (event.type === 'user/message') return event.data.source.kind === 'user' ? typed(event.data) : ''
+    if (event.type !== 'assistant/message') return ''
+    const spoken = textOf(event.data.message)
+    if (spoken) return spoken
+    for (const block of event.data.message.content) {
+      if (block.type !== 'tool-call' || block.name !== 'kin_reply' || typeof block.arguments !== 'string') continue
+      try {
+        const parsed = JSON.parse(block.arguments) as { bubbles?: { text?: string }[] }
+        const words = (parsed.bubbles ?? []).map(bubble => bubble.text).filter((text): text is string => Boolean(text))
+        if (words.length) return words.join(' ')
+      } catch { /* a half-written tool call carries no words */ }
+    }
+    return ''
+  }
+
   async function record(agent: Agent) {
     const session = agent.session
     const fromInternal = internal(session)
@@ -357,6 +375,13 @@ export function apply(ctx: Context) {
       const event = session.eventAt(SessionSeq(seq))
       const at = event && new Date(event.time).toISOString()
       const id = `${session.id}:${seq}`
+      // Her own words, indexed as the log has them: the search index is what lets compaction drop detail from what
+      // she sees without losing it. An index that cannot be written must not stop her memory or the turn.
+      const found = searchable(event)
+      if (found && (event?.type !== 'user/message' || !fromInternal)) {
+        try { kin.search.add(session.id, seq, at ?? '', event?.type === 'user/message' ? 'user' : 'assistant', found) }
+        catch { /* the log still has it; the index can be rebuilt */ }
+      }
       try {
         if (event?.type === 'user/message' && event.data.source.kind === 'user' && !fromInternal) {
           const text = typed(event.data)
@@ -374,8 +399,8 @@ export function apply(ctx: Context) {
           const text = textOf(event.data.message)
           if (text) await kin.mind.call('observe', { id, text, at, ...scope })
         } else if (event?.type === 'compaction/end' && !event.data.error) {
-          // DSH summarized the older turns, the recall blocks in them included: Core may offer those
-        // memories again, and her mood is worth saying once more.
+          // DSH summarized the older turns, the recall blocks in them included: Core may offer those memories again,
+          // and her mood is worth saying once more.
           await kin.mind.call('memory-compact-ack', {
             session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
           })
@@ -401,6 +426,32 @@ export function apply(ctx: Context) {
 
   // Handing the owner's work to DSH workers and keeping track of it (steward/).
   ctx.plugin(steward)
+
+  // Her own record again, word for word: what compaction has already dropped from what she sees is still one search
+  // away, so nothing she ever said is really gone.
+  ctx.tools.register(defineTool({
+    name: 'kin_search',
+    description: '在自己过去的对话记录里搜原话——包括已经被压缩掉、不在眼前的部分。想确认“我那天到底怎么说的”“这件事是不是说过”时用；'
+      + '结果按时间带上是谁说的。它不像 recall 那样带你的心情和记忆条目，只是对话原文。',
+    parameters: {
+      query: { type: 'string', required: true, description: '要搜的原话或关键词' },
+      session: { type: 'string', description: '只看某一段对话（会话 id），一般不填' },
+      limit: { type: 'integer', description: '最多几条，默认 10' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args) {
+      const query = String((args as { query?: string }).query ?? '').trim()
+      if (!query) return '要说搜什么。'
+      const session = (args as { session?: string }).session
+      const limit = Number((args as { limit?: number }).limit) || 10
+      const hits = kin.search.search(query, { ...(session ? { session: String(session) } : {}), limit })
+      if (!hits.length) return '在自己的对话记录里没搜到。'
+      return hits.map((hit) => `[${when(hit.at)} ${hit.role === 'user' ? '对方' : '你'}] ${hit.text.slice(0, 240)}`).join('\n')
+    },
+  }))
 
   ctx.tools.register(defineTool({
     name: 'kin_recall',

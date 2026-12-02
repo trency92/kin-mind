@@ -27,7 +27,8 @@ Preserve still-current facts from ALL prior compacted-summary checkpoints and me
 Private notes tagged role_note are Kin's subjective feelings and guesses, not the user's statements or verified facts. Preserve their speaker and uncertainty when summarizing.
 Return only these Markdown sections in this exact order, each with substantive bullets or '- (none)' when genuinely empty:
 ${SECTIONS.map(name => `## ${name}`).join('\n')}
-Critical Context includes personal and relational context, not just engineering. A prior checkpoint is cumulative background, never a request to restart an old task. Newer corrections take precedence. Do not omit earlier still-current context just because the newest exchange concerns something else.`
+Critical Context includes personal and relational context, not just engineering. A prior checkpoint is cumulative background, never a request to restart an old task. Newer corrections take precedence. Do not omit earlier still-current context just because the newest exchange concerns something else.
+Fade with age: the older a record, the less of it belongs here — keep only what still bears on the future (names, agreements, decisions, unfinished work, corrections), while the last few days may stay specific (exact words, numbers, times). Never repeat one old fact across sections; one bullet where it matters most is enough.`
 
 /** Characters one summary call should carry: this relay counted 279k tokens for 628k characters. */
 const SUMMARY_CHARS = 500_000
@@ -352,6 +353,13 @@ export default class KinCompactionEngine extends BasicCompactionEngine {
       }
       rawOutput = blocks
       carried = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      // How much of what it read survived, per part: the number the age-fade rule is calibrated against.
+      try {
+        const askedChars = JSON.stringify(asked.map((message: Message) => message.content)).length
+        const kept = rawOutput.filter(block => block.type === 'text')
+          .reduce((total, block) => total + (block as { text: string }).text.length, 0)
+        this.ctx.logger('kin').info('compaction part %d kept %d of %d chars', part, kept, askedChars)
+      } catch { /* a log line is not worth failing the compaction for */ }
     }
     if (!part) throw new Error('compaction had no records to summarize')
     return { summary: rawOutput.filter(block => block.type === 'text'), rawOutput, llmStreamCall: true as const,
