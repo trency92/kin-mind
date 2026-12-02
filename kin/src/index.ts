@@ -30,6 +30,7 @@ import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
 import { SearchIndex } from './search/index.js'
 import { backfill } from './search/backfill.js'
+import { blockFor, loadIntimacy, saveIntimacy, TOPICS, type Intimacy } from './intimacy.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -45,6 +46,10 @@ export interface Kin {
   readonly dataDir: string
   /** Her own words, searchable: a cache over the session logs, rebuildable at any time. */
   readonly search: SearchIndex
+  /** What he is warmed to and what she will not cross, when this conversation may see it. */
+  intimacy(channel: string, recipient: string): string | undefined
+  /** The saved intimacy settings themselves, for her page. */
+  intimacySettings(): Intimacy
   /** Her persona and who she knows, as her models read it. */
   persona(): string
   /** What she calls whoever an id in her memories names (contact/people.ts `callOf`); herself is 你. */
@@ -392,6 +397,8 @@ export function apply(ctx: Context, config: Config) {
     dataDir: config.dataDir,
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
+    intimacy: (channel, recipient) => blockFor(loadIntimacy(config.dataDir), { channel, recipient }),
+    intimacySettings: () => loadIntimacy(config.dataDir),
     dimensions: () => dimensions,
     channelOf: (sessionId) => Object.values(sessions).find((entry) => entry.sessionId === sessionId)?.channel ?? 'app',
     scopeOf(sessionId) {
@@ -605,6 +612,14 @@ export function apply(ctx: Context, config: Config) {
   })
 
   // Settings live on KIN's own page: who she is, which models she speaks with, which inner-life parts are on.
+  // The owner's own words on intimacy: saved here, and shown only in the two private places he named.
+  route('/api/kin/intimacy', {
+    POST: async (request) => {
+      const next = await body<Intimacy>(request)
+      const saved = saveIntimacy(config.dataDir, next ?? {})
+      return { saved: true, intimacy: saved }
+    },
+  })
   // What she actually said, from the raw log: a search reaches what compaction has since shadowed.
   route('/api/kin/search', {
     GET: async (request) => {
@@ -645,6 +660,8 @@ export function apply(ctx: Context, config: Config) {
           catalog: catalog?.groups.filter((group) => group.id !== PROVIDER) ?? [],
         },
         dataDir: config.dataDir,
+        intimacy: loadIntimacy(config.dataDir),
+        intimacyTopics: TOPICS,
       }
     },
   })

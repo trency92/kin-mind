@@ -223,6 +223,9 @@ export interface Settings {
   /** Her name, set by the owner; the persona's `{{name}}` is filled with it. */
   name: string
   features: Record<Feature, boolean>
+  /** What he is warmed to and what she will not cross; shown only in the private places he named. */
+  intimacy: Intimacy
+  intimacyTopics: { key: string; name: string; note: string }[]
   models: {
     budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }
     lanes: { chat: LaneState; task: LaneState }
@@ -231,6 +234,18 @@ export interface Settings {
   dataDir: string
 }
 export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission'
+
+/** The owner's own words on closeness, as src/intimacy.ts keeps them. */
+export interface Intimacy {
+  enabled: boolean
+  scopes: ('app' | 'wechat')[]
+  body: string
+  likes: Record<string, number>
+  soft: string[]
+  hard: string[]
+  pacing: string
+  aftercare: string
+}
 
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')

@@ -247,7 +247,10 @@ export function apply(ctx: Context) {
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
       + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n')
       + '\n接着办之前的事时，kin_conversations 可查原对话和文件路径。' : ''
-    const text = [here, days, away, asked, recalled, continuity, work, source && `这条消息的来源编号：${source}`].filter(Boolean).join('\n')
+    // The two private places the owner named may see his own words on closeness; a group, a helper or a newcomer may
+    // not. It rides in the same block as the rest of her context, so it costs one line rather than a second message.
+    const closeness = step === 1 ? kin.intimacy(channel, scope.recipient_person_id) : undefined
+    const text = [here, days, away, asked, recalled, continuity, work, closeness, source && `这条消息的来源编号：${source}`].filter(Boolean).join('\n')
     if (!text) return { ...decision, messages: withNotes(decision.messages) }
     const block = createUserMessage({
       content: [{ type: 'text', text }],

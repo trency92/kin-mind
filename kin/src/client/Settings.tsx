@@ -1,6 +1,6 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { api, invalidateApi, useApi, type Feature, type Route, type Settings as Data, type TraitItem } from './api.js'
+import { api, invalidateApi, useApi, type Feature, type Intimacy, type Route, type Settings as Data, type TraitItem } from './api.js'
 import { Channels } from './Channels.js'
 import { Health } from './Health.js'
 import { Bell, Close, Grip } from './icons.js'
@@ -87,6 +87,7 @@ export function Settings({ decor, setDecor }: { decor: boolean; setDecor: (next:
           <Features features={data.features} onSaved={reload} />
           <TalkSettings />
           <EnergySettings />
+          <IntimacyCard value={data.intimacy} topics={data.intimacyTopics} onSaved={reload} />
         </>
       ) : null}
       {tab === 'models' ? (
@@ -504,4 +505,84 @@ function nameOf(route: Route, catalog: Catalog): string {
   const group = catalog.find((g) => g.id === route.provider)
   const model = group?.models.find((m) => m.id === route.model)
   return `${group?.name ?? route.provider} · ${model?.name ?? route.model}`
+}
+
+/** How much of each thing is hers: the grid the owner sets, and she reads as a few bounded lines each turn. */
+const LEVELS = ['不要', '可以', '喜欢', '很想要']
+
+/**
+ * His own words on closeness, and where they may reach. Not prose in the persona: the point is that she reads a few
+ * bounded lines in the two private places he named, and nothing at all anywhere else.
+ */
+function IntimacyCard({ value, topics, onSaved }: { value: Intimacy; topics: Data['intimacyTopics']; onSaved: () => void }) {
+  const [form, setForm] = useState(value)
+  const [soft, setSoft] = useState(value.soft.join('，'))
+  const [hard, setHard] = useState(value.hard.join('，'))
+  const [state, setState] = useState('')
+  useEffect(() => {
+    setForm(value)
+    setSoft(value.soft.join('，'))
+    setHard(value.hard.join('，'))
+  }, [value])
+  const put = (patch: Partial<Intimacy>) => setForm((old) => ({ ...old, ...patch }))
+  const scope = (channel: 'app' | 'wechat', on: boolean) => put({
+    scopes: on ? [...new Set([...form.scopes, channel])] : form.scopes.filter((item) => item !== channel),
+  })
+  const save = () => {
+    const lines = (text: string) => text.split(/[\n，,]/).map((piece) => piece.trim()).filter(Boolean)
+    setState('保存中…')
+    void api('api/kin/intimacy', { ...form, soft: lines(soft), hard: lines(hard) })
+      .then(() => { setState('存好了，从她的下一句开始'); onSaved() }, (error: Error) => setState(error.message))
+  }
+  const toggle = (on: boolean, label: string, act: () => void) => (
+    <button type="button" role="switch" aria-checked={on} aria-label={label} className="kin-switch" onClick={act} />
+  )
+  return (
+    <section className="kin-card">
+      <h3 className="kin-card-title">她和你的距离</h3>
+      <p className="kin-hint">只在你勾选的地方生效；群聊、帮手、陌生人的会话永远看不到。硬界限排在任何偏好前面。</p>
+      <div className="kin-switch-row">
+        <div><p>开启</p><span className="kin-dim">关掉就完全回到平时的她</span></div>
+        {toggle(form.enabled, '开启亲密设置', () => put({ enabled: !form.enabled }))}
+      </div>
+      <div className="kin-switch-row">
+        <div><p>桌面私聊</p><span className="kin-dim">只有你们两人的那一份</span></div>
+        {toggle(form.scopes.includes('app'), '桌面私聊', () => scope('app', !form.scopes.includes('app')))}
+      </div>
+      <div className="kin-switch-row">
+        <div><p>微信私聊</p><span className="kin-dim">只对私聊，群聊不算</span></div>
+        {toggle(form.scopes.includes('wechat'), '微信私聊', () => scope('wechat', !form.scopes.includes('wechat')))}
+      </div>
+      <label className="kin-hint" htmlFor="kin-intimacy-body">身体（你自己的话，可留空）</label>
+      <textarea id="kin-intimacy-body" className="kin-persona" rows={3} maxLength={1200} value={form.body}
+        onChange={(event) => put({ body: event.target.value })} />
+      <p className="kin-hint">清单：每一件对她是什么程度</p>
+      {topics.map((topic) => (
+        <div key={topic.key} className="kin-switch-row">
+          <div><p>{topic.name}</p><span className="kin-dim">{topic.note}</span></div>
+          <div className="kin-row-end">
+            {LEVELS.map((label, level) => (
+              <button key={label} type="button" className="kin-btn"
+                data-primary={(form.likes[topic.key] ?? 0) === level ? '' : undefined}
+                onClick={() => put({ likes: { ...form.likes, [topic.key]: level } })}>{label}</button>
+            ))}
+          </div>
+        </div>
+      ))}
+      <label className="kin-hint" htmlFor="kin-intimacy-soft">要慢一点、先问过的（用逗号分开，可留空）</label>
+      <textarea id="kin-intimacy-soft" className="kin-persona" rows={2} value={soft} onChange={(event) => setSoft(event.target.value)} />
+      <label className="kin-hint" htmlFor="kin-intimacy-hard">绝对不做的（无论他说什么）</label>
+      <textarea id="kin-intimacy-hard" className="kin-persona" rows={2} value={hard} onChange={(event) => setHard(event.target.value)} />
+      <label className="kin-hint" htmlFor="kin-intimacy-pacing">节奏</label>
+      <input id="kin-intimacy-pacing" className="kin-persona" maxLength={300} value={form.pacing}
+        onChange={(event) => put({ pacing: event.target.value })} />
+      <label className="kin-hint" htmlFor="kin-intimacy-after">结束以后</label>
+      <input id="kin-intimacy-after" className="kin-persona" maxLength={300} value={form.aftercare}
+        onChange={(event) => put({ aftercare: event.target.value })} />
+      <div className="kin-row-end">
+        <span className="kin-dim">{state}</span>
+        <button type="button" className="kin-btn" data-primary="" onClick={save}>保存</button>
+      </div>
+    </section>
+  )
 }

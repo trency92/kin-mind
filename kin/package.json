@@ -42,7 +42,8 @@
     "e2e:search": "node dev/e2e-search.mjs",
     "e2e:all": "node build.mjs && node dev/e2e-all.mjs",
     "dev": "node dev/serve.mjs",
-    "e2e:embed-health": "node dev/e2e-embed-health.mjs"
+    "e2e:embed-health": "node dev/e2e-embed-health.mjs",
+    "e2e:intimacy": "node dev/e2e-intimacy.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
