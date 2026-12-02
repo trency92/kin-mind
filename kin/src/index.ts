@@ -53,6 +53,8 @@ export interface Kin {
    * its channel, its person or group, and its key. Sessions KIN did not open are the owner's desktop chats.
    */
   scopeOf(sessionId: string): Scope
+  /** Whether this session is one of her conversations. A session KIN did not map writes no memory. */
+  known(sessionId: string): boolean
   /** First session log position not yet written to memory. */
   recorded(sessionId: string): number
   markRecorded(sessionId: string, seq: number): void
@@ -382,6 +384,7 @@ export function apply(ctx: Context, config: Config) {
       const [key, entry] = Object.entries(sessions).find(([, entry]) => entry.sessionId === sessionId) ?? ['app', { channel: 'app' }]
       return { channel: entry.channel, recipient_person_id: entry.recipient ?? OWNER, conversation_key: key }
     },
+    known: (sessionId) => Object.values(sessions).some((entry) => entry.sessionId === sessionId),
     recorded: (sessionId) => recorded[sessionId] ?? 0,
     markRecorded(sessionId, seq) {
       recorded[sessionId] = seq

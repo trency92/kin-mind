@@ -17,6 +17,7 @@ import { PLATFORMS } from './contact/conversations.js'
 import { dialogueLine, type DialogueTurn } from './contact/draft.js'
 import * as contact from './contact/preset.js'
 import { MindError } from './mind.js'
+import { noteDegradation } from './health/degradations.js'
 import { replyNoteContext } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
 import { PROVIDER } from './models.js'
@@ -340,34 +341,51 @@ export function apply(ctx: Context) {
 
   async function record(agent: Agent) {
     const session = agent.session
+    // A session KIN never mapped (a plugin's review run, a stale id) is not one of her conversations: writing its
+    // text under the owner's desktop scope is how other work used to end up in her memory as "和主人的对话".
+    if (!kin.known(session.id)) return
     const end = Number(session.seq)
     const scope = kin.scopeOf(session.id)
     for (let seq = kin.recorded(session.id); seq < end; seq++) {
       const event = session.eventAt(SessionSeq(seq))
       const at = event && new Date(event.time).toISOString()
       const id = `${session.id}:${seq}`
-      if (event?.type === 'user/message' && event.data.source.kind === 'user') {
-        const text = typed(event.data)
-        if (text && !taken.delete(event.data.id)) {
-          await kin.mind.call('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
-        }
-      } else if (event?.type === 'user/message' && event.data.source.kind === 'kin-context' && event.data.source.receipt) {
-        // A receipt Core itself refuses (its window has moved on, the record is gone) is let go; one her mind
-        // could not take just now stops here and is given again when the next turn settles.
-        await acknowledge(session, event, event.data.source.receipt).catch((error: Error) => {
-          if (!(error instanceof MindError) || !error.detail.error || error.detail.error === 'OperationalError') throw error
-          warn('recall receipt refused')(error)
-        })
-      } else if (event?.type === 'assistant/message') {
-        const text = textOf(event.data.message)
-        if (text) await kin.mind.call('observe', { id, text, at, ...scope })
-      } else if (event?.type === 'compaction/end' && !event.data.error) {
-        // DSH summarized the older turns, the recall blocks in them included: Core may offer those
+      try {
+        if (event?.type === 'user/message' && event.data.source.kind === 'user') {
+          const text = typed(event.data)
+          if (text && !taken.delete(event.data.id)) {
+            await kin.mind.call('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
+          }
+        } else if (event?.type === 'user/message' && event.data.source.kind === 'kin-context' && event.data.source.receipt) {
+          // A receipt Core itself refuses (its window has moved on, the record is gone) is let go; one her mind
+          // could not take just now stops here and is given again when the next turn settles.
+          await acknowledge(session, event, event.data.source.receipt).catch((error: Error) => {
+            if (!(error instanceof MindError) || !error.detail.error || error.detail.error === 'OperationalError') throw error
+            warn('recall receipt refused')(error)
+          })
+        } else if (event?.type === 'assistant/message') {
+          const text = textOf(event.data.message)
+          if (text) await kin.mind.call('observe', { id, text, at, ...scope })
+        } else if (event?.type === 'compaction/end' && !event.data.error) {
+          // DSH summarized the older turns, the recall blocks in them included: Core may offer those
         // memories again, and her mood is worth saying once more.
-        await kin.mind.call('memory-compact-ack', {
-          session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
-        })
-        resetSessionHints(session.id)
+          await kin.mind.call('memory-compact-ack', {
+            session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
+          })
+          resetSessionHints(session.id)
+        }
+      } catch (error) {
+        // One record that cannot be written must not stop the rest of the conversation from being remembered.
+        // A transient fault (her mind busy, a timeout, the process gone) keeps the cursor here and is given again
+        // when she next settles; a refusal that will never succeed is stepped over — visibly, on her page.
+        const message = (error as Error).message
+        try {
+          const transient = error instanceof MindError
+            && /timeout|exited|cannot start|ECONN|SIGTERM|EPIPE/.test(String((error as { detail?: { code?: string } }).detail?.code ?? ''))
+          void noteDegradation(kin.dataDir, 'memory-ingest', `${id}: ${message}`)
+          ctx.logger('kin').warn('memory ingest failed for %s: %s', id, message)
+          if (transient) break
+        } catch { /* a fault we cannot record still must not stop the loop */ }
       }
       kin.markRecorded(session.id, seq + 1)
     }

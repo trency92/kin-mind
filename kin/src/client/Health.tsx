@@ -130,7 +130,9 @@ export function Health() {
 export function HealthNote() {
   const { data } = useApi<View>(ROUTE, 60_000)
   const errors = data?.problems.filter((p) => p.level === 'error').length ?? 0
-  const line = [data?.frozen ? `她的后台从${when(data.frozen.since)} 起冻结着` : '', errors ? `有 ${errors} 件事要看看，在设置里` : '']
+  const degraded = data?.problems.filter((p) => p.level !== 'error').length ?? 0
+  const line = [data?.frozen ? `她的后台从${when(data.frozen.since)} 起冻结着` : '', errors ? `有 ${errors} 件事要看看，在设置里` : '',
+    degraded ? `${degraded} 件降级记在设置里` : '']
     .filter(Boolean).join(' · ')
   return line ? <><br /><span className="kin-health-note">{line}</span></> : null
 }

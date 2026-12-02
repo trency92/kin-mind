@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
+import { noteDegradation } from '../health/degradations.js'
 import { appendLog, fileLogExporter, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
 import { quoteFinder } from './quoted.js'
@@ -80,10 +81,21 @@ export function channels(host: Host) {
       : accounts.feishu && new Feishu(accounts.feishu, dir, host.log)
     if (!transport) return
     running.set(id, transport)
-    await transport.start(arrive).catch((error: Error) => host.log(`${id} did not start: ${error.message}`))
+    // A channel that cannot start is the owner's business, not a line in a log: without it she looks fine and simply
+    // never answers on that side.
+    await transport.start(arrive).catch((error: Error) => {
+      host.log(`${id} did not start: ${error.message}`)
+      noteDegradation(host.config.dataDir, 'channel-down', `${id}: ${error.message}`)
+    })
   }
-  void open('wechat').catch((error: Error) => host.log(`wechat did not open: ${error.message}`))
-  void open('feishu').catch((error: Error) => host.log(`feishu did not open: ${error.message}`))
+  void open('wechat').catch((error: Error) => {
+    host.log(`wechat did not open: ${error.message}`)
+    noteDegradation(host.config.dataDir, 'channel-down', `wechat: ${error.message}`)
+  })
+  void open('feishu').catch((error: Error) => {
+    host.log(`feishu did not open: ${error.message}`)
+    noteDegradation(host.config.dataDir, 'channel-down', `feishu: ${error.message}`)
+  })
 
   const voiceDir = host.file('voice')
   let voice: Voice | undefined

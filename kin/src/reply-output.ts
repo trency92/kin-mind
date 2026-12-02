@@ -301,6 +301,8 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   save(note: string, reply: string): Promise<void>
   accepted(empty: boolean): void
   diagnose?(message: string): void
+  /** Something that was dropped instead of delivered, said where her page can see it. */
+  dropped?(reason: string): void
   /** After the bounded repair, send a body that is plainly prose instead of losing the whole turn. */
   plainTextFallback?: boolean
   /** Attempt number for the fallback diagnostic (1-based); omitted when called directly. */
@@ -348,6 +350,7 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
         if (isThinkingText(raw)) {
           logReplyFailure({ event: 'no-envelope-silent', ...facts })
           options.diagnose?.('reply: no envelope, treated as silent')
+          options.dropped?.('thinking-only reply dropped')
           envelope = { private_note: '', action: 'silent', bubbles: [] }
         } else if (fallbackableText(raw)) {
           logReplyFailure({ event: 'degraded-plain-text', ...facts })

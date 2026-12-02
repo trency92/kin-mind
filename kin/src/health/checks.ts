@@ -75,6 +75,10 @@ const DEGRADED: Record<DegradationKind, { title: string; todo: string }> = {
     title: '内存吃紧，后台已经降档',
     todo: '占用回到 70% 以下会自动恢复；持续偏高就看是谁在长（systemd 的 MemoryMax 是硬上限）',
   },
+  'memory-ingest': {
+    title: '有消息没写进她的记忆',
+    todo: '写记忆时 Core 拒绝了那一条；对话本身不受影响。看 /var/log/kin.log 里 memory ingest failed 的条目，反复出现就是 Core 那边的问题',
+  },
 }
 
 function degraded(dataDir: string): Finding[] {
