@@ -13,6 +13,7 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { call, hash, imageType, keep, outcome, preview, sent, Store, type State } from './store.js'
 import type { Address, Inbound, Part, Sent, Transport } from './transport.js'
+import { mp3Of } from './voice.js'
 
 export interface WeChatAccount {
   /** iLink's API address and its media (CDN) address. */
@@ -181,16 +182,22 @@ export class WeChat implements Transport {
     try {
       if ('text' in part) item = { type: TEXT, text_item: { text: part.text } }
       else {
-        const bytes = readFileSync(part.file)
+        // Her voice goes out as a file the phone's player knows: a native voice item is accepted by the platform and
+        // then never shown on the other side (Tencent/openclaw-weixin#215), so one is never sent.
+        const voice = part.kind === 'voice'
+          ? await mp3Of(part.file, id, join(this.dir, 'voice-out'))
+            .catch((error: Error) => { this.log(`voice not converted to mp3, sent as it is: ${error.message}`); return undefined })
+          : undefined
+        const bytes = readFileSync(voice ?? part.file)
         try {
           preview = prior?.state === 'unknown' && prior.preview === true
-          item = await this.upload(to, part, preview ? await smallPreview(part.file) : bytes)
+          item = await this.upload(to, part, preview ? await smallPreview(part.file) : bytes, voice && voiceName())
         }
         catch (error) {
           if (!(error instanceof CdnUploadInterrupted) || part.kind !== 'image' || part.original || prior?.state === 'unknown' || process.platform !== 'darwin') throw error
           const smaller = await smallPreview(part.file)
           if (smaller.length >= bytes.length) throw error
-          item = await this.upload(to, part, smaller)
+          item = await this.upload(to, part, smaller, voice && voiceName())
           preview = true
         }
       }
@@ -355,8 +362,8 @@ export class WeChat implements Transport {
     return Buffer.concat([decipher.update(Buffer.from(await response.arrayBuffer())), decipher.final()])
   }
 
-  /** Puts a file on the WeChat CDN, encrypted with a key of its own, and describes it for a message. Voice goes as a file, as it always did. */
-  private async upload(to: Address, part: Exclude<Part, { text: string }>, bytes: Buffer): Promise<Item> {
+  /** Puts a file on the WeChat CDN, encrypted with a key of its own, and describes it for a message. Voice goes as a file, as it always did; `name` is what the other end sees. */
+  private async upload(to: Address, part: Exclude<Part, { text: string }>, bytes: Buffer, name?: string): Promise<Item> {
     const key = randomBytes(16)
     const filekey = randomBytes(16).toString('hex')
     const image = part.kind === 'image'
@@ -380,7 +387,7 @@ export class WeChat implements Transport {
     const media = { encrypt_query_param: param, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 }
     return image
       ? { type: IMAGE, image_item: { media, mid_size: encrypted.length } as Item['image_item'] }
-      : { type: FILE, file_item: { media, file_name: basename(part.file), len: String(bytes.length) } as Item['file_item'] }
+      : { type: FILE, file_item: { media, file_name: name ?? basename(part.file), len: String(bytes.length) } as Item['file_item'] }
   }
 
   private async get(endpoint: string, timeoutMs = 15_000) {
@@ -433,6 +440,12 @@ export class WeChat implements Transport {
 }
 
 class CdnUploadInterrupted extends Error {}
+
+/** What the other end sees for her voice: the day and minute it was said, never a hash. */
+function voiceName(at = new Date()) {
+  const two = (value: number) => String(value).padStart(2, '0')
+  return `语音-${two(at.getMonth() + 1)}${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}.mp3`
+}
 
 /** Only after the CDN refused the original upload. The original stays available for explicit full-size delivery. */
 async function smallPreview(file: string) {

@@ -7,8 +7,8 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
@@ -18,7 +18,7 @@ import { Feishu, type FeishuAccount } from './feishu.js'
 import { quoteFinder } from './quoted.js'
 import { markUsed, stickers } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
-import { hearDeepSeek, resolveFfmpeg, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
+import { hearDeepSeek, isSilk, resolveFfmpeg, silkToWav, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
 import { WeChat, type WeChatAccount } from './wechat.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -133,26 +133,45 @@ export function channels(host: Host) {
       return () => void listeners.delete(listener)
     },
     async hear(file) {
-      if (accounts.voice?.provider !== 'local') {
-        const key = await deepseekKey()
-        if (key) {
-          return hearDeepSeek(file, {
-            apiKey: key, ffmpeg: ffmpegPath(), workDir: host.file('hearing'),
-            baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
-          })
+      // WeChat records SILK, which ffmpeg cannot read: it is unpacked once here, so both providers hear the same WAV.
+      let heard = file
+      let unpacked: string | undefined
+      try {
+        const bytes = readFileSync(file)
+        if (isSilk(bytes)) {
+          const wav = host.file(join('hearing', `${randomUUID()}.wav`))
+          mkdirSync(dirname(wav), { recursive: true, mode: 0o700 })
+          writeFileSync(wav, await silkToWav(bytes), { mode: 0o600 })
+          heard = unpacked = wav
         }
+      } catch (error) {
+        // A voice nobody can unpack still goes to the model as a file; saying nothing is worse than saying that.
+        host.log(`a silk voice was not unpacked: ${(error as Error).message}`)
       }
-      if (!accounts.hearing) return undefined
-      const { stdout } = await promisify(execFile)(accounts.hearing.python,
-        [join(host.config.coreSource, '../scripts/transcribe.py'), file], {
-          timeout: 180_000,
-          env: { ...process.env, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
-            ...(accounts.hearing.model ? { KIN_ASR_MODEL: accounts.hearing.model } : {}) },
-        })
-      const line = stdout.split('\n').find((line) => line.startsWith(file + '\t'))
-      const [_, duration, ...words] = line?.split('\t') ?? []
-      if (!line || duration === 'ERR') throw new Error('本地语音转写失败')
-      return words.join('\t').trim() || undefined
+      try {
+        if (accounts.voice?.provider !== 'local') {
+          const key = await deepseekKey()
+          if (key) {
+            return hearDeepSeek(heard, {
+              apiKey: key, ffmpeg: ffmpegPath(), workDir: host.file('hearing'),
+              baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
+            })
+          }
+        }
+        if (!accounts.hearing) return undefined
+        const { stdout } = await promisify(execFile)(accounts.hearing.python,
+          [join(host.config.coreSource, '../scripts/transcribe.py'), heard], {
+            timeout: 180_000,
+            env: { ...process.env, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
+              ...(accounts.hearing.model ? { KIN_ASR_MODEL: accounts.hearing.model } : {}) },
+          })
+        const line = stdout.split('\n').find((line) => line.startsWith(heard + '\t'))
+        const [_, duration, ...words] = line?.split('\t') ?? []
+        if (!line || duration === 'ERR') throw new Error('本地语音转写失败')
+        return words.join('\t').trim() || undefined
+      } finally {
+        if (unpacked) rmSync(unpacked, { force: true })
+      }
     },
     async speak(text, id, style) {
       const key = accounts.voice?.provider !== 'local' ? await deepseekKey() : undefined

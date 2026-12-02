@@ -22,7 +22,7 @@ const lib = async (name) => import(pathToFileURL(join(root, 'lib', name + '.js')
 const { Feishu } = await lib('feishu')
 const { WeChat } = await lib('wechat')
 const { quoteFinder } = await lib('quoted')
-const { Voice, sweepVoice, oggDuration } = await lib('voice')
+const { Voice, sweepVoice, oggDuration, isSilk } = await lib('voice')
 const { stickers } = await lib('stickers')
 const { headersOf } = await lib('feishu-socket')
 
@@ -182,6 +182,11 @@ const unnamed = await wechat.send(me, { file: files.pdf, kind: 'file' }, 'w-file
 const named = await wechat.send(me, { file: files.pdf, kind: 'file', named: true }, 'w-file-named')
 await wechat.typing(me, true)
 const fileItem = ilink.state.sent.at(-1).item_list[0].file_item
+const voiceItem = ilink.state.sent[1].item_list[0]
+// The fixture's Ogg is a skeleton no decoder reads, so the mp3 step is allowed to fall back to the original file here.
+checks['wechat: her voice goes out as a file, never a voice item the platform would drop'] = voiceItem.type === 4
+  && voiceItem.voice_item === undefined
+  && (voiceItem.file_item.file_name === 'kin-voice.ogg' || /^语音-\d{4}-\d{4}\.mp3$/.test(voiceItem.file_item.file_name))
 checks['wechat: text and voice go out; a file only when the owner named it'] = text.state === 'accepted' && text.platformId === '7234567890123456790'
   && spokenBack.state === 'accepted' && unnamed.state === 'failed' && named.state === 'accepted' && ilink.state.sent.length === 3
   && ilink.state.sent.every((msg) => msg.context_token === 'ctx-3')
@@ -248,6 +253,9 @@ const trash = join(root, 'Trash')
 mkdirSync(trash)
 checks['voice: audio older than 14 days goes to the Trash, newer stays'] = sweepVoice(voiceDir, { trash }) === 1 && !existsSync(old) && existsSync(first)
   && readdirSync(join(trash, readdirSync(trash)[0])).join() === 'old.ogg'
+// WeChat hands her SILK, which no ffmpeg reads: the header alone must tell it apart from what it can read.
+checks['voice: a SILK voice is recognised by its header, and nothing else is taken for one'] = isSilk(Buffer.concat([Buffer.from([2]), Buffer.from('#!SILK_V3'), Buffer.alloc(64)]))
+  && !isSilk(OGG) && !isSilk(PNG)
 
 const memes = join(root, 'data/memes')
 mkdirSync(join(memes, 'originals'), { recursive: true })

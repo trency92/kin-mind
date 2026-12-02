@@ -98,6 +98,7 @@
   },
   "dependencies": {
     "js-tiktoken": "1.0.21",
-    "ajv": "8.20.0"
+    "ajv": "8.20.0",
+    "silk-wasm": "3.7.1"
   }
 }

@@ -1,3 +1,9 @@
+## 2026-12-02 — Her voice reaches WeChat as a file the phone will play
+
+- `src/channels/wechat.ts` sends a voice part as an MP3 named for the day (`语音-1206-1715.mp3`) through `mp3Of` in `src/channels/voice.ts`. A native voice item is accepted by iLink and then never shown on the other side (Tencent/openclaw-weixin#215, reproduced on the owner's own account with `media_type=4`, `encode_type=6`, SILK, 24 kHz), so one is never sent; if ffmpeg cannot convert, the original file goes as before and the reason lands in the deployment log.
+- `src/channels/index.ts` unpacks a SILK voice with `silk-wasm` into WAV before hearing. WeChat's own voice is SILK, which no ffmpeg decoder reads, so the ASR fallback could only ever fail; a voice WeChat did not transcribe is now heard. The wasm is loaded only when such a voice arrives.
+- e2e asserts the sent voice is a file item (never a voice item) and that `isSilk` tells a SILK header from Ogg and PNG.
+
 ## 2026-12-01 — A missed review costs minutes, not twelve
 
 - `dev/scenario-contact.mjs` sends every `until()` budget through one `budget()`: at most two real minutes, never longer than the wait it replaces. The review that decides she reaches out runs on Core's clock, which takes no `pace`, so those waits were pure wall-clock headroom — four and eight minutes of it, and a missed review burned all twelve.

@@ -6,7 +6,7 @@
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -90,6 +90,44 @@ export async function speakDeepSeek(
     rmSync(wavTmp, { force: true })
     rmSync(oggTmp, { force: true })
   }
+}
+
+/** Her voice as an MP3 under `dir` by delivery `id`: WeChat hands a file to the phone's player, and that player knows MP3 rather than Ogg. */
+export async function mp3Of(file: string, id: string, dir: string, ffmpeg?: string): Promise<string> {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const out = join(dir, hash(id).slice(0, 32) + '.mp3')
+  if (existsSync(out)) return out
+  const tmp = `${out}.${process.pid}.tmp`
+  try {
+    await promisify(execFile)(resolveFfmpeg(ffmpeg),
+      ['-nostdin', '-y', '-loglevel', 'error', '-i', file, '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '24000', '-ac', '1', '-f', 'mp3', tmp],
+      { timeout: 60_000 })
+    renameSync(tmp, out)
+    chmodSync(out, 0o600)
+    return out
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+}
+
+/** A voice the WeChat app recorded: `0x02`, then `#!SILK_V3`. ffmpeg has no SILK decoder, so it is unpacked with silk-wasm instead. */
+export function isSilk(bytes: Uint8Array) {
+  if (bytes.length < 10 || bytes[0] !== 0x02) return false
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1', 1, 10) === '#!SILK_V3'
+}
+
+/** A SILK voice as 16-bit mono WAV: what hearing (and ffmpeg) can take. */
+export async function silkToWav(bytes: Uint8Array, sampleRate = 24_000): Promise<Buffer> {
+  // Loaded only when a SILK voice actually arrives: the wasm is no weight on a host that never gets one.
+  const { decode } = await import('silk-wasm')
+  const pcm = Buffer.from((await decode(bytes, sampleRate)).data)
+  const head = Buffer.alloc(44)
+  head.write('RIFF', 0); head.writeUInt32LE(36 + pcm.length, 4); head.write('WAVE', 8)
+  head.write('fmt ', 12); head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22)
+  head.writeUInt32LE(sampleRate, 24); head.writeUInt32LE(sampleRate * 2, 28)
+  head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34)
+  head.write('data', 36); head.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([head, pcm])
 }
 
 /** Transcribe audio (path or raw bytes) via DeepSeek ASR (`POST /v1/tools/asr`), converting containers with ffmpeg when needed. */
