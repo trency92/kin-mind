@@ -190,7 +190,8 @@ function Closeness() {
         <div key={item.key} className="kin-gauge" data-quiet={(numbers[item.key] ?? 0) < 20 ? '' : undefined}>
           <span className="kin-gauge-top"><span className="kin-gauge-num">{numbers[item.key] ?? 0}</span></span>
           <span className="kin-bar"><i style={{ width: `${numbers[item.key] ?? 0}%` }} /></span>
-          <span className="kin-gauge-name">{item.name}{learned.has(item.key) ? <span className="kin-dim"> · {learned.get(item.key)}</span> : null}</span>
+          <span className="kin-gauge-name">{item.name}</span>
+          {learned.has(item.key) ? <span className="kin-tag">「{learned.get(item.key)}」</span> : null}
         </div>
       ))}
     </div>

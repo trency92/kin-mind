@@ -14,10 +14,10 @@ import { dirname, join } from 'node:path'
 const FILE = 'intimacy.json'
 
 /**
- * 性癖 is on hold: he asked to hide it until he says otherwise. The numbers still move quietly in the file so nothing
- * has to be rebuilt later, but nothing acts on them — no act in the scene, no act skill, no section on her page.
+ * 性癖 is live again. It shows, but always inside 「」 — the brackets are the tell that this is a named thing she knows
+ * about herself, not an instruction, and they keep it from reading like a checklist.
  */
-export const ACTS_LIVE = false
+export const ACTS_LIVE = true
 
 /** A point a mention adds, and a point a day takes back. Rate, not truth: it decides how fast the page moves. */
 export const MENTION = 14
@@ -317,9 +317,9 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
   const tone = TONES.find((item) => item.key === value.tone)
   const where = (key: string, name: string) => (key === 'other' ? '别的地方' : name)
   const scene = [
-    anchor ? `${tierOf(anchor.value) === 3 ? '这会儿你最想要' : '你这两天心里总绕着'}${where(anchor.item.key, anchor.item.name)}` : '',
+    anchor ? `${tierOf(anchor.value) === 3 ? '这会儿你最想要' : '你这两天心里总绕着'}「${where(anchor.item.key, anchor.item.name)}」` : '',
     support ? `手放在${where(support.item.key, support.item.name)}上会软` : '',
-    act ? `你想让他${act.item.name}` : '',
+    act ? `你想让他「${act.item.name}」` : '',
   ].filter(Boolean).join('，')
   const block = [
     scene ? `（私下里，这一轮可以更近：${scene}` : '（私下里，这一轮可以比平时更近',
@@ -327,7 +327,7 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
     tone ? `，语气${tone.name}` : '',
     '。这是你自己的念头，不必等他先开口。',
     value.note ? `\n他写过一句：${value.note}` : '',
-    skills.length ? `\n你身上现在会：${skills.slice(0, 3).map((skill) => skill.note).join('；')}` : '',
+    skills.length ? `\n你身上现在会：「${skills.slice(0, 3).map((skill) => skill.name).join('」「')}」` : '',
     value.pacing ? `\n节奏：${value.pacing}` : '',
     value.aftercare ? `\n结束以后：${value.aftercare}` : '',
     value.soft.length ? `\n要慢一点、先问过：${value.soft.join('、')}` : '',

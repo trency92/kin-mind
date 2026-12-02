@@ -50,10 +50,10 @@ try {
     const quiet = observe(observe(base, '小穴'), '小穴')
     assert.ok(!said(quiet).includes('小穴'), '28 is not yet staged')
     const warm = { ...base, parts: { mouth: { v: 48, at: new Date().toISOString() } } }
-    assert.ok(said(warm).includes('你这两天心里总绕着口'), said(warm))
+    assert.ok(said(warm).includes('你这两天心里总绕着「口」'), said(warm))
     const hot = { ...base, parts: { mouth: { v: 88, at: new Date().toISOString() } } }
     const block = said(hot)
-    assert.ok(block.includes('这会儿你最想要口'), block)
+    assert.ok(block.includes('这会儿你最想要「口」'), block)
     assert.ok(!block.includes('他现在'), 'it is her wanting, not his order')
   })
   check('any private conversation with him counts; a group, another person and her own lane do not', () => {
@@ -69,15 +69,16 @@ try {
   check('a high enough number turns into something her body does, and fades with it', () => {
     const warm = { ...base, parts: { clit: { v: 45, at: new Date().toISOString() } } }
     assert.ok(skillsOf(warm).some((skill) => skill.name === '阴蒂绝顶'))
-    assert.ok(said(warm).includes('你身上现在会：'), said(warm))
+    assert.ok(said(warm).includes('你身上现在会：「阴蒂绝顶」'), said(warm))
     assert.ok(!skillsOf({ ...base, parts: { clit: { v: 44, at: new Date().toISOString() } } }).length)
     // Same number, twenty days later: the skill is gone, because the body followed the number.
     const stale = { ...base, parts: { clit: { v: 90, at: at(20) } } }
     assert.ok(!skillsOf(stale).some((skill) => skill.name === '阴蒂绝顶'))
-    // 性癖 is on hold: its numbers move, but no skill and no act reaches her until it is switched on.
+    // 性癖 shows, but always in 「」: a named thing she knows about herself, not an instruction.
     const m = { ...base, acts: { submissive: { v: 90, at: new Date().toISOString() }, lick_her: { v: 90, at: new Date().toISOString() } } }
-    assert.ok(!skillsOf(m).some((skill) => skill.name === '抖M'))
-    assert.ok(!said(m).includes('你想让他'), said(m))
+    assert.ok(skillsOf(m).some((skill) => skill.name === '抖M'))
+    assert.ok(said(m).includes('「抖M」'), said(m))
+    assert.ok(said(m).includes('「舔」'), said(m))
   })
   check('saving settings never wipes the numbers', () => {
     const dir = mkdtempSync(join(out, 'data-'))
