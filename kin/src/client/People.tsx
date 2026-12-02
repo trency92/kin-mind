@@ -9,7 +9,7 @@ import { Close } from './icons.js'
 import { ago } from './time.js'
 
 export const OWNER = 'person:person_a'
-export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书' }
+export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书', qq: 'QQ' }
 
 interface Person { id?: string; name: string; proactive: boolean; accounts: Record<string, string> }
 interface Group { id?: string; name: string; chime: boolean; chats: Record<string, string> }

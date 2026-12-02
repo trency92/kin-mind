@@ -369,9 +369,9 @@ function paused(reason: string | undefined, dataDir: string): Finding {
     : { key: 'review-paused', level: 'warn', title: '她在整理过去的记录，评估先停一停', detail: reason, todo: '整理完会自己接着来' }
 }
 
-/** WeChat and Feishu, once her channels are there (the `kinTransports` service). */
+/** WeChat, Feishu and QQ, once her channels are there (the `kinTransports` service). */
 function transports(running: Transports | undefined): Finding[] {
-  return ([['wechat', '微信'], ['feishu', '飞书']] as const).flatMap(([id, name]): Finding[] => {
+  return ([['wechat', '微信'], ['feishu', '飞书'], ['qq', 'QQ']] as const).flatMap(([id, name]): Finding[] => {
     const status = running?.get(id)?.status()
     if (status?.state === 'failed') return [{ key: 'transport:' + id, level: 'error', title: `${name}断开了`, detail: status.reason, todo: `到渠道设置里重新连接${name}` }]
     if (status?.state === 'login-required') return [{ key: 'transport:' + id, level: 'warn', title: `${name}要重新登录`, todo: '到渠道设置里扫码登录' }]

@@ -8,6 +8,7 @@ interface Status { state: State; reason?: string; qr?: string }
 interface Data {
   wechat: { baseUrl: string; cdnBaseUrl: string; userId: string | null; status: Status } | null
   feishu: { appId: string; domain: string; status: Status } | null
+  qq: { appId: string; status: Status } | null
   voice: { provider?: 'deepseek' | 'local'; voiceId?: string; python?: string; model?: string; ffmpeg?: string; voice?: string } | null
   hasDeepSeekKey?: boolean
 }
@@ -21,16 +22,17 @@ export function Channels() {
   const [eager, setEager] = useState(false)
   const { data, error, reload } = useApi<Data>('api/kin/channels', eager ? 2000 : 15000)
   useEffect(() => {
-    setEager([data?.wechat?.status, data?.feishu?.status].some((status) => status && status.state !== 'connected' && status.state !== 'stopped'))
+    setEager([data?.wechat?.status, data?.feishu?.status, data?.qq?.status].some((status) => status && status.state !== 'connected' && status.state !== 'stopped'))
   }, [data])
   return (
     <section className="kin-card kin-channels">
       <h3 className="kin-card-title">她在哪里找你</h3>
-      <p className="kin-hint">在微信、飞书上，她和你在这里聊的是同一个她。账号只存在她的数据目录里，只有你能读。</p>
+      <p className="kin-hint">在微信、飞书、QQ 上，她和你在这里聊的是同一个她。账号只存在她的数据目录里，只有你能读。</p>
       {error ? <p className="kin-error">渠道没读出来：{error}</p> : !data ? <p className="kin-quiet">正在看渠道…</p> : (
         <>
           <WeChat data={data.wechat} onChange={reload} />
           <Feishu data={data.feishu} onChange={reload} />
+          <QQBot data={data.qq} onChange={reload} />
           <Voice data={data.voice} hasKey={data.hasDeepSeekKey} onChange={() => { invalidateApi('api/kin/hear'); void reload() }} />
         </>
       )}
@@ -95,6 +97,37 @@ function Feishu({ data, onChange }: { data: Data['feishu']; onChange: () => void
             initial={{ appId: data?.appId ?? '', appSecret: '', domain: data?.domain ?? '' }}
             action={data ? '保存并重连' : '连上飞书'}
             submit={(values) => api('api/kin/channels/feishu', values).then(() => { setEditing(false); onChange() })}
+          />
+          {data ? <button type="button" className="kin-link" onClick={() => setEditing(false)}>收起</button> : null}
+        </>
+      )}
+    </div>
+  )
+}
+
+function QQBot({ data, onChange }: { data: Data['qq']; onChange: () => void }) {
+  const [editing, setEditing] = useState(false)
+  return (
+    <div className="kin-channel">
+      <Head title="QQ" status={data?.status}
+        remove={data ? () => api('api/kin/channels/remove', { id: 'qq' }).then(onChange) : undefined} />
+      {data?.status.reason ? <p className="kin-channel-reason" data-state={data.status.state}>{data.status.reason}</p> : null}
+      <p className="kin-dim">官方机器人：她的语音在这里是语音条，不是你点开才响的文件。</p>
+      {data && !editing ? (
+        <div className="kin-channel-compact">
+          <span className="kin-dim">AppID · {data.appId}</span>
+          <button type="button" className="kin-link" onClick={() => setEditing(true)}>修改配置</button>
+        </div>
+      ) : (
+        <>
+          <Fields
+            fields={[
+              { key: 'appId', label: 'AppID', placeholder: 'QQ 开放平台的机器人 AppID' },
+              { key: 'appSecret', label: 'AppSecret', placeholder: data ? '已存好；不换就留空' : '机器人的 AppSecret', secret: true },
+            ]}
+            initial={{ appId: data?.appId ?? '', appSecret: '' }}
+            action={data ? '保存并重连' : '连上 QQ'}
+            submit={(values) => api('api/kin/channels/qq', values).then(() => { setEditing(false); onChange() })}
           />
           {data ? <button type="button" className="kin-link" onClick={() => setEditing(false)}>收起</button> : null}
         </>

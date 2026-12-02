@@ -83,7 +83,7 @@ interface FileUpload {
   upload(sessionId: SessionId, data: Blob, name?: string, signal?: AbortSignal): Promise<{ ok: true; value: Staged } | { ok: false }>
 }
 
-const CHANNELS: Record<string, string> = { wechat: '微信', feishu: '飞书', group: '群聊' }
+const CHANNELS: Record<string, string> = { wechat: '微信', feishu: '飞书', qq: 'QQ', group: '群聊' }
 const SUGGESTIONS = ['今天过得怎么样？', '你在想什么呀', '帮我查点东西']
 /** The pictures DSH admits (its ImageMediaType); anything else goes as a file. */
 const IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']

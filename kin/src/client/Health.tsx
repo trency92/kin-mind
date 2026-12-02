@@ -24,7 +24,7 @@ interface View {
 /** The stretches of one reply, in order, as her page says them. */
 const SPANS = { gathered: '等连发说完', waited: '等她手头的事', recall: '回想', firstWord: '开口', sent: '送达' }
 type Span = keyof typeof SPANS
-const PLACES: Record<string, string> = { app: '桌面', wechat: '微信', feishu: '飞书' }
+const PLACES: Record<string, string> = { app: '桌面', wechat: '微信', feishu: '飞书', qq: 'QQ' }
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} 秒`
 
 const ROUTE = 'api/kin/health'

@@ -557,7 +557,7 @@ export class Conversations {
   }
 }
 
-export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书' }
+export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书', qq: 'QQ' }
 
 /** An arrival in words: its text, a voice message's transcript, and where anything else that came with it was saved. */
 function wordsOf(message: Inbound): string {
