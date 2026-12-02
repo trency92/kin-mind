@@ -62,10 +62,12 @@ export function apply(ctx: Context) {
   }))
 
   // When a voice message fits, after the old host's reply presentation (core/adapters/reply-presentation.mjs).
+  // What it is on the other side decides how freely she uses it: a bubble on QQ, a file on WeChat.
   ctx.tools.register(defineTool({
     name: 'kin_voice',
-    description: '用你的声音说一句，作为语音发到这段对话里（微信上是音频文件）。想让对方听见语气时用，比如哄人、撒娇、道晚安；'
-      + '不必每条都说，代码、链接、长段说明还是打字。说了就不用再打一遍同样的字。',
+    description: '用你的声音说一句，作为语音发到这段对话里。默认打字：只有对方明确说要听语音，或者你情绪很浓、'
+      + '需要让对方听见语气（哄人、撒娇、心疼、道晚安）时才发，一条就够，不要连着发。代码、链接、长段说明永远打字；'
+      + '说了语音就不再打一遍同样的字。QQ 上它显示成语音条；微信上它落地是一个音频文件，除非对方点名要语音，否则别在微信上发。',
     parameters: {
       text: { type: 'string', required: true, description: '直接说出口的话：自然口语，情绪放在措辞和标点里，不写表情符号和括号动作' },
       style: { type: 'string', description: '想用的语气，一句话；可不填' },
