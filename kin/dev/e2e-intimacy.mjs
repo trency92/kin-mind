@@ -80,14 +80,14 @@ try {
     assert.ok(said(m).includes('「受虐」'), said(m))
     // The ladder is not one rung per place: 24 of them, at 40 through 85.
     assert.ok(m.skills ?? true)
-    const deep = { ...base, parts: { nipple: { v: 78, at: new Date().toISOString() } } }
+    const deep = { ...base, parts: { nipple: { v: 88, at: new Date().toISOString() } } }
     const rungs = skillsOf(deep).filter((skill) => skill.key === 'nipple').map((skill) => skill.name)
     assert.deepEqual(rungs, ['泌乳', '乳房绝顶·收尾', '乳房绝顶'])
-    assert.ok(skillsOf({ ...base, parts: { hole: { v: 95, at: new Date().toISOString() } } }).length >= 5)
+    assert.equal(skillsOf({ ...base, parts: { hole: { v: 95, at: new Date().toISOString() } } }).length, 4)
     // 口 follows the game's shape: 绝顶 and its 收尾, nothing invented on top.
     const mouth = skillsOf({ ...base, parts: { mouth: { v: 95, at: new Date().toISOString() } } })
       .filter((skill) => skill.key === 'mouth').map((skill) => skill.name)
-    assert.deepEqual(mouth, ['口内绝顶·收尾', '口内绝顶'])
+    assert.deepEqual(mouth, ['深喉·收尾', '深喉'])
     assert.ok(said(m).includes('「舔」'), said(m))
   })
   check('saving settings never wipes the numbers', () => {

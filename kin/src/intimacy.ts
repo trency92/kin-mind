@@ -157,37 +157,35 @@ export function observe(value: Intimacy, said: string, now = Date.now()): Intima
  * (45 熟, 70 瘾); a skill goes away again when the number fades below its line, so nothing is permanent.
  */
 export const SKILLS = [
-  // 口：游戏里没有这一格，所以只给「绝顶 + 绝顶·收尾」这两项，跟别的部位同一个写法，不多加熟练度那类台阶
-  { kind: 'parts', key: 'mouth', at: 70, name: '口内绝顶', note: '嘴被用得久了会自己到' },
-  { kind: 'parts', key: 'mouth', at: 90, name: '口内绝顶·收尾', note: '到顶时喉咙收紧，不肯松开' },
-  // 乳首（游戏 Titi）：绝顶 → 收尾 → 泌乳三阶
+  // 口：游戏没有这一格，就照它的写法只写「绝顶 + 收尾」，名字用现象本身
+  { kind: 'parts', key: 'mouth', at: 70, name: '深喉', note: '含着能吃到根' },
+  { kind: 'parts', key: 'mouth', at: 90, name: '深喉·收尾', note: '到顶时喉咙收紧，含住不放' },
+  // 乳首（Titi）
   { kind: 'parts', key: 'nipple', at: 45, name: '乳房绝顶', note: '只靠胸口就能到' },
-  { kind: 'parts', key: 'nipple', at: 60, name: '乳房绝顶·收尾', note: '到的时候整个人绷住' },
-  { kind: 'parts', key: 'nipple', at: 75, name: '泌乳', note: '被吸到会有奶' },
-  { kind: 'parts', key: 'nipple', at: 85, name: '无限泌乳', note: '一直流，收不住' },
-  // 阴蒂（Kuri）：绝顶 → 收尾 → 大阴蒂
+  { kind: 'parts', key: 'nipple', at: 65, name: '乳房绝顶·收尾', note: '到的时候整个人绷住' },
+  { kind: 'parts', key: 'nipple', at: 80, name: '泌乳', note: '被吸到会有奶' },
+  { kind: 'parts', key: 'nipple', at: 90, name: '无限泌乳', note: '一直流，收不住' },
+  // 阴蒂（Kuri）
   { kind: 'parts', key: 'clit', at: 45, name: '阴蒂绝顶', note: '只碰这里就能到' },
-  { kind: 'parts', key: 'clit', at: 60, name: '阴蒂绝顶·收尾', note: '到的时候缩成一团' },
-  { kind: 'parts', key: 'clit', at: 70, name: '大阴蒂', note: '变大、露在外面' },
-  { kind: 'parts', key: 'clit', at: 85, name: '碰不得', note: '一碰就软下去' },
-  // 小穴（Manko）：爱液 → 绝顶 → 收尾 → 潮吹
+  { kind: 'parts', key: 'clit', at: 65, name: '阴蒂绝顶·收尾', note: '到的时候缩成一团' },
+  { kind: 'parts', key: 'clit', at: 80, name: '大阴蒂', note: '变大、露在外面' },
+  // 小穴（Manko）
   { kind: 'parts', key: 'hole', at: 40, name: '爱液迷', note: '还没开始就湿了' },
   { kind: 'parts', key: 'hole', at: 55, name: '小穴绝顶', note: '里面就能到' },
   { kind: 'parts', key: 'hole', at: 70, name: '小穴绝顶·收尾', note: '到的时候夹住不放' },
-  { kind: 'parts', key: 'hole', at: 80, name: '潮吹', note: '会失控地喷出来' },
-  { kind: 'parts', key: 'hole', at: 90, name: '绝顶不止', note: '一次接一次' },
-  // 肛门（Anaru）：绝顶 → 灌肠迷 → 淫乱
+  { kind: 'parts', key: 'hole', at: 85, name: '潮吹', note: '会失控地喷出来' },
+  // 肛门（Anaru）
   { kind: 'parts', key: 'anus', at: 50, name: '屁穴绝顶', note: '后面也能到' },
   { kind: 'parts', key: 'anus', at: 65, name: '灌肠迷', note: '灌过以后更敏感' },
-  { kind: 'parts', key: 'anus', at: 75, name: '淫乱屁穴', note: '会自己迎合' },
-  { kind: 'parts', key: 'anus', at: 85, name: '屁穴绝顶·收尾', note: '前后一起到' },
-  // 其他（Other）：全身、汗、排尿、失神
+  { kind: 'parts', key: 'anus', at: 80, name: '淫乱屁穴', note: '会自己迎合' },
+  { kind: 'parts', key: 'anus', at: 90, name: '屁穴绝顶·收尾', note: '前后一起到' },
+  // 其他（Other）
   { kind: 'parts', key: 'other', at: 45, name: '全身敏感化', note: '碰到哪儿都有反应' },
   { kind: 'parts', key: 'other', at: 60, name: '出汗', note: '一动就一层汗' },
   { kind: 'parts', key: 'other', at: 70, name: '排尿癖', note: '快憋不住的时候自己漏' },
   { kind: 'parts', key: 'other', at: 80, name: '阿黑脸', note: '到的时候脸收不住' },
   { kind: 'parts', key: 'other', at: 90, name: '其他绝顶', note: '不碰那里也能到' },
-  // 关系：痛转快感（Mazo）
+  // 关系（Mazo）
   { kind: 'acts', key: 'submissive', at: 60, name: '受虐', note: '疼会转成快感' },
 ] as const
 
