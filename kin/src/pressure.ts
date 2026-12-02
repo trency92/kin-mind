@@ -9,13 +9,14 @@ import { join } from 'node:path'
 import type { Host } from './index.js'
 import { noteDegradation } from './health/degradations.js'
 
-/** Throttle at 90% of the unit's ceiling; restore at 70%. */
+/** Throttle at 90% of the unit's ceiling; restore at 70%. Above 80% her extra background runs wait their turn. */
 export const HIGH = 0.9
 export const LOW = 0.7
+export const SOFT = 0.8
 const FILE = 'pressure.json'
 const CHANGES = 10
 
-export interface Reading { used: number; ceiling: number; ratio: number }
+export interface Reading { used: number; ceiling: number; ratio: number; swap: number }
 
 /** This process's own cgroup from `/proc/self/cgroup` (the v2 line reads `0::<path>`). */
 function unitCgroup(): string | undefined {
@@ -48,10 +49,15 @@ export function readCgroup(env: NodeJS.ProcessEnv = process.env): Reading | unde
         // counts in `memory.current` but is reclaimable, and throttling her for cache would throttle her for reading.
         let anon = Number.NaN
         try { anon = Number(/^anon (\d+)$/m.exec(readFileSync(join(dir, 'memory.stat'), 'utf8'))?.[1]) } catch { /* v1, or a synthetic directory without stats */ }
-        const used = Number.isFinite(anon) && anon > 0 ? anon : Number(readFileSync(usedFile, 'utf8').trim())
+        // Swap is still this unit's memory: the kernel moved those pages out of RAM, it did not give them back.
+        // Counting only `anon` reported 43% for a unit that was 780M deep in swap, so the watch never reached its band.
+        let swap = 0
+        try { swap = Number(readFileSync(join(dir, 'memory.swap.current'), 'utf8').trim()) || 0 } catch { /* v1, or a synthetic directory without a swap file */ }
+        const held = Number.isFinite(anon) && anon > 0 ? anon : Number(readFileSync(usedFile, 'utf8').trim())
+        const used = held + (Number.isFinite(swap) && swap > 0 ? swap : 0)
         const ceiling = Number(raw)
         if (!Number.isFinite(used) || !Number.isFinite(ceiling) || ceiling <= 0) continue
-        return { used, ceiling, ratio: used / ceiling }
+        return { used, ceiling, ratio: used / ceiling, swap: Number.isFinite(swap) ? swap : 0 }
       } catch { /* try the next layout */ }
     }
   }
@@ -67,6 +73,8 @@ export function decide(ratio: number, throttled: boolean): 'throttle' | 'restore
 
 interface PressureState {
   throttled?: boolean
+  /** Extra background runs wait their turn (soft band), separate from the capacity throttle. */
+  shed?: boolean
   ratio?: number
   since?: string
   /** The last few changes, newest last: what the page and a suite read. */
@@ -97,6 +105,16 @@ export function pressureGovernor(host: Host): void {
     const state = host.load<PressureState>(FILE, {})
     const throttled = state.throttled === true
     state.ratio = Math.round(reading.ratio * 100) / 100
+    // Close to the ceiling, her extra background runs wait for each other instead of growing the unit side by side.
+    // This is a soft band: it never drops a turn, and it lifts as soon as the unit eases.
+    const shed = reading.ratio >= SOFT
+    if (state.shed !== shed) {
+      state.shed = shed
+      host.mind.shedNewRuns(shed)
+      host.save(FILE, state)
+      host.log(shed ? `memory at ${Math.round(reading.ratio * 100)}% of the unit ceiling: background runs go one at a time`
+        : 'memory eased: background runs may run side by side again')
+    }
     const move = decide(reading.ratio, throttled)
     if (move === 'hold') {
       if (state.ratio !== undefined) host.save(FILE, state)

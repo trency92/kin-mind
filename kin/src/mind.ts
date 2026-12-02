@@ -148,6 +148,8 @@ export class Mind {
   /** Core's store directory and the scope it keeps KIN's mind under. */
   readonly root: string
   readonly scope: object
+  /** Set by the pressure governor: extra background runs wait their turn while the unit is near its ceiling. */
+  private shedding = false
 
   constructor(private readonly options: MindOptions) {
     this.configFile = join(options.dataDir, 'mind-config.json')
@@ -180,6 +182,28 @@ export class Mind {
 
   /** An action that may call a model, in a process of its own; it ends when the action does or its time is up. */
   run<T = any>(action: string, args: object = {}, timeoutMs = timeoutOf(action)): Promise<T> {
+    return this.start(action, args, timeoutMs)
+  }
+
+  /**
+   * The pressure governor turns this on near the unit's ceiling: her background runs then go one at a time instead of
+   * side by side, which is what actually grows the unit. Nothing is dropped — a run that has to wait waits, and after
+   * a bounded wait it goes ahead anyway, because a late review is better than a lost one.
+   */
+  shedNewRuns(on: boolean): void {
+    this.shedding = on
+  }
+
+  private async waitForRoom(): Promise<void> {
+    if (!this.shedding) return
+    const deadline = Date.now() + 120_000
+    while (this.shedding && this.workers.size >= 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
+
+  private async start<T>(action: string, args: object, timeoutMs: number): Promise<T> {
+    await this.waitForRoom()
     const child = spawn(this.options.python, ['-m', 'kin_mind.host', '--config', this.configFile, action], {
       env: this.env(), stdio: ['pipe', 'pipe', 'pipe'],
     })

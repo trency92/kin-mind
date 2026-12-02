@@ -67,6 +67,17 @@ try {
     return state?.throttled === false ? state : undefined
   })
   checks['at 50% every lane comes back'] = restored?.changes?.at(-1)?.to === 'normal'
+
+  // Swap is memory this unit is still holding: the kernel moved those pages out of RAM, it did not give them back.
+  // The watch used to read only `anon` and reported 43% for a unit 780M deep in swap.
+  writeFileSync(join(cgroup, 'memory.stat'), `anon ${500 * MIB}\nfile ${10 * MIB}\n`)
+  writeFileSync(join(cgroup, 'memory.swap.current'), `${300 * MIB}\n`)
+  const swapped = await until(() => {
+    const state = readState()
+    return state?.ratio === 0.8 ? state : undefined
+  })
+  checks['swap counts toward how full the unit is'] = swapped?.ratio === 0.8
+  checks['near the ceiling her extra background runs wait their turn'] = swapped?.shed === true && swapped?.throttled === false
 } finally {
   await stopDsh(dsh)
 }
