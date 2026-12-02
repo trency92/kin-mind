@@ -43,7 +43,10 @@ function mechanicalCheckpoint(records: readonly Message[]): string {
     return text ? text.slice(0, 200) : undefined
   }
   const older = records.slice(0, Math.max(0, records.length - 12))
-  const sampled = older.filter((_, index) => index % 10 === 0 || index % 10 === 9)
+  // One line from every stretch, spread across the whole span: a fixed stride of ten would stop covering the middle of
+  // a long batch once the line budget filled up.
+  const stride = Math.max(1, Math.ceil(older.length / 180))
+  const sampled = older.filter((_, index) => index % stride === 0 || index === older.length - 1)
     .map(line).filter((text): text is string => text !== undefined).slice(0, 180)
   const recent = records.slice(-12).map(line).filter((text): text is string => text !== undefined)
   const kept = [...sampled, ...recent]
@@ -68,10 +71,15 @@ const SALVAGE_MAX_CHARS = 12_000
  * to be a summary, so a refusal still falls through to the mechanical checkpoint.
  */
 function salvagedCheckpoint(blocks: ReturnType<BlockAssembler['blocks']>): string | undefined {
-  if (blocks.some(block => block.type !== 'text')) return undefined
+  // Reasoning is deliberation, not what it wrote down; a tool call or media block means it kept working instead of
+  // summarizing, so that reply is not a checkpoint at all.
+  if (blocks.some(block => block.type !== 'text' && block.type !== 'reasoning')) return undefined
   const text = blocks.filter((block): block is Extract<typeof block, { type: 'text' }> => block.type === 'text')
     .map(block => block.text).join('\n').trim()
   if (text.length < SALVAGE_MIN_CHARS) return undefined
+  // A reply to the last record is not a checkpoint: an object, or the reply envelope's own fields, means the model
+  // answered instead of archiving, and keeping that would put its answer where her history goes.
+  if (/^\s*[[{]/.test(text) || /"(?:private_note|bubbles)"\s*:/.test(text.slice(0, 4_000))) return undefined
   const body = text.length > SALVAGE_MAX_CHARS
     ? `${text.slice(0, SALVAGE_MAX_CHARS)}\n（这一段太长，为了让它比被替换的历史更短，余下的部分没收进来。）`
     : text

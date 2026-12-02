@@ -225,7 +225,7 @@ export function apply(ctx: Context) {
     const withNotes = (messages: UserMessage[]) => noteContext ? [...messages, noteContext] : messages
     // What was just said joins her memory now: after her recall, so it is not recalled back to her, and
     // before she answers, so what she does with it this turn (a plan made of it, a reply held back) can name it.
-    const source = await hear(session, decision.messages).catch((error) => (warn('not recorded yet')(error), ''))
+    const source = await hear(session, decision.messages, internal(agent.session)).catch((error) => (warn('not recorded yet')(error), ''))
     if (said) kin.timeline.mark(session, 'recalled')
     const needHere = step === 1 && !shownHere.has(session)
     // Her own conversation (her outings, her making, the routines she set herself) reaches no one.
@@ -317,11 +317,18 @@ export function apply(ctx: Context) {
     if (frame.type === 'chunk' && frame.chunk.type === 'text-delta' && frame.chunk.text) kin.timeline.mark(agent.session.id, 'spoke')
   })
 
-  // Messages heard as their turn started (by message id, which is how Core knows them), not to be taken in twice.
+  /** Messages heard as their turn started (by message id, which is how Core knows them), not to be taken in twice. */
   const taken = new Set<string>()
 
+  /**
+   * A session another agent or plugin opened (a review run, a helper): what it is given is a machine prompt, not the
+   * owner speaking, and it must not be remembered as her owner's words.
+   */
+  const internal = (session: Session): boolean =>
+    session.header?.origin === 'subagent' || session.header?.parentSession !== undefined
+
   /** The owner's words join her memory; what came from a channel already did as it arrived. */
-  async function hear(session: string, messages: UserMessage[]) {
+  async function hear(session: string, messages: UserMessage[], fromInternal = false) {
     let source = ''
     for (const message of messages) {
       if (message.source.kind === 'kin-channel') {
@@ -330,6 +337,8 @@ export function apply(ctx: Context) {
       }
       const text = spoken(message) ? typed(message) : ''
       if (!text) continue
+      // A review or a helper session's prompt is not speech: her own words there are remembered by record().
+      if (fromInternal) continue
       const at = new Date().toISOString()
       ;({ source_id: source } = await kin.mind.call('ingest', {
         id: message.id, text, at, session, speaker_person_id: OWNER, ...kin.scopeOf(session),
@@ -341,6 +350,7 @@ export function apply(ctx: Context) {
 
   async function record(agent: Agent) {
     const session = agent.session
+    const fromInternal = internal(session)
     const end = Number(session.seq)
     const scope = kin.scopeOf(session.id)
     for (let seq = kin.recorded(session.id); seq < end; seq++) {
@@ -348,7 +358,7 @@ export function apply(ctx: Context) {
       const at = event && new Date(event.time).toISOString()
       const id = `${session.id}:${seq}`
       try {
-        if (event?.type === 'user/message' && event.data.source.kind === 'user') {
+        if (event?.type === 'user/message' && event.data.source.kind === 'user' && !fromInternal) {
           const text = typed(event.data)
           if (text && !taken.delete(event.data.id)) {
             await kin.mind.call('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
@@ -373,15 +383,16 @@ export function apply(ctx: Context) {
         }
       } catch (error) {
         // One record that cannot be written must not stop the rest of the conversation from being remembered.
-        // A transient fault (her mind busy, a timeout, the process gone) keeps the cursor here and is given again
-        // when she next settles; a refusal that will never succeed is stepped over — visibly, on her page.
+        // Only a refusal we can name (a semantic or runtime code from Core) is stepped over; anything else — a
+        // timeout, a gone process, a SQLite OperationalError that arrives with no code at all — keeps the cursor
+        // here and is given again, because dropping the rest of a conversation is the worse failure.
         const message = (error as Error).message
         try {
-          const transient = error instanceof MindError
-            && /timeout|exited|cannot start|ECONN|SIGTERM|EPIPE/.test(String((error as { detail?: { code?: string } }).detail?.code ?? ''))
+          const detail = (error as { detail?: { code?: string; kind?: string } }).detail
+          const permanent = Boolean(detail?.code) && (detail?.kind === 'semantic' || detail?.kind === 'runtime')
           void noteDegradation(kin.dataDir, 'memory-ingest', `${id}: ${message}`)
           ctx.logger('kin').warn('memory ingest failed for %s: %s', id, message)
-          if (transient) break
+          if (!permanent) break
         } catch { /* a fault we cannot record still must not stop the loop */ }
       }
       kin.markRecorded(session.id, seq + 1)

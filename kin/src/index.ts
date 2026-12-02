@@ -387,7 +387,7 @@ export function apply(ctx: Context, config: Config) {
       // A session KIN never opened (a plugin's review run, a chat started in the harness UI) is not one of her known
       // conversations: it keeps its own scope, so what it says is remembered without being read back as a talk with
       // the owner. Nothing disappears, and nothing is attributed to the wrong conversation.
-      return { channel: 'app', recipient_person_id: OWNER, conversation_key: 'session:' + sessionId }
+      return { channel: 'app', recipient_person_id: OWNER, conversation_key: 'session:' + (sessionId || 'unknown') }
     },
     recorded: (sessionId) => recorded[sessionId] ?? 0,
     markRecorded(sessionId, seq) {

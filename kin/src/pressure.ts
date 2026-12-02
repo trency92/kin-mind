@@ -137,6 +137,9 @@ export function pressureGovernor(host: Host): void {
     void host.mind.call('configure-model-capacity', { limit: configured() }).catch((error: Error) => host.log(`capacity could not be restored: ${error.message}`))
   }
   host.ctx.effect(() => {
+    // A restart must not forget the band it was in: the state file says so, and the next tick only speaks when the
+    // band changes — which is exactly after an OOM restart, when the gate matters most.
+    try { host.mind.shedNewRuns(host.load<PressureState>(FILE, {}).shed === true) } catch { /* no mind yet, no gate */ }
     const timer = setInterval(tick, everyMs)
     timer.unref?.()
     tick()
