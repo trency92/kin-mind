@@ -302,3 +302,10 @@ CI 首轮发现 contact 合成场景先等主人联系，再确认朋友的未�
 仅在该测试的 mind.run 包装中让 review-enrichment 等到目标 review 完成再执行，超时和异常同样释放；不修改生产后台调度或 Core 规则。保留原心情下降和 interaction-batch 实际 committed 的断言。Core 的已整合事件免调用/免收费及真实 enrichment 队列两项定向测试通过。
 
 夹具修正后，本机目标场景 22/22、公开副本 21/21 通过，均观察到真实 admission 等待后 interaction-batch committed，心情 68→60。其他集成套件已在本次完整运行通过；停止、运行时及会话恢复 12 项检查通过。
+
+
+## 2026-12-02 — QQ 单聊真机验证（官方机器人）
+
+主人自己在手机上验证，不是合成场景：`C2C_MESSAGE_CREATE` 收到文字与语音（平台给 WAV 与它自己的转写），落进同一段会话；被动回复带 `msg_id` 与递增 `msg_seq`，60 分钟窗口外转主动消息。**语音按 `file_type=3` 上传后经 `msg_type=7` 发出，手机上显示为正常的语音条（有时长、点开就播）**，不是文件卡片——这是微信 iLink 那条做不到、QQ 能做到的差别。一批气泡合并成一条消息后再发。
+
+微信侧同日真机复验：`VOICE(4)` + `type=3 voice_item`（SILK，`encode_type=6`，24 kHz，含 `playtime`）接口返回 `message_id`，手机端不显示；同一段音频以文件发出可见。故微信仍是 MP3 文件（`语音-MMDD-HHmm.mp3`），原生语音条在 iLink 上不可用。
