@@ -66,17 +66,18 @@ try {
   })
 
   // A backfill reads only her sessions, and both of her own words and the ones a reply tool carried.
-  const write = (directory, preset, id, events) => {
-    mkdirSync(join(root, directory), { recursive: true })
+  const write = (workspace, preset, id, events) => {
+    const dir = join(root, workspace, id)
+    mkdirSync(dir, { recursive: true })
     const body = [{ type: 'session', version: 4, id, agentPreset: preset }, ...events].map((event) => JSON.stringify(event)).join('\n') + '\n'
-    writeFileSync(join(root, directory, 'body.jsonl'), body)
-    execFileSync('zstd', ['-q', '-f', join(root, directory, 'body.jsonl'), '-o', join(root, directory, 'session.v4.jsonl.zstd')])
+    writeFileSync(join(dir, 'body.jsonl'), body)
+    execFileSync('zstd', ['-q', '-f', join(dir, 'body.jsonl'), '-o', join(dir, 'session.v4.jsonl.zstd')])
   }
-  write('sess-a', 'kin', 'session-a', [
+  write('workspace-kin', 'kin', 'session-a', [
     { type: 'user/message', seq: 1, time: 1_790_000_000_000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '记得周五带蓝色笔记本' }] } },
     { type: 'assistant/message', seq: 2, time: 1_790_000_001_000, data: { message: { content: [{ type: 'tool-call', name: 'kin_reply', arguments: JSON.stringify({ private_note: '记下了', action: 'send', bubbles: [{ text: '好，我记着周五的笔记本' }] }) }] } } },
   ])
-  write('sess-b', 'standard', 'session-b', [
+  write('workspace-standard', 'standard', 'session-b', [
     { type: 'user/message', seq: 1, time: 1_790_000_000_000, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这是一段不属于她的编码会话' }] } },
   ])
   const backfillIndex = new SearchIndex(':memory:')
