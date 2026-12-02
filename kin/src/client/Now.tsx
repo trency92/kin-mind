@@ -179,15 +179,17 @@ function Closeness() {
     values: { parts: Record<string, number>; acts: Record<string, number> }
     acts: { key: string; name: string; group?: string }[]
     parts: { key: string; name: string }[]
+    skills: { key: string; name: string; note: string }[]
   }>('api/kin/intimacy', 30_000)
   if (!data) return null
+  const learned = new Map(data.skills.map((skill) => [skill.key, skill.name]))
   const gauges = (items: { key: string; name: string }[], numbers: Record<string, number>) => (
     <div className="kin-gauges" data-bare="">
       {items.map((item) => (
         <div key={item.key} className="kin-gauge" data-quiet={(numbers[item.key] ?? 0) < 20 ? '' : undefined}>
           <span className="kin-gauge-top"><span className="kin-gauge-num">{numbers[item.key] ?? 0}</span></span>
           <span className="kin-bar"><i style={{ width: `${numbers[item.key] ?? 0}%` }} /></span>
-          <span className="kin-gauge-name">{item.name}</span>
+          <span className="kin-gauge-name">{item.name}{learned.has(item.key) ? <span className="kin-dim"> · {learned.get(item.key)}</span> : null}</span>
         </div>
       ))}
     </div>

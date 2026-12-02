@@ -16,7 +16,7 @@ const at = (daysAgo) => new Date(Date.now() - daysAgo * 86_400_000).toISOString(
 
 try {
   await build({ entryPoints: [join(kin, 'src/intimacy.ts')], outfile: join(out, 'intimacy.mjs'), format: 'esm', platform: 'node', bundle: true, packages: 'external' })
-  const { defaultIntimacy, loadIntimacy, saveIntimacy, blockFor, observe, current, tierOf, values, write, PARTS, ACTS, DECAY_PER_DAY, MENTION } = await import(join(out, 'intimacy.mjs'))
+  const { defaultIntimacy, loadIntimacy, saveIntimacy, blockFor, observe, current, tierOf, values, write, skillsOf, PARTS, ACTS, DECAY_PER_DAY, MENTION } = await import(join(out, 'intimacy.mjs'))
   const base = defaultIntimacy()
   const said = (value, place = { channel: 'app', recipient: OWNER }) => blockFor(value, place, OWNER)
 
@@ -66,6 +66,17 @@ try {
     assert.equal(said(warm, { channel: 'wechat', recipient: 'group:family' }), undefined)
     assert.equal(said(warm, { channel: 'wechat', recipient: 'person:stranger' }), undefined, 'not with anyone else')
     assert.equal(said(warm, { channel: 'own', recipient: OWNER }), undefined)
+  })
+  check('a high enough number turns into something her body does, and fades with it', () => {
+    const warm = { ...base, parts: { clit: { v: 45, at: new Date().toISOString() } } }
+    assert.ok(skillsOf(warm).some((skill) => skill.name === '阴蒂绝顶'))
+    assert.ok(said(warm).includes('你身上现在会：'), said(warm))
+    assert.ok(!skillsOf({ ...base, parts: { clit: { v: 44, at: new Date().toISOString() } } }).length)
+    // Same number, twenty days later: the skill is gone, because the body followed the number.
+    const stale = { ...base, parts: { clit: { v: 90, at: at(20) } } }
+    assert.ok(!skillsOf(stale).some((skill) => skill.name === '阴蒂绝顶'))
+    const m = { ...base, acts: { submissive: { v: 60, at: new Date().toISOString() } } }
+    assert.ok(skillsOf(m).some((skill) => skill.name === '抖M'))
   })
   check('saving settings never wipes the numbers', () => {
     const dir = mkdtempSync(join(out, 'data-'))

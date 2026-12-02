@@ -146,6 +146,35 @@ export function observe(value: Intimacy, said: string, now = Date.now()): Intima
   return { ...value, parts, acts }
 }
 
+/**
+ * What a high number turns into: not a label on a bar but something her body does now. Thresholds are the same ladder
+ * (45 熟, 70 瘾); a skill goes away again when the number fades below its line, so nothing is permanent.
+ */
+export const SKILLS = [
+  { kind: 'parts', key: 'clit', at: 45, name: '阴蒂绝顶', note: '只碰这里就能到' },
+  { kind: 'parts', key: 'clit', at: 70, name: '碰不得', note: '一碰就软下去' },
+  { kind: 'parts', key: 'hole', at: 45, name: '爱液', note: '还没开始就湿了' },
+  { kind: 'parts', key: 'hole', at: 70, name: '潮吹', note: '会失控地喷出来' },
+  { kind: 'parts', key: 'anus', at: 50, name: '肛绝顶', note: '后面也能到' },
+  { kind: 'parts', key: 'nipple', at: 45, name: '乳首绝顶', note: '只靠胸口就能到' },
+  { kind: 'parts', key: 'nipple', at: 70, name: '一碰就湿', note: '摸到胸口就软' },
+  { kind: 'parts', key: 'mouth', at: 50, name: '喉咙听话', note: '深喉不再费劲' },
+  { kind: 'parts', key: 'mouth', at: 75, name: '先舔再吃', note: '会自己先贴着亲一会儿' },
+  { kind: 'parts', key: 'other', at: 50, name: '全身敏感', note: '碰到哪儿都有反应' },
+  { kind: 'parts', key: 'other', at: 75, name: '出汗', note: '一动就一层汗' },
+  { kind: 'acts', key: 'submissive', at: 60, name: '抖M', note: '被命令的时候会软' },
+] as const
+
+/** What her body can do now, newest rung first. */
+export function skillsOf(value: Intimacy, now = Date.now()) {
+  return SKILLS.filter((skill) => {
+    const reading = skill.kind === 'parts'
+      ? value.parts[skill.key as PartKey]
+      : value.acts[skill.key as ActKey]
+    return current(reading, now) >= skill.at
+  }).sort((a, b) => b.at - a.at)
+}
+
 /** What makes each number move. Words he would actually use, not the label on the tab. */
 const HINTS: Record<string, string[]> = {
   mouth: ['嘴', '吻', '舌', '亲'],
@@ -276,6 +305,7 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
   const anchor = peak(PARTS.filter((part) => part.kind === 'anchor'), value.parts)[0]
   const support = peak(PARTS, value.parts).find((entry) => entry.item !== anchor?.item)
   const act = peak(ACTS.filter((item) => item.kind === 'act'), value.acts)[0]
+  const skills = skillsOf(value, now)
   const force = FORCES.find((item) => item.key === value.force)
   const tone = TONES.find((item) => item.key === value.tone)
   const where = (key: string, name: string) => (key === 'other' ? '别的地方' : name)
@@ -290,6 +320,7 @@ export function blockFor(value: Intimacy, place: { channel: string; recipient: s
     tone ? `，语气${tone.name}` : '',
     '。这是你自己的念头，不必等他先开口。',
     value.note ? `\n他写过一句：${value.note}` : '',
+    skills.length ? `\n你身上现在会：${skills.slice(0, 3).map((skill) => skill.note).join('；')}` : '',
     value.pacing ? `\n节奏：${value.pacing}` : '',
     value.aftercare ? `\n结束以后：${value.aftercare}` : '',
     value.soft.length ? `\n要慢一点、先问过：${value.soft.join('、')}` : '',

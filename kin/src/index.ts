@@ -30,7 +30,7 @@ import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
 import { SearchIndex } from './search/index.js'
 import { backfill } from './search/backfill.js'
-import { ACTS, blockFor, FORCES, loadIntimacy, PARTS, saveIntimacy, observe as noteIntimacy, TONES, values as intimacyValues, write as writeIntimacy, type Intimacy } from './intimacy.js'
+import { ACTS, blockFor, FORCES, loadIntimacy, PARTS, saveIntimacy, observe as noteIntimacy, skillsOf, TONES, values as intimacyValues, write as writeIntimacy, type Intimacy } from './intimacy.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -637,7 +637,7 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/intimacy', {
     GET: async () => {
       const intimacy = loadIntimacy(config.dataDir)
-      return { intimacy, values: intimacyValues(intimacy), acts: ACTS, parts: PARTS, forces: FORCES, tones: TONES }
+      return { intimacy, values: intimacyValues(intimacy), skills: skillsOf(intimacy), acts: ACTS, parts: PARTS, forces: FORCES, tones: TONES }
     },
     POST: async (request) => {
       const next = await body<Intimacy>(request)
