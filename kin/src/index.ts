@@ -5,9 +5,9 @@ import type {} from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { extname, join, resolve, sep } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
 import { calendar } from './calendar.js'
@@ -219,21 +219,35 @@ export function apply(ctx: Context, config: Config) {
 
   const file = (name: string) => join(config.dataDir, name)
   // A state file that cannot be read is one lost file, not a page that will not open: keep the default and say so.
+  /**
+   * A file the way a power cut should find it: either the old one or the new one, never half of each. The rename is
+   * atomic, and both the file and its directory are flushed, so the name cannot survive without the bytes.
+   */
+  const atomicWrite = (target: string, text: string) => {
+    mkdirSync(dirname(target), { recursive: true })
+    const tmp = `${target}.tmp.${process.pid}`
+    const handle = openSync(tmp, 'w')
+    try { writeSync(handle, text); fsyncSync(handle) } finally { closeSync(handle) }
+    renameSync(tmp, target)
+    try {
+      const folder = openSync(dirname(target), 'r')
+      try { fsyncSync(folder) } finally { closeSync(folder) }
+    } catch { /* some filesystems refuse a directory handle; the rename is still atomic */ }
+  }
   const load = <T>(name: string, empty: T): T => {
     if (!existsSync(file(name))) return empty
     try {
       return JSON.parse(readFileSync(file(name), 'utf8')) as T
     } catch (error) {
-      try { ctx.logger('kin').warn('state file %s could not be read (%s); starting from the default', name, (error as Error).message) } catch { /* a logger without exporters must not stop the boot */ }
+      try {
+        ctx.logger('kin').warn('state file %s could not be read (%s); starting from the default', name, (error as Error).message)
+        // Keep what could not be read: it is the only copy of what she knew, and a fresh save must not write over it.
+        renameSync(file(name), `${file(name)}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`)
+      } catch { /* a logger without exporters, or a read-only folder, must not stop the boot */ }
       return empty
     }
   }
-  const save = (name: string, value: unknown) => {
-    const target = file(name)
-    const tmp = `${target}.tmp.${process.pid}`
-    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n')
-    renameSync(tmp, target)
-  }
+  const save = (name: string, value: unknown) => atomicWrite(file(name), JSON.stringify(value, null, 2) + '\n')
 
   if (!existsSync(file('persona.md'))) writeFileSync(file('persona.md'), DEFAULT_PERSONA)
   let persona = readFileSync(file('persona.md'), 'utf8')
@@ -668,7 +682,7 @@ export function apply(ctx: Context, config: Config) {
   // Persona edits apply from KIN's next reply: the prompt variable reads this value at render.
   const savePersona = async (text: string) => {
     persona = text.trim() + '\n'
-    writeFileSync(file('persona.md'), persona)
+    atomicWrite(file('persona.md'), persona)
     await syncPersona()
   }
   // Her name, kept beside the persona rather than inside it: renaming her rewrites one line of the

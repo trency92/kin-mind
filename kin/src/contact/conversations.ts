@@ -26,6 +26,7 @@ import type { Conversation, Host } from '../index.js'
 import { logFile } from '../log.js'
 import { PART_WORDS, type Deliveries, type Delivery } from './deliveries.js'
 import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
+import { noteDegradation } from '../health/degradations.js'
 import { Strangers } from './strangers.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
 
@@ -165,13 +166,24 @@ export class Conversations {
       this.save()
     }
     const arrived = Date.now()
+    let gaveUp = false
     const taken: Promise<void> = (this.arrivals.get(key) ?? Promise.resolve()).then(() => this.take(message, arrived))
       .then(() => true, (error: Error) => {
+        gaveUp = true
         this.host.log(`contact: an arrival on ${message.transport} was not taken in: ${error.message}`)
         return Date.now() - Date.parse(message.at) > KEEP_ARRIVAL_MS
       })
       .then((settled) => {
         if (settled) {
+          // A day of retries did not get this in: it leaves her inbox now, and the owner is told rather than left
+          // with a conversation that simply never happened.
+          if (gaveUp) {
+            try {
+              void noteDegradation(this.host.config.dataDir, 'inbox-dropped',
+                `${message.transport} · ${message.senderName ?? message.sender}：${(message.text ?? '').slice(0, 60)}`)
+            } catch { /* the record must not stop the drop */ }
+            this.host.log(`contact: gave up on an arrival after a day of retries: ${(message.text ?? '').slice(0, 80)}`)
+          }
           this.inbox.arriving = this.inbox.arriving.filter((kept) => !same(kept))
           this.save()
         } else if (!this.closed) {

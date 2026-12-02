@@ -68,8 +68,12 @@ const DEGRADED: Record<DegradationKind, { title: string; todo: string }> = {
     todo: '已经写进日志、没有影响服务；看 /var/log/kin.log 里 event=stray 的条目',
   },
   'channel-down': {
-    title: '有通道没起来',
-    todo: '看它自己的日志；另一条通道和对话不受影响',
+    title: '有通道没接上',
+    todo: '微信或飞书起不来时她照常在这里说话，但那边收不到。看日志里 wechat/feishu 的那一行。',
+  },
+  'inbox-dropped': {
+    title: '有消息她一直没读进来',
+    todo: '一条消息试了一天仍没能进她的心智，现在已从收件里退掉。原文还在日志里，能找到是谁、说了什么。',
   },
   'pressure-throttle': {
     title: '内存吃紧，后台已经降档',
