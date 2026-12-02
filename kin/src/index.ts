@@ -30,7 +30,7 @@ import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
 import { SearchIndex } from './search/index.js'
 import { backfill } from './search/backfill.js'
-import { ACTS, blockFor, FORCES, loadIntimacy, PARTS, saveIntimacy, TONES, type Intimacy } from './intimacy.js'
+import { ACTS, blockFor, FORCES, loadIntimacy, PARTS, saveIntimacy, observe as noteIntimacy, TONES, values as intimacyValues, write as writeIntimacy, type Intimacy } from './intimacy.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -48,6 +48,8 @@ export interface Kin {
   readonly search: SearchIndex
   /** What he is warmed to and what she will not cross, when this conversation may see it. */
   intimacy(channel: string, recipient: string): string | undefined
+  /** His words move the numbers: a place or an act he names rises, everything else keeps fading. */
+  observe(said: string): void
   /** The saved intimacy settings themselves, for her page. */
   intimacySettings(): Intimacy
   /** Her persona and who she knows, as her models read it. */
@@ -412,6 +414,14 @@ export function apply(ctx: Context, config: Config) {
     persona: knowing,
     nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
     intimacy: (channel, recipient) => blockFor(loadIntimacy(config.dataDir), { channel, recipient }),
+    observe(said) {
+      // A number that did not move must never cost a turn: any failure here leaves the file as it was.
+      try {
+        const before = loadIntimacy(config.dataDir)
+        const after = noteIntimacy(before, said)
+        if (JSON.stringify(after) !== JSON.stringify(before)) writeIntimacy(config.dataDir, after)
+      } catch { /* the numbers can be rebuilt from the conversation; the turn cannot */ }
+    },
     intimacySettings: () => loadIntimacy(config.dataDir),
     dimensions: () => dimensions,
     channelOf: (sessionId) => Object.values(sessions).find((entry) => entry.sessionId === sessionId)?.channel ?? 'app',
@@ -628,7 +638,10 @@ export function apply(ctx: Context, config: Config) {
   // Settings live on KIN's own page: who she is, which models she speaks with, which inner-life parts are on.
   // The owner's own words on intimacy: saved here, and shown only in the two private places he named.
   route('/api/kin/intimacy', {
-    GET: async () => ({ intimacy: loadIntimacy(config.dataDir), acts: ACTS, parts: PARTS, forces: FORCES, tones: TONES }),
+    GET: async () => {
+      const intimacy = loadIntimacy(config.dataDir)
+      return { intimacy, values: intimacyValues(intimacy), acts: ACTS, parts: PARTS, forces: FORCES, tones: TONES }
+    },
     POST: async (request) => {
       const next = await body<Intimacy>(request)
       const saved = saveIntimacy(config.dataDir, next ?? {})

@@ -239,14 +239,13 @@ export interface Settings {
 }
 export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission'
 
-/** The owner's own words on closeness, as src/intimacy.ts keeps them. */
+/** What he is warmed to and what she will not cross, as src/intimacy.ts keeps it. */
 export interface Intimacy {
-  enabled: boolean
   scopes: ('app' | 'wechat')[]
-  /** Which parts of her body, and how much (0–3); `note` is his own line about her. */
-  body: { parts: Record<string, number>; note: string }
-  /** Which acts, and how much (0–3). */
-  acts: Record<string, number>
+  /** His own line about her body, if he wrote one. */
+  note: string
+  parts: Record<string, { v: number; at: string }>
+  acts: Record<string, { v: number; at: string }>
   /** The night's force and tone, one each; empty means she reads it off his words. */
   force: string
   tone: string

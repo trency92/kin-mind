@@ -385,6 +385,11 @@ export function apply(ctx: Context) {
         try { kin.search.add(session.id, seq, at ?? '', event?.type === 'user/message' ? 'user' : 'assistant', found) }
         catch { /* the log still has it; the index can be rebuilt */ }
       }
+      if (event?.type === 'user/message' && event.data.source.kind === 'user' && !fromInternal) {
+        // His own words move the numbers: no switch and no levels, just a rise wherever he keeps going.
+        const said = typed(event.data)
+        if (said) kin.observe(said)
+      }
       try {
         if (event?.type === 'user/message' && event.data.source.kind === 'user' && !fromInternal) {
           const text = typed(event.data)

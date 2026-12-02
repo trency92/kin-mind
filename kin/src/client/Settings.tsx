@@ -542,10 +542,6 @@ function IntimacyCard({ value, onSaved }: { value: Intimacy; onSaved: () => void
       <h3 className="kin-card-title">她和你的距离</h3>
       <p className="kin-hint">只在你勾选的地方生效；群聊、帮手、陌生人的会话永远看不到。硬界限排在任何偏好前面。</p>
       <div className="kin-switch-row">
-        <div><p>开启</p><span className="kin-dim">关掉就完全回到平时的她</span></div>
-        {toggle(form.enabled, '开启亲密设置', () => put({ enabled: !form.enabled }))}
-      </div>
-      <div className="kin-switch-row">
         <div><p>桌面私聊</p><span className="kin-dim">只有你们两人的那一份</span></div>
         {toggle(form.scopes.includes('app'), '桌面私聊', () => scope('app', !form.scopes.includes('app')))}
       </div>
@@ -553,7 +549,7 @@ function IntimacyCard({ value, onSaved }: { value: Intimacy; onSaved: () => void
         <div><p>微信私聊</p><span className="kin-dim">只对私聊，群聊不算</span></div>
         {toggle(form.scopes.includes('wechat'), '微信私聊', () => scope('wechat', !form.scopes.includes('wechat')))}
       </div>
-      <p className="kin-hint">身体和性癖的具体指标在「此刻」那张表里改：两栏，每一句一个程度。这里只管开关、界限和节奏。</p>
+      <p className="kin-hint">身体和性癖在「此刻 · 看看每一样」里，是会自己涨落的数值：你常提的就高，久不提就淡。这里只管走到哪儿、界限和节奏。</p>
       <label className="kin-hint" htmlFor="kin-intimacy-soft">要慢一点、先问过的（用逗号分开，可留空）</label>
       <textarea id="kin-intimacy-soft" className="kin-persona" rows={2} value={soft} onChange={(event) => setSoft(event.target.value)} />
       <label className="kin-hint" htmlFor="kin-intimacy-hard">绝对不做的（无论他说什么）</label>

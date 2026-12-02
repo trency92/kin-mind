@@ -4,7 +4,7 @@
  * think again; what is left of today on her calendar; what is on her mind and what she wants.
  */
 import { useState } from 'react'
-import { activeWish, api, openConcern, useApi, type Beat, type Dimension, type Home, type Intimacy } from './api.js'
+import { activeWish, openConcern, useApi, type Beat, type Dimension, type Home } from './api.js'
 import { Today } from './Calendar.js'
 import { Contact } from './Contact.js'
 import { HealthNote } from './Health.js'
@@ -169,88 +169,37 @@ export function Now({ home, error, go, talk }: { home: Home | undefined; error?:
   )
 }
 
-/** One level per line: −1 禁止, 0 不要, 1 可以, 2 喜欢, 3 最想要. Plain words, because she reads them as a list. */
-const LEVELS = [
-  { value: -1, label: '禁止' },
-  { value: 0, label: '不要' },
-  { value: 1, label: '可以' },
-  { value: 2, label: '喜欢' },
-  { value: 3, label: '最想要' },
-]
-
 /**
- * 身体 and 性癖: the two categories he sets on 此刻, plus the night's force and tone. A tap saves one choice and lands
- * in intimacy.json, where the next private turn reads it as one scene; a group, a helper or a stranger never sees it.
+ * 身体 and 性癖 as numbers, the same gauges as the rest of her feelings: each place or act rises when he keeps coming
+ * back to it and fades when he does not. Nothing to set here, and no switch — the rung is worked out from the number.
  */
 function Closeness() {
-  const { data, reload } = useApi<{
-    intimacy: Intimacy; acts: { key: string; name: string }[]; parts: { key: string; name: string }[]
-    forces: { key: string; name: string }[]; tones: { key: string; name: string }[]
+  const { data } = useApi<{
+    intimacy: { note: string }
+    values: { parts: Record<string, number>; acts: Record<string, number> }
+    acts: { key: string; name: string }[]
+    parts: { key: string; name: string }[]
   }>('api/kin/intimacy', 30_000)
-  const [busy, setBusy] = useState('')
   if (!data) return null
-  const of = (kind: 'parts' | 'acts') => (kind === 'parts' ? data.intimacy.body.parts : data.intimacy.acts)
-  const put = (kind: 'parts' | 'acts', key: string, level: number) => {
-    const next = kind === 'parts'
-      ? { ...data.intimacy, body: { ...data.intimacy.body, parts: { ...data.intimacy.body.parts, [key]: level } } }
-      : { ...data.intimacy, acts: { ...data.intimacy.acts, [key]: level } }
-    setBusy(`${kind}:${key}`)
-    void api('api/kin/intimacy', next).then(() => reload(), () => undefined).finally(() => setBusy(''))
-  }
-  const choose = (field: 'force' | 'tone', key: string) => {
-    setBusy(field)
-    void api('api/kin/intimacy', { ...data.intimacy, [field]: data.intimacy[field] === key ? '' : key })
-      .then(() => reload(), () => undefined).finally(() => setBusy(''))
-  }
-  const rows = (kind: 'parts' | 'acts', items: { key: string; name: string }[]) => items.map((item) => {
-    const level = of(kind)[item.key] ?? 0
-    return (
-      <div key={item.key} className="kin-switch-row">
-        <div>
-          <p>
-            <span className="kin-gauge-num">{level === -1 ? '禁' : level}</span> {item.name}
-          </p>
-          <span className="kin-bar"><i style={{ width: `${Math.max(0, level) / 3 * 100}%` }} /></span>
-        </div>
-        <div className="kin-row-end">
-          {LEVELS.map(({ value, label }) => (
-            <button key={value} type="button" className="kin-btn" disabled={busy === `${kind}:${item.key}`}
-              data-primary={level === value ? '' : undefined}
-              onClick={() => put(kind, item.key, value)}>{label}</button>
-          ))}
-        </div>
+  const board = (title: string, items: { key: string; name: string }[], numbers: Record<string, number>, note?: string) => (
+    <section className="kin-card">
+      <h3 className="kin-card-title">{title}</h3>
+      {note ? <p className="kin-hint">{note}</p> : null}
+      <div className="kin-gauges" data-bare="">
+        {items.map((item) => (
+          <div key={item.key} className="kin-gauge" data-quiet={(numbers[item.key] ?? 0) < 20 ? '' : undefined}>
+            <span className="kin-gauge-top"><span className="kin-gauge-num">{numbers[item.key] ?? 0}</span></span>
+            <span className="kin-bar"><i style={{ width: `${numbers[item.key] ?? 0}%` }} /></span>
+            <span className="kin-gauge-name">{item.name}</span>
+          </div>
+        ))}
       </div>
-    )
-  })
-  const pick = (field: 'force' | 'tone', items: { key: string; name: string }[]) => (
-    <div className="kin-row-end">
-      {items.map((item) => (
-        <button key={item.key} type="button" className="kin-btn" disabled={busy === field}
-          data-primary={data.intimacy[field] === item.key ? '' : undefined}
-          onClick={() => choose(field, item.key)}>{item.name}</button>
-      ))}
-    </div>
+    </section>
   )
   return (
     <>
-      <section className="kin-card">
-        <h3 className="kin-card-title">身体 <span className="kin-dim">· 他常碰的地方</span></h3>
-        {data.intimacy.body.note ? <p className="kin-hint">{data.intimacy.body.note}</p> : null}
-        {rows('parts', data.parts)}
-      </section>
-      <section className="kin-card">
-        <h3 className="kin-card-title">性癖 <span className="kin-dim">· 他想要的</span></h3>
-        {rows('acts', data.acts)}
-        <div className="kin-switch-row">
-          <div><p>力度</p><span className="kin-dim">这一轮多狠</span></div>
-          {pick('force', data.forces)}
-        </div>
-        <div className="kin-switch-row">
-          <div><p>语气</p><span className="kin-dim">她说话的样子</span></div>
-          {pick('tone', data.tones)}
-        </div>
-        {!data.intimacy.enabled ? <p className="kin-hint">还没开启：这些只在打开以后、且只在那两处私聊里被她读到。</p> : null}
-      </section>
+      {board('身体', data.parts, data.values.parts, data.intimacy.note)}
+      {board('性癖', data.acts, data.values.acts)}
     </>
   )
 }
