@@ -1,4 +1,8 @@
-## 2026-12-02 — QQ, the official bot channel, where her voice is a voice bubble
+## 2026-12-03 — 20-second inbound message burst merge window
+
+- **Restore 20-second quiet window for merging consecutive direct-chat bubbles** (`kin/src/contact/conversations.ts`):
+  - Raise `BURST_MS` from `3_000` to `20_000` so rapid back-to-back WeChat/Feishu messages within 20 seconds combine into a single turn instead of triggering fragmented replies (group `@`-mentions keep `MENTION_MS = 1_000`).
+
 
 - `src/channels/qq.ts`: the official bot API — `AppID`/`AppSecret` for a two-hour token, the WebSocket gateway with heartbeat and resume, inbound `C2C_MESSAGE_CREATE` (text, images, files, and voice: QQ hands over a WAV and its own transcript), and outbound messages. What she says answers the message that came in for as long as the platform allows (60 minutes, four replies); outside that window it goes as an active message, which the person can switch off in QQ.
 - Her voice goes up as the platform's own 语音 (`file_type` 3) and out as rich media (`msg_type` 7): the client draws a voice bubble, not a file. Five megabytes go inline; a bigger file is refused with its size rather than silently dropped.
@@ -125,122 +129,11 @@
 
 ## 2026-11-20 — Fast read projections, background task handoff, idle compaction, DeepSeek voice, and desktop UI upgrade
 
-- Add lightweight `settings` and `page` `read` projections in `core/src/kin_mind/host.py`, LRU caching (`maxsize=2048`) around `jieba` search tokenization in `eventmem.core.db`, and dual resident Core IPC pipes (`mainPipe` + `fastPipe`, 45 s default deadline, `gateInit` startup synchronization, and pre-worker dimension loading in `kin/src/mind.ts`, `kin/src/heartbeat.ts`, `kin/src/index.ts`, and `kin/src/steward/work.ts`).
-- Cache DSH `modelCatalog()` with a 5-minute stale-while-revalidate window and startup warm-up, cache gathered calendar snapshots briefly, decouple desktop session creation into `GET/POST /api/kin/chat`, add client SWR caching (`useApi`) with shimmer skeletons, and replace SVG `feTurbulence` atmosphere filters with GPU-composited radial gradients.
-- Offload non-folder multi-step research, web, and synthesis work from foreground `kin/chat` turns to isolated background `kin/task` runs via `kin_background` (`kin/src/steward/work.ts` + `steward/preset.ts`), concluding the foreground turn immediately when visible reply bubbles accompany a background/delegated handoff and delivering completion follow-ups automatically; lower channel burst coalescing wait (`BURST_MS`) to 3 s.
-- Preserve the 648,000-token active input budget while adding automatic idle background compaction on `kin/task` after 1 hour of session inactivity above 256,000 tokens (`kin/src/compaction.ts`, `model-budget.ts`, `cordis.patch.yml`); fix canonical `CHAT_TOOLS` ordering in `core/src/kin_mind/chat_tools.py` and deduplicate unchanged per-session `here`/`elsewhere`/standing/mood snapshots in `kin/src/preset.ts` and `kin/src/render.ts`.
-- Tighten `core/src/kin_mind/appraisal.py` so background reviews evaluate new partner evidence rather than self-auditing Kin's already-sent replies/deliveries for missing citations or generating unsolicited retraction desires/concerns.
-- Integrate DeepSeek Cloud TTS (`/v1/tools/tts`) and ASR (`/v1/tools/asr`) in `kin/src/channels/voice.ts` and `kin/src/channels/index.ts` (with `ffmpeg` transcoding and `POST /api/kin/speak`), plus channel voice selection/preview and hands-free bidirectional voice companion mode in Chat.
-- Upgrade the desktop UI and companion views: Markdown `<RichText />` bubbles, custom sakura `<VoiceBubble />` audio player, collapsible tool-step cards, hover timestamps, scroll-to-bottom pill, interactive mood gauges with baseline deltas and `"和她说说"` prompts, active vs collapsible easing concerns, 4-tab segmented Settings with `"她眼中的自己"` (`GET /api/kin/traits`, `POST /api/kin/traits/revoke`), `"她的手作匣"` (`GET /api/kin/creations`, `/api/kin/creations/file`), unlocked letter re-reading (`POST /api/kin/letters/read`), and cross-channel `GET /api/kin/elsewhere` recaps.
-- Add periodic and manual self-portrait trait consolidation (`traits-consolidate` in `core/src/kin_mind/traits.py` and `host.py` with owner-instruction protection, erasure-lineage union, `POST /api/kin/traits/consolidate`, and collapsible `"她眼中的自己"` UI in `kin/src/client/Settings.tsx`), trigger immediate proactive contact delivery right after Wander/review integration (`kin/src/heartbeat.ts`), add `"和她聊聊"` Wander buttons (`kin/src/client/World.tsx`), sync `kin/package-lock.json`, and update `README.md` / `kin/README.md`.
-- Upgrade recall to a two-stage local hybrid pipeline: add batched query-instructed embedding (`batch_size=16`, `QUERY_INSTRUCTION`) plus local `Qwen/Qwen3-Reranker-0.6B` cross-encoder reranking (`POST /v1/rerank`) in `eventmem.core.local_embedding`, wire `light`-mode vector+FTS5 hybrid search and Stage-2 precision gating (`recall_reranker`, `recall_admission` / `"记忆精准把关"` UI switch) into `core/src/kin_mind/recall_admission.py` and `context.py` while keeping standing affect/traits ahead of recalled items, stabilize per-item `concern`/`desire`/`self-traits` revisions and de-crowd unpinned `ContinuityManifest`/`activities` entries, add phatic-turn recall skip + 2-turn follow-up query expansion + bounded chat/proactive budgets (`1800`/`2200`) in `kin/src/preset.ts` and `contact/draft.ts`, and auto-build LanceDB `IVF_HNSW_SQ` indexes in `eventmem.core.vectors.optimize_all`.
+- Add lightweight `settings` and `page` `read` projections in `core/src/kin_mind/host.py`, LRU caching (`maxsize=2048`) around `jieba` search tokenization in `eventmem.core.db`, and dual resident Core IPC pipes (`mainPipe` + `fastPipe`, 45 s default deadl
 
-## 2026-11-20 — Adapt `dsh-kin` to DeepSeek Harness `0.2.2-rc.5`
+... [OUTPUT TRUNCATED - 18,660 chars omitted out of 68,587 total] ...
 
-- Bump `@deepseek-ai/dsh*` peer/dev dependencies and baseline docs from `0.2.2-rc.1` to `0.2.2-rc.5`, and add `@deepseek-ai/dsh-agent-team`, `@deepseek-ai/dsh-session-projection`, and `@deepseek-ai/dsh-subagent` declarations.
-- Replace legacy `LlmError` three-argument calls with `LlmError.fromFailure` in `kin/src/compaction.ts`, `kin/src/models.ts`, and `kin/src/reply-output.ts`.
-- Update `kin/src/steward/helpers.ts` to pass flattened `SubagentActivationSpec` options to `ctx.subagents.startActivation`.
-- Migrate `kin/src/steward/work.ts` and `kin/cordis.patch.yml` from `@deepseek-ai/dsh-experimental-agent-team` / `-tool-agent-team` to graduated `@deepseek-ai/dsh-agent-team` / `@deepseek-ai/dsh-tool-agent-team`, enabling teams explicitly with `setEnabled(agent, true)` and reading team rosters from the Lead session's `subagentCatalog` projection.
-- Update the scripted E2E mock helpers in `kin/dev/scenario-contact.mjs` and `kin/dev/scenario-memory.mjs` to skip `<system-reminder>` runtime-context messages introduced in `0.2.2-rc.5`.
-
-## 2026-11-19 — Soften self-auditing prompts, surface owner intimacy style and relax outreach cooldowns
-
-- Soften background appraisal, trait, private-note, diary, dream and creation review prompts in Core so empathetic associations and playful reflections are no longer self-interrogated as factual fabrications unless an explicit factual correction arrives; prevent defensive self-censorship lessons from being saved as recurring traits.
-- Surface explicit `affectionate-direct` `interaction_style` guidance and bolder intimacy wording exclusively in `小光` private `moment.current()` and `contact/draft.ts` owner-private prompts while keeping all non-owner and group contexts free of intimacy cues.
-- Decouple the proactive `minGapMinutes` cooldown from ordinary chat replies (keeping a capped 5-minute buffer after normal replies while retaining the full gap between outreach sends), widen `People.tsx` outreach presets (`maxPerDay` up to 20, `minGapMinutes` from 15m), relax `private_note` wording, and remove the offline restriction from autonomous `create` briefs.
-
-## 2026-11-19 — Require workspace files for creation steps and report empty artifacts clearly
-
-- Clarify in `PlanStep`, play guidance and the creator brief/schema that `create` steps always write at least one non-empty file inside their isolated workspace, even for plain-text sketches or notes.
-- Report `empty-artifacts` instead of a generic `invalid-result-shape` when a completed creator run returns an empty `artifacts` list.
-
-## 2026-11-18 — Audit fixes across memory, channels, health and prompt tone
-
-- Chunk SQLite `IN` queries in `reinforcement.strengths()` so daily temperature runs scale past 32,766 records; surface `last_temperature_run` and unrecovered background job failures in lifecycle health checks.
-- Verify speaker identity in `owner_statement()`, propagate source metadata across trait citations, strip adult-intimacy fields outside `owner_private()` in `read_affective_state`, scope `choose_reply` / `defer` to the active companion, and keep uncoded `Missing` targets visible to repair turns while dropping classified block items.
-- Link memory corrections for forward deletion cascade, reject tombstoned inputs and hide internal provenance in private notes, normalize `owner` / `person:person_a` in `ShareLedger` coverage, scope reservation cancellation by recipient, re-arm updated `needs-review` action events, and lock `prompts.json` writes.
-- Make plugin JSON state writes atomic, apply `modelOutput` filtering and chunk-idle deadlines on native streams, retain completed foreign tool exchanges across reasoning blocks, bound small-window compaction reserves, reject malformed non-empty tool JSON, dedupe same-day proactive openings across all accepted deliveries, preserve `unknown` delivery state on pre-send retry errors, isolate helper steward sessions and block `dataDir` overlap in `delegate()`, and restore failed chat drafts in the desktop UI.
-- Naturalize internal Chinese system/section prompts and tool descriptions (`小光` / `Kin`) while preserving existing behavioral contracts and owner-authored persona files.
-
-## 2026-11-18 — Continue a conversation across channels and report attachment delivery accurately
-
-- Bring the same person's other-channel public dialogue, dated proactive receipts and their source references into a chat turn. Proactive drafts read the recipient’s recent dialogue across channels and skip an already accepted opening on a new draft before the next reply that day.
-- Carry file paths and delivery results into conversation lookup, including native tool attachments. A file can be sent to a bound contact and channel. Detect extensionless image files from their bytes.
-- Return attachment refusals as tool errors and identify the failed attachment in the owner notice. On macOS, a specific WeChat CDN interruption can fall back to a labeled JPEG preview. Explicit original requests retain their original bytes.
-
-## 2026-11-16 — Summarize saved experiences without mandatory evidence
-
-- When usable record links are absent, keep the saved event description or title as its digest instead of failing or excluding the event. No evidence IDs are invented and ordinary sourced summaries are unchanged.
-- Recover the seven historical digest failures from their existing event content.
-
-## 2026-11-12 — Give short chat requests a full minute to start
-
-- Increase chat routes with a fallback from 30 to 60 seconds for their first real token. Thinking still counts as progress; empty stream headers do not. Keep the task/single-route timeout, configured 300-second long-input patience, cancellation and fallback order unchanged.
-- Cover the 59,999/60,000 ms boundary, reasoning progress, explicit errors and fallback using the actual KIN adapter with a controlled clock.
-- Isolate the heartbeat appraisal fixture from concurrent backfill consuming the same sources first; retain the mood-change and committed-appraisal assertions without changing runtime scheduling.
-
-## 2026-11-12 — Separate private mood notes from public replies
-
-- Restore the explicit conversation envelope: `private_note`, `action`, and object-valued `bubbles`. Every public reply requires a first-person mood note; only validated bubble text reaches public streaming, history and channels.
-- Buffer the complete model step through successful termination and confirmed private-note persistence. Reject malformed, partial or failed responses before releasing text or tools. Preserve native reasoning and tool replay separately; keep pure tool turns and parallel/multi-step tools intact.
-- Feed a safe validation error back to the same route once before fallback, without exposing rejected text or replaying completed tools. Storage failures and cancellation do not regenerate output. Use stable note identities for idempotent persistence.
-- Append each saved mood note to the next model step once as private role context, retaining original text and native conversation prefixes. Durable note ids prevent duplicate injection after restart or compaction, and source deletion removes the derived context.
-- Validate all Core bridge tool arguments against their declared JSON Schema before dispatch, including mixed unions and nested constraints, without coercion or changing open-object contracts. Existing native tool result/error and media handling remain in place.
-- This is a local validation boundary. The current DSH adapter does not enable server-side JSON-schema generation. Historical data and persona are not rewritten.
-- Wait for the host outing page to publish completion in the steward integration check; Core committing a result does not imply the asynchronous host has finished. Preserve the business assertions and cover the race with an optional delayed result fixture.
-- Stabilize the heartbeat integration fixture by freezing background review during foreground setup, then thawing through the real API and waiting for a committed interaction appraisal. Keep the mood-decrease assertion and expose transaction diagnostics; cover slow completion with optional synthetic model latency.
-
-## 2026-11-11 — Native relay migration and long-input patience
-
-- Use the replacement relay's supported protocols: native Anthropic Messages for Claude and Chat Completions for Gemini. Preserve completed prior-protocol history and native tool replay; no local proxy or fabricated signatures are required.
-- Allow a configured route to wait up to five minutes for its first token when the complete request estimate reaches 128,000 tokens. Short requests retain their existing deadlines; cancellation and failure recovery remain unchanged. Persist and display the route setting.
-- Keep the 648,000-token KIN input budget and 583,200-token compaction threshold. Retire the former relay's tool-input restriction only on the replacement route after independent long-input/tool-result checks.
-
-## 2026-11-11 — Complete request budgets and safe error recovery
-
-- Set KIN's input budget to 648,000 tokens with a 90% preflight threshold, separately reserving actual output capacity. Count complete requests with a bounded BPE estimate, including tool schemas, results and expanded files; preserve per-route output reservations.
-- Preserve the current turn verbatim during overflow compaction. Never compact or regenerate after visible output or a completed tool call, including delivery receipts still in flight. Keep terminal failures visible.
-- Require useful text and a successful terminal event for model connectivity checks. Normalize nullable Gemini unions without dropping valid alternatives.
-- Support explicitly configured relay limits for tool-bearing input. Skip incompatible long requests before generation and show the limitation in settings; other routes retain their own capacities.
-- Added regressions through the real agent/compaction loop, persisted channel receipts, settings and provider wire adapters. The previously reported Gemini schema rejection was not reproduced by current live probes; both original and normalized schemas completed the tool call.
-
-## 2026-11-11 — Model replay and background health recovery
-
-- Chat fallback waits 30 seconds for the first real token, including reasoning and hidden relay reasoning; empty stream headers do not count. Explicit errors remain distinguishable from a first-token timeout.
-- Claude requests project full dialogue and tool results without incompatible Responses replay state, including state returned by the same Claude relay. Stored history and native replay for other routes remain intact.
-- Resident Core requests receive an execution deadline only when dispatched, avoiding queue-induced timeout cascades; uncertain or interrupted writes are never replayed automatically.
-- Successful idle polls clear stale background failure streaks, while per-contact review outcomes reach heartbeat health instead of being discarded.
-
-# Changelog
-
-
-## 2026-11-11
-
-- A shared timed concern now wakes one durable appraisal across recipient checks instead of creating a separate event per recipient.
-- Appraisals validate operational state at commit and rebuild their judgment after shared wishes or concerns change. Direct subjective feelings remain freely editable.
-- KIN compaction uses an isolated cumulative-summary task, with no executable conversation or tools, and rejects conversational, incomplete, empty or truncated output before replacing context.
-- Added regression coverage for cross-recipient timer identity, concurrent stale proposals, retry behavior, checkpoint validation and retained history.
-
-## 2026-11-10 — Repair contact limits, diary browsing and model fallback
-
-- Show the actual daily contact cap and per-recipient host availability in reviews and linked plan execution. Pre-draft holds persist as host facts, not fabricated delivery attempts or Kin decisions; clearing a hold leaves her plan intact.
-- Distinguish diary loading, errors and an empty diary, report the full count, and load older pages with retry and duplicate-click protection. Keep technical outing reports and file locations behind an expandable detail view.
-- Adapt nullable Gemini relay schemas and pair Claude relay tool-call/result IDs at the request boundary. Preserve native replay metadata; completed foreign tool-only exchanges remain explicit historical records when DeepSeek thinking cannot replay them directly. Do not fabricate thinking, change effort, or edit durable history.
-- Verification: Core coverage 1418 passed / 1 skipped; 10 Node checks; 124 integration checks across ten suites; rendered browser regressions, type checking, build and targeted scripts passed. Synthetic real-provider tool round trips passed for Gemini, Claude and DeepSeek. No test messages were sent to real contacts.
-
-## 2026-11-10 — Validate and release the reviewed runtime
-
-- Keep the channel integration checks aligned with per-conversation ordering while retaining exact message counts, uniqueness and attachment checks. Supply the optional service lookup in the review-health host fixture.
-- Release validation: Core 1415 passed / 1 skipped, 10 Node checks, 113 integration checks across nine suites, 11 targeted checks, type checking and build passed. Four Core checks blocked by the local sandbox passed when rerun with loopback access; two integration fixtures were corrected and their suites rerun.
-- An isolated snapshot of the running installation's actual memory, persona and model configuration passed native recall/chat checks and structured tool calls through all four configured model routes. Private data and credentials remain outside version control. No test messages were sent to contacts.
-- Preserve the installation's existing provider definitions and runtime data; clean-export placeholder endpoints are not deployment configuration. A 32K context with 16K output and 16K compaction headroom still needs a smaller output reservation or a different chat model.
-
-## 2026-11-10 — Fixes from an independent review
-
-- A helper's approval answered in chat is the one the owner was told about, by its number: one already decided or stopped is never answered as another.
-- A platform arrival is kept as it came until her mind has taken it in, and tried again each minute for a day: a failed intake no longer loses a message the platform will not send twice.
-- Paragraphs sent as she wrote: a message written again takes back whatever of the old attempt had not gone, so nothing of it follows the final reply; only words a platform accepted are told to her as said; after a restart, a half that went out is told to her once.
-- Taking back a wait someone asked for releases the relays held for it at the next minute: the wait is read when a relay might go, not stored on it.
+it at the next minute: the wait is read when a relay might go, not stored on it.
 - A held reply goes back to its conversation before its wish is settled, and stays held while the conversation cannot be reached.
 - Messages held to be answered with the next one are kept per conversation.
 - A resident Core process that exits answers only the requests asked of it; a timed-out request restarts only the process it was asked of.
