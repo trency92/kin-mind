@@ -19,6 +19,7 @@ export const Moon = (p: P) => <Icon {...p}><path d="M19.5 14.6A7.8 7.8 0 1 1 9.4
 export const Mail = (p: P) => <Icon {...p}><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" /><path d="M4.5 7l7.5 5.5L19.5 7" /></Icon>
 export const Sliders = (p: P) => <Icon {...p}><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></Icon>
 export const Back = (p: P) => <Icon {...p}><path d="M14.5 5.5L8 12l6.5 6.5" /></Icon>
+export const Check = (p: P) => <Icon {...p}><path d="M5.5 12.5l4.2 4.2L18.5 7.8" /></Icon>
 export const Close = (p: P) => <Icon {...p}><path d="M7 7l10 10M17 7L7 17" /></Icon>
 export const Search = (p: P) => <Icon {...p}><circle cx="11" cy="11" r="6.5" /><path d="M20 20l-4.2-4.2" /></Icon>
 export const Helper = (p: P) => <Icon {...p}><circle cx="9" cy="8.5" r="3" /><path d="M3.5 19a5.5 5.5 0 0 1 11 0" /><path d="M15.5 5.6a3 3 0 0 1 0 5.8M20.5 19a5.5 5.5 0 0 0-3.6-5.2" /></Icon>
@@ -35,6 +36,7 @@ export const ChevronDown = (p: P) => <Icon {...p}><path d="M6.5 9.5L12 15l5.5-5.
 export const ArrowDown = (p: P) => <Icon {...p}><path d="M12 5.5v13M6.5 13.5L12 19l5.5-5.5" /></Icon>
 export const Bell = (p: P) => <Icon {...p}><path d="M6.5 15.5V11a5.5 5.5 0 0 1 11 0v4.5l1.5 2H5l1.5-2zM10 19.5a2 2 0 0 0 4 0" /></Icon>
 export const Craft = (p: P) => <Icon {...p}><path d="M12 3.5l2.2 5 5.3.6-4 3.6 1.1 5.3-4.6-2.8-4.6 2.8 1.1-5.3-4-3.6 5.3-.6z" /></Icon>
+export const Copy = (p: P) => <Icon {...p}><rect x="9" y="9" width="11" height="11" rx="2.2" /><path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" /></Icon>
 export const Grip = (p: P) => (
   <Icon {...p} filled>
     {[8, 12, 16].flatMap((y) => [9, 15].map((x) => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.3" />))}

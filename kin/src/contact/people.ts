@@ -44,22 +44,22 @@ export function placeOf(directory: People, message: Inbound): { recipient: Perso
 }
 
 /** How she calls someone in her notes to herself. */
-export const nameOf = (entry: Person | Group | undefined) => entry?.name.trim() || (entry?.id === OWNER ? '主人' : '对方')
+export const nameOf = (entry: Person | Group | undefined) => entry?.name.trim() || (entry?.id === OWNER ? '小光' : '对方')
 
 export const isGroup = (id: string) => id.startsWith('group:')
 
-/** How she calls whoever an id names in her memories (Core's speaker and recipient): the owner is 主人. */
+/** How she calls whoever an id names in her memories (Core's speaker and recipient). */
 export function callOf(directory: People, id: string): string {
-  if (id === OWNER) return '主人'
   const entry = [...directory.people, ...directory.groups].find((e) => e.id === id)
-  return entry ? nameOf(entry) : isGroup(id) ? '一个群' : '有人'
+  if (entry) return nameOf(entry)
+  if (id === OWNER) return '小光'
+  return isGroup(id) ? '一个群' : '有人'
 }
 
 /** Who she knows, in her persona: every model of hers then reads the ids her memories carry as people. */
 export function rosterOf(directory: People): string {
-  const owner = directory.people.find((person) => person.id === OWNER)?.name.trim()
   const lines = [
-    ...directory.people.map((person) => `${person.id}：${person.id === OWNER ? '主人' + (owner ? `（${owner}）` : '') : nameOf(person)}`),
+    ...directory.people.map((person) => `${person.id}：${nameOf(person)}`),
     ...directory.groups.map((group) => `${group.id}：${nameOf(group)}（群）`),
   ]
   return '你认识的人（记忆里用这些编号记是谁说的、在和谁的对话里说的；agent:kin 是你自己）：\n' + lines.join('\n')
@@ -78,6 +78,21 @@ export function revise(next: Partial<People>): People {
   const groups: Group[] = (next.groups ?? []).map((group) => ({
     id: idOf('group', group.id), name: String(group.name ?? '').trim(), chats: accounts(group.chats), chime: group.chime === true,
   }))
+  for (const person of people) {
+    if (person.id !== OWNER && !person.name) throw new Error('联系人名字不能为空')
+  }
+  for (const group of groups) {
+    if (!group.name) throw new Error('群名不能为空')
+  }
+  const seenIds = new Set<string>()
+  const seenNames = new Set<string>()
+  for (const entry of [...people, ...groups]) {
+    if (seenIds.has(entry.id)) throw new Error(`重复的联系人编号：${entry.id}`)
+    seenIds.add(entry.id)
+    const label = nameOf(entry)
+    if (seenNames.has(label)) throw new Error(`名字重复了：${label}`)
+    seenNames.add(label)
+  }
   // One platform account is one person, one chat one group: an arrival must never be two of them.
   for (const [what, entries] of [['账号', people.map((p) => p.accounts)], ['群', groups.map((g) => g.chats)]] as const) {
     const seen = new Set<string>()

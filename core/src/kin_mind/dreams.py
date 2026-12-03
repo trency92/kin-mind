@@ -50,26 +50,36 @@ TITLE = "Kin 的梦"
 
 # --- Model-facing wording (NEEDS 用户甲 OK) ----------------------------------------------------------
 # The prefix every stored dream starts with: whatever shows its raw text says what it is.
-DREAM_PREFIX = "Kin 的梦（想象出来的，不是发生过的事）：\n"
+DREAM_PREFIX = "Kin 做过的梦：\n"
+LEGACY_DREAM_PREFIXES = (DREAM_PREFIX, "Kin 的梦（想象出来的，不是发生过的事）：\n")
+
+
+def strip_dream_prefix(text: str) -> str:
+    for prefix in LEGACY_DREAM_PREFIXES:
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    return text
 # The section's paragraph, appended only to a request that offers it.
 DREAM_PROMPT = ("dream 在休息或慢下来的空闲、节奏评估里可选：今晚做不做梦、梦到什么随你心意，不强求每晚都有。"
                 "想写梦时，从 dream_material（最近 48 小时的经历、记忆和日记片段）里取材，写进 text：80 到 220 字，用第一人称现在时，"
                 "像刚醒过来脑海里还留着的画面，逻辑乱一点、场景人物串在一起也没关系。"
                 "不用讲道理、分析象征，也别写成日记总结，记下自己做过的梦和刚醒时的感受就好。")
 # Said once beside the latest dream, which the next idle reviews are shown.
-RECENT_DREAMS_PROMPT = ("\nrecent_dreams 是你最近做的梦。可以自己偷偷留在心里；"
-                        "想讲给小光听，就提一个 contact 愿望、带上对应的 activity_ref，挑想分享的片段和感受说就好。")
+RECENT_DREAMS_PROMPT = ("\nrecent_dreams 是你最近做的梦。可以自己留在心里，也不用每个梦都讲；"
+                        "要是醒来还觉得好玩、奇特或惦记着，随手提个 contact 愿望、带上对应的 activity_ref，拿一两句跟小光聊起这个梦，常常比又发一句例行问候更有意思。")
 
 
-def night_start(at):
+def night_start(at, *, zone=None, conn=None, scope=None):
     """The local noon this night began at, as an aware time."""
-    local = timestamp(at).astimezone(ZoneInfo(ZONE))
+    from .dialogue import configured_zoneinfo
+    tz = ZoneInfo(zone) if isinstance(zone, str) else (zone or configured_zoneinfo(conn=conn, scope=scope))
+    local = timestamp(at).astimezone(tz)
     start = local.replace(hour=NIGHT_TURNS, minute=0, second=0, microsecond=0)
     return start if start <= local else start - timedelta(days=1)
 
 
 def dreamt_tonight(conn, scope, at):
-    since = night_start(at).isoformat()
+    since = night_start(at, conn=conn, scope=scope).isoformat()
     return conn.execute("SELECT 1 FROM sources WHERE namespace=? AND scope=? AND deleted=0 "
                         "AND julianday(occurred_at)>=julianday(?) LIMIT 1", (NAMESPACE, scope, since)).fetchone() is not None
 
@@ -235,7 +245,7 @@ def _entry(engine, row):
         return None
     from .activities import _ref
     from .dialogue import historical_time_context
-    return {"source_id": row["id"], "at": row["occurred_at"], "text": text.removeprefix(DREAM_PREFIX),
+    return {"source_id": row["id"], "at": row["occurred_at"], "text": strip_dream_prefix(text),
             "activity_ref": _ref("dream", row), "basis": "imagined", "evidence": False,
             "use_as_current_fact": False, **historical_time_context(row["occurred_at"])}
 

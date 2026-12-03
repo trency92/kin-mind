@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import threading
+import weakref
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -32,14 +34,34 @@ CHAT_TOOLS = (
     # Keeping memory right: marking what to keep, what not to bring up again, a memory set right where it is
     # kept (`correct_memory`, which her page's 记错了 uses too), and the graph's own merges and splits.
     "mark_memorable", "set_memory_quiet", "correct_memory", "revise_graph",
-    # Her inner world: notes to herself, dreams, diary and sealed letters.
-    "read_private_notes", "read_dreams", "read_diary", "read_letters",
+    # Her inner world: notes to herself, dreams, diary, sealed letters, and owner-private intimacy reports.
+    "read_private_notes", "read_dreams", "read_diary", "read_letters", "report_private_moment",
 )
 
 
+_SERVERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_SERVER_LOCK = threading.Lock()
+
+
 def _server(engine):
-    from eventmem.core.mcp import create_mcp
-    return create_mcp(engine)
+    """Cache the FastMCP server per Engine instance instead of rebuilding on every chat tool call."""
+    with _SERVER_LOCK:
+        try:
+            cached = _SERVERS.get(engine)
+        except TypeError:
+            cached = getattr(engine, "_chat_mcp_server", None)
+        if cached is not None:
+            return cached
+        from eventmem.core.mcp import create_mcp
+        server = create_mcp(engine)
+        try:
+            _SERVERS[engine] = server
+        except TypeError:
+            try:
+                setattr(engine, "_chat_mcp_server", server)
+            except Exception:  # noqa: BLE001 - uncacheable synthetic stub
+                pass
+        return server
 
 
 def _unscoped(schema):
@@ -54,11 +76,30 @@ def _unscoped(schema):
     return schema
 
 
-def tools(engine):
+BEHAVIOR_CHAIN_TOOLS = frozenset({
+    "read_self_knowledge", "record_self_claim", "predict_self_behavior", "assess_self_prediction",
+})
+
+
+def _behavior_chain_disabled(engine, scope) -> bool:
+    if scope is None or not hasattr(getattr(engine, "db", None), "connect"):
+        return False
+    try:
+        from eventmem.core.models import Scope
+        key = Scope.model_validate(scope).key()
+        with engine.db.connect() as conn:
+            row = conn.execute("SELECT data FROM mind_memory_config WHERE scope=?", (key,)).fetchone()
+        return bool(row and json.loads(row[0]).get("behavior_chain") is False)
+    except Exception:  # noqa: BLE001 - fall back to full tool list when config table is absent
+        return False
+
+
+def tools(engine, scope=None):
     """The chat tools as MCP declares them: name, description and input schema, in fixed canonical order for prompt-cache stability."""
     by_name = {tool.name: tool for tool in _server(engine)._tool_manager.list_tools()}
+    hidden = BEHAVIOR_CHAIN_TOOLS if _behavior_chain_disabled(engine, scope) else frozenset()
     return [{"name": name, "description": by_name[name].description, "inputSchema": _unscoped(by_name[name].parameters)}
-            for name in CHAT_TOOLS if name in by_name]
+            for name in CHAT_TOOLS if name in by_name and name not in hidden]
 
 
 def call(engine, scope, name, arguments):

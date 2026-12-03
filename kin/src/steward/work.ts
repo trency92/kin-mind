@@ -23,17 +23,19 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-agent-team'
+import type {} from '@deepseek-ai/dsh-attachment'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, type Dirent } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, resolve, sep } from 'node:path'
-import type { Host } from '../index.js'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { BadRequestError, type Host } from '../index.js'
 import { PROVIDER } from '../models.js'
+import { attachmentPathsOf } from '../turn.js'
 import { WORKER_PRESET, textOf } from './helpers.js'
 import type { Permit } from './permission.js'
 
@@ -68,6 +70,8 @@ export interface Work {
   told?: string[]
   /** The worker's closing message. */
   result?: string
+  /** Local paths of files/images created or returned by this work (persisted for scratch tasks). */
+  files?: string[]
   /** What its ending still owes: its place in her memory (how it ended, in Core's word) and word of it in the conversation that asked. */
   owed?: { memory?: string; word?: true }
   /** For running work: the last thing the worker said or did. */
@@ -132,9 +136,20 @@ const MEMBER: Record<Crew['members'][number]['status'], string> = { running: '�
 export function work(host: Host, permit: Permit) {
   const { ctx, mind } = host
   const ledger = host.load<Record<string, Work>>('work.json', {})
+  const worksRoot = () => resolve(host.file('works'))
   const save = () => {
     const ended = Object.values(ledger).filter((item) => item.state !== 'running').sort((a, b) => (b.ended ?? '').localeCompare(a.ended ?? ''))
-    for (const old of ended.slice(KEPT)) delete ledger[old.id]
+    const root = worksRoot()
+    const legacyRoot = resolve(join(tmpdir(), 'kin-bg'))
+    for (const old of ended.slice(KEPT)) {
+      delete ledger[old.id]
+      if (old.scratch && old.folder) {
+        const target = resolve(old.folder)
+        if (target.startsWith(root + sep) || target.startsWith(legacyRoot + sep)) {
+          try { rmSync(target, { recursive: true, force: true }) } catch {}
+        }
+      }
+    }
     host.save('work.json', ledger)
   }
   const controller = () => ctx.get('sessionController')!
@@ -201,18 +216,126 @@ export function work(host: Host, permit: Permit) {
   // what each running work last read as when she was briefed on it.
   const stopping = new Set<string>()
   const quiet = new Map<string, NodeJS.Timeout>()
-  const asking = new Map<string, NodeJS.Timeout>()
+  const asking = new Map<string, { workId: string; timer: NodeJS.Timeout }>()
   const briefed = new Map<string, string>()
+  const clearAskingFor = (workId: string) => {
+    for (const [askId, pending] of asking) {
+      if (pending.workId !== workId) continue
+      clearTimeout(pending.timer)
+      asking.delete(askId)
+    }
+  }
   ctx.effect(() => () => {
-    for (const timer of [...quiet.values(), ...asking.values()]) clearTimeout(timer)
+    for (const timer of quiet.values()) clearTimeout(timer)
+    for (const pending of asking.values()) clearTimeout(pending.timer)
   }, 'kin steward waits')
 
+  const isRegularFile = (filePath: string) => {
+    try { return existsSync(filePath) && statSync(filePath).isFile() } catch { return false }
+  }
+
+  /** Find the owning Work ledger entry for a lead session or any descendant teammate/subagent session. */
+  const ownerWorkOf = (session: Session, agent?: Agent): Work | undefined => {
+    if (ledger[session.id]) return ledger[session.id]
+    const resolvedAgent = agent ?? live(session.id)
+    if (resolvedAgent) {
+      try {
+        const rootId = ctx.get('subagents')?.rootOf(resolvedAgent).session.id
+        if (rootId && ledger[rootId]) return ledger[rootId]
+      } catch {}
+    }
+    let parentId = session.header.parentSession
+    const seen = new Set<string>([session.id])
+    while (parentId && !seen.has(parentId)) {
+      seen.add(parentId)
+      if (ledger[parentId]) return ledger[parentId]
+      parentId = live(parentId)?.session.header.parentSession
+    }
+    return undefined
+  }
+
+  /** Collect tool-returned attachments and non-empty scratch outputs (persisting legacy /tmp workspaces into <dataDir>/works). */
+  const harvestFiles = (item: Work, session?: Session): string[] => {
+    const out: string[] = []
+    const store = ctx.get('attachments')
+    const sessions: Session[] = session ? [session] : []
+    for (const member of roster(item)) {
+      if (member.role === 'teammate') {
+        const sub = live(member.id)?.session
+        if (sub) sessions.push(sub)
+      }
+    }
+    for (const s of sessions) {
+      for (let seq = 0; seq < Number(s.seq); seq++) {
+        const event = s.eventAt(SessionSeq(seq))
+        if (event?.type === 'tool/result' && !event.data.message.isError) {
+          for (const att of attachmentPathsOf(event.data.message.content, store)) {
+            if (isRegularFile(att.path)) out.push(att.path)
+          }
+        }
+      }
+    }
+    if (item.scratch && item.folder && existsSync(item.folder)) {
+      const scratchFiles: string[] = []
+      const walk = (dir: string, depth: number) => {
+        if (depth > 3 || scratchFiles.length >= 12) return
+        let entries: Dirent<string>[]
+        try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+        for (const entry of entries) {
+          if (entry.name.startsWith('.')) continue
+          const full = join(dir, entry.name)
+          if (entry.isDirectory()) walk(full, depth + 1)
+          else if (entry.isFile()) {
+            try {
+              const st = statSync(full)
+              if (st.size > 0 && st.size <= 50 * 1024 * 1024) scratchFiles.push(full)
+            } catch {}
+          }
+          if (scratchFiles.length >= 12) break
+        }
+      }
+      walk(item.folder, 0)
+      const root = worksRoot()
+      const alreadyPersistent = resolve(item.folder).startsWith(root + sep)
+      if (scratchFiles.length) {
+        if (alreadyPersistent) {
+          for (const src of scratchFiles) if (isRegularFile(src)) out.push(src)
+        } else {
+          const destBase = join(root, item.id)
+          for (const src of scratchFiles) {
+            try {
+              const dest = join(destBase, relative(item.folder, src))
+              mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
+              copyFileSync(src, dest)
+              if (isRegularFile(dest)) out.push(dest)
+            } catch {}
+          }
+        }
+      }
+    }
+    return [...new Set(out)].slice(0, 16)
+  }
+
   /** The outcome joins her memory as something that happened. */
-  const remember = (item: Work, status: string) => mind.call('runtime-event', {
-    id: `work:${item.id}:${item.ended}`, kind: 'task-result', at: item.ended, task_id: item.id, session: item.session,
-    ...ctx.get('kin')?.scopeOf(item.session), operation_status: status, account_basis: 'model',
-    label: item.label, folder: item.folder, text: item.result || item.label,
-  })
+  const remember = async (item: Work, status: string) => {
+    const scope = ctx.get('kin')?.scopeOf(item.session)
+    const files = (item.files ?? []).filter(isRegularFile)
+    for (const [idx, fp] of files.entries()) {
+      await mind.call('runtime-event', {
+        id: `work:${item.id}:artifact:${idx}`, kind: 'artifact-created', at: item.ended,
+        task_id: item.id, session: item.session, ...scope,
+        artifact: { path: fp }, text: `帮手「${item.label}」产出的文件：${fp}`, no_appraisal: true,
+      }).catch(() => {})
+    }
+    const base = item.result || item.label
+    const text = files.length ? `${base}\n产出的文件路径：${files.join('；')}` : base
+    return mind.call('runtime-event', {
+      id: `work:${item.id}:${item.ended}`, kind: 'task-result', at: item.ended, task_id: item.id, session: item.session,
+      ...scope, operation_status: status, account_basis: 'model',
+      label: item.label, folder: item.folder, text,
+      ...(files[0] ? { artifact: { path: files[0] } } : {}),
+    })
+  }
 
   /** She hears of it in the conversation that asked (how it ended, unless said otherwise), and says it in her own words. */
   const tellHer = async (item: Work, what: string, summary = SAID[item.state]) => {
@@ -222,12 +345,17 @@ export function work(host: Host, permit: Permit) {
       content: [{ type: 'text', text: `宿主事实：你交给帮手的「${item.label}」${where}${what}` }],
       source: { kind: 'kin-steward', form: 'notice', summary: `交给帮手的「${item.label}」${summary}` },
     }))
+    await ctx.get('sessions')?.flush(agent.session)
   }
 
   /** How an ending is told to her. */
-  const closing = (item: Work) => (item.state === 'interrupted'
-    ? '因为 DSH 重启停在了半路，没有做完。要它接着做，用 kin_work_tell 跟它说一声；要不要接着做、要不要告诉对方，你来定。'
-    : `${SAID[item.state]}。${item.result ? `它最后说：\n${item.result}` : '它没留下话。'}`)
+  const closing = (item: Work) => {
+    if (item.state === 'interrupted') {
+      return '因为 DSH 重启停在了半路，没有做完。要它接着做，用 kin_work_tell 跟它说一声；要不要接着做、要不要告诉对方，你来定。'
+    }
+    const extra = item.files?.length ? '\n产出的文件路径：\n' + item.files.map((f) => `- ${f}`).join('\n') : ''
+    return `${SAID[item.state]}。${item.result ? `它最后说：\n${item.result}` : '它没留下话。'}${extra}`
+  }
 
   // An ending reaches her memory and the conversation that asked. What did not get through (her mind away, the
   // conversation not open) stays owed on the work itself and is tried again each minute, for a day.
@@ -254,20 +382,23 @@ export function work(host: Host, permit: Permit) {
   owing.unref()
   ctx.effect(() => () => clearInterval(owing), 'kin steward owed results')
 
-  const settle = (item: Work, session: Session) => {
+  const settle = (item: Work, session?: Session) => {
     clearTimeout(quiet.get(item.id))
     quiet.delete(item.id)
+    clearAskingFor(item.id)
     briefed.delete(item.id)
-    const ending = lastTurn(session)
+    const ending = session ? lastTurn(session) : undefined
     const teamFailed = item.team && roster(item).some((member) => member.status === 'failed') && !ending?.said.trim()
+    const files = harvestFiles(item, session)
+    const wasStopping = stopping.delete(item.id)
     Object.assign(item, {
       // A stopped team's lead may have ended its own last turn well before the stop.
-      state: stopping.delete(item.id) ? 'stopped' : teamFailed ? 'failed' : ENDINGS[ending?.reason.kind ?? ''] ?? 'failed', ended: new Date().toISOString(),
-      result: ending?.said.slice(0, 2000) || undefined, owed: { memory: teamFailed ? 'failed' : ending?.reason.kind ?? 'unknown', word: true },
+      state: wasStopping ? 'stopped' : teamFailed ? 'failed' : ENDINGS[ending?.reason.kind ?? ''] ?? 'failed', ended: new Date().toISOString(),
+      result: ending?.said.slice(0, 2000) || undefined, ...(files.length ? { files } : {}),
+      owed: { memory: wasStopping ? 'aborted' : teamFailed ? 'failed' : ending?.reason.kind ?? 'unknown', word: true },
     })
-    if (item.scratch && item.folder.startsWith(join(tmpdir(), 'kin-bg'))) {
-      try { rmSync(item.folder, { recursive: true, force: true }) } catch {}
-    }
+    // Scratch workspaces under <dataDir>/works/<id> stay available for `kin_work_tell` follow-ups
+    // and are removed only when evicted past retention in `save()`.
     save()
     void conclude(item)
   }
@@ -297,40 +428,56 @@ export function work(host: Host, permit: Permit) {
     }, (error: Error) => host.log('team work not settled: ' + error.message)), host.ms(QUIET_MS)).unref())
   })
 
-  // A worker waiting for the owner's approval in DSH would wait unnoticed: once it has waited a while she is
-  // told where the work was asked for, each approval once.
+  // A worker (or any descendant teammate) waiting for the owner's approval in DSH would wait unnoticed:
+  // once it has waited a while she is told where the work was asked for, each approval once.
   ctx.on('session/event', (session, event) => {
-    const item = ledger[session.id]
+    const item = ownerWorkOf(session)
     if (!item) return
     if (event.type === 'approval/decided') {
-      clearTimeout(asking.get(event.data.id))
+      const pending = asking.get(event.data.id)
+      if (pending) clearTimeout(pending.timer)
       asking.delete(event.data.id)
-    } else if (event.type === 'approval/asked' && item.state === 'running' && !item.told?.includes(event.data.id)) {
+    } else if (event.type === 'approval/asked' && item.state === 'running' && !item.told?.includes(event.data.id) && !asking.has(event.data.id)) {
       const { id, reason } = event.data
-      asking.set(id, setTimeout(() => {
+      const timer = setTimeout(() => {
         asking.delete(id)
-        item.told = [...(item.told ?? []), id]
-        save()
+        if (item.state !== 'running' || item.told?.includes(id)) return
         void tellHer(item, `停下来在等批准（批准编号 ${handle(id)}）：它要${use(session, event.data)}${reason ? `，缘由：${reason}` : ''}。`
           + '要小光答复它才会接着做：他可以在 DSH 里打开这个帮手的会话点同意或拒绝，也可以就在这儿说让不让；他在这儿说了，你用 kin_work_answer 带上这个批准编号替他答复。', '在等小光批准')
+          .then(() => {
+            if (!item.told?.includes(id)) {
+              item.told = [...(item.told ?? []), id]
+              save()
+            }
+          })
           .catch((error: Error) => host.log('waiting approval not told: ' + error.message))
-      }, host.ms(APPROVAL_GRACE_MS)).unref())
+      }, host.ms(APPROVAL_GRACE_MS))
+      timer.unref()
+      asking.set(id, { workId: item.id, timer })
     }
   })
 
   // DSH answers an approval only inside its `approval/request` waterfall, and withdraws its prompt only when the
-  // ask's signal aborts. So a worker's ask goes on to DSH's prompt as a copy under a signal of hers: whichever
-  // answers first, the prompt or the owner's word to her (`answer`), settles it and withdraws the other.
-  const waiting = new Map<string, { item: Work; session: Session; asked: { toolName: string; callId?: string }; settle: (outcome: ApprovalOutcome) => void }>()
+  // ask's signal aborts. So a worker's (or teammate's) ask goes on to DSH's prompt as a copy under a signal of hers:
+  // whichever answers first, the prompt or the owner's word to her (`answer`), settles it and withdraws the other.
+  const waiting = new Map<string, {
+    item: Work
+    session: Session
+    asked: { toolName: string; callId?: string; reason?: string }
+    askedAt: number
+    settle: (outcome: ApprovalOutcome) => void
+  }>()
   const relayed = new WeakSet<object>()
   ctx.on('approval/request', function (req, next) {
-    const item = relayed.has(req) ? undefined : ledger[req.agent.session.id]
+    const item = relayed.has(req) ? undefined : ownerWorkOf(req.agent.session, req.agent)
     const asked = item?.state === 'running' && askedFor(req.agent.session, req, waiting)
     if (!item || !asked) return next()
     const withdraw = new AbortController()
     const prompt = { ...req, signal: req.signal ? AbortSignal.any([req.signal, withdraw.signal]) : withdraw.signal }
     relayed.add(prompt)
-    const here = new Promise<ApprovalOutcome>((settle) => waiting.set(asked.id, { item, session: req.agent.session, asked, settle }))
+    const here = new Promise<ApprovalOutcome>((settle) => waiting.set(asked.id, {
+      item, session: req.agent.session, asked, askedAt: Date.now(), settle,
+    }))
     return Promise.race([ctx.waterfall(this, 'approval/request', prompt, async () => 'unavailable' as const), here]).finally(() => {
       waiting.delete(asked.id)
       withdraw.abort()
@@ -364,26 +511,32 @@ export function work(host: Host, permit: Permit) {
     // In the ledger before its first request, so that request goes to her task lane.
     ledger[sessionId] = item
     save()
-    await controller().rename({ sessionId, title: label })
-    const agent = await agentOf(sessionId)
-    permit(agent.session)
-    const teamService = crew ? teams(agent) : undefined
-    if (teamService) {
-      await teamService.setEnabled(agent, true)
-      item.team = true
+    try {
+      await controller().rename({ sessionId, title: label })
+      const agent = await agentOf(sessionId)
+      permit(agent.session)
+      const teamService = crew ? teams(agent) : undefined
+      if (teamService) {
+        await teamService.setEnabled(agent, true)
+        item.team = true
+        save()
+      }
+      agent.followup(createUserMessage({
+        content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
+      }))
+      return item
+    } catch (error) {
+      delete ledger[sessionId]
       save()
+      throw error
     }
-    agent.followup(createUserMessage({
-      content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
-      source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
-    }))
-    return item
   }
 
   ctx.provide('kinSteward', {
     async delegate({ session, label, task, folder, team }) {
       if (!isAbsolute(folder) || !existsSync(folder) || !statSync(folder).isDirectory()) {
-        throw new Error(`没有「${folder}」这个文件夹。问清楚主人要在哪个文件夹做（绝对路径）再交出去。`)
+        throw new Error(`没有「${folder}」这个文件夹。问清楚小光要在哪个文件夹做（绝对路径）再交出去。`)
       }
       const realData = realpathSync(host.config.dataDir)
       const realFolder = realpathSync(resolve(folder))
@@ -393,9 +546,14 @@ export function work(host: Host, permit: Permit) {
       return launch({ session, label, folder, task, team })
     },
     async background({ session, label, task, team }) {
-      const folder = join(tmpdir(), 'kin-bg', randomUUID())
+      const folder = join(worksRoot(), randomUUID())
       mkdirSync(folder, { recursive: true, mode: 0o700 })
-      return launch({ session, label, folder, task, team, scratch: true })
+      try {
+        return await launch({ session, label, folder, task, team, scratch: true })
+      } catch (error) {
+        try { rmSync(folder, { recursive: true, force: true }) } catch {}
+        throw error
+      }
     },
     list: () => Object.values(ledger)
       .sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running') || b.started.localeCompare(a.started))
@@ -407,6 +565,9 @@ export function work(host: Host, permit: Permit) {
     async tell(id, text) {
       const item = ledger[id]
       if (!item) throw new Error('没有这个帮手。')
+      if (item.scratch && item.folder && !existsSync(item.folder)) {
+        mkdirSync(item.folder, { recursive: true, mode: 0o700 })
+      }
       const agent = await agentOf(id)
       const message = createUserMessage({
         content: [{ type: 'text', text }], source: { kind: 'agent-message', form: 'relay', senderSessionId: item.session as SessionId },
@@ -424,15 +585,24 @@ export function work(host: Host, permit: Permit) {
     stop(id) {
       const item = ledger[id]
       if (item?.state !== 'running') throw new Error('这件活已经不在做了。')
+      const lead = live(id)
       // A team stops whole: each teammate's turn ends too, and the quiet that follows settles the work.
       if (item.team) {
         stopping.add(id)
-        const lead = live(id)
         if (lead) void ctx.get('subagents')?.drainDescendants([lead]).catch(() => {})
         for (const member of roster(item)) if (member.role === 'teammate') live(member.id)?.cancel({ kind: 'user' })
       }
+      const anyRunning = lead?.status === 'running'
+        || (item.team && roster(item).some((member) => member.status === 'running' || member.status === 'provisioning'))
+      if (!anyRunning) {
+        // Reconcile already-dead or idle ledger entries cleanly instead of leaving them stuck running.
+        stopping.add(id)
+        settle(item, lead?.session)
+        return
+      }
       // It ends its turn; the idle that follows settles it and she is told.
-      live(id)?.cancel({ kind: 'user' }, { keepInbox: true })
+      stopping.add(id)
+      lead?.cancel({ kind: 'user' }, { keepInbox: true })
     },
     async answer(session, approval, allow) {
       // Only what she was told of, in this conversation, and still waiting: the owner's word was about that one.
@@ -466,20 +636,163 @@ export function work(host: Host, permit: Permit) {
   void host.ready.then(async () => {
     for (const item of Object.values(ledger)) {
       if (item.state === 'running' && live(item.id)?.status !== 'running') {
-        Object.assign(item, { state: 'interrupted', ended: new Date().toISOString(), owed: { memory: 'interrupted', word: true } })
+        const session = live(item.id)?.session ?? await agentOf(item.id).then((agent) => agent.session, () => undefined)
+        const files = harvestFiles(item, session)
+        Object.assign(item, {
+          state: 'interrupted', ended: new Date().toISOString(),
+          ...(files.length ? { files } : {}),
+          owed: { memory: 'interrupted', word: true },
+        })
         save()
       }
       await conclude(item)
     }
   }).catch((error: Error) => host.log(`steward: catching up after a restart: ${error.message}`))
 
-  // Her page: the work she has going, in which folder, and a way to stop it.
-  host.route('/api/kin/work', { GET: async () => ({ work: ctx.kinSteward.list().slice(0, 12) }) })
+  const WORK_FILE_TYPES: Record<string, string> = {
+    '.md': 'text/markdown; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8',
+    '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+    '.svg': 'image/svg+xml; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.py': 'text/plain; charset=utf-8', '.js': 'text/plain; charset=utf-8',
+  }
+
+  const workFilesView = (item: Work) => {
+    const folderReal = item.folder && existsSync(item.folder)
+      ? (() => { try { return realpathSync(item.folder) } catch { return undefined } })()
+      : undefined
+    return (item.files ?? []).flatMap((filePath) => {
+      if (!isRegularFile(filePath)) return []
+      let size: number | undefined
+      let real = filePath
+      try {
+        real = realpathSync(filePath)
+        size = statSync(real).size
+      } catch {
+        return []
+      }
+      const rel = folderReal && real.startsWith(folderReal + sep)
+        ? relative(folderReal, real)
+        : basename(real)
+      return [{
+        name: basename(real),
+        path: rel,
+        ...(size !== undefined ? { size } : {}),
+        url: `/api/kin/work/file?id=${encodeURIComponent(item.id)}&file=${encodeURIComponent(rel)}`,
+      }]
+    })
+  }
+
+  const pendingApprovalView = (workId: string) => {
+    for (const [id, entry] of waiting) {
+      if (entry.item.id !== workId || entry.item.state !== 'running') continue
+      return {
+        id,
+        question: use(entry.session, entry.asked),
+        ...(entry.asked.reason ? { detail: entry.asked.reason } : {}),
+        askedAt: entry.askedAt,
+      }
+    }
+    return null
+  }
+
+  // Her page: the work she has going, output files, inline approvals, tell, stop, and hardened file serving.
+  host.route('/api/kin/work', {
+    GET: async () => ({
+      work: ctx.kinSteward.list().slice(0, 12).map((item) => ({
+        ...item,
+        files: workFilesView(item),
+        pendingApproval: pendingApprovalView(item.id),
+      })),
+    }),
+  })
   host.route('/api/kin/work/stop', {
     POST: async (request) => {
       const { id } = await host.body<{ id: string }>(request)
       ctx.kinSteward.stop(id ?? '')
       return { stopping: true }
+    },
+  })
+  host.route('/api/kin/work/tell', {
+    POST: async (request) => {
+      const { id, message } = await host.body<{ id: string; message: string }>(request)
+      if (typeof id !== 'string' || !id.trim()) throw new BadRequestError('缺少帮手编号')
+      if (typeof message !== 'string' || !message.trim()) throw new BadRequestError('写一句要捎给帮手的话')
+      if (!ledger[id.trim()]) throw new BadRequestError('没有这个帮手')
+      await ctx.kinSteward.tell(id.trim(), message.trim())
+      return { ok: true, sent: true }
+    },
+  })
+  host.route('/api/kin/work/answer', {
+    POST: async (request) => {
+      const { id, approvalId, allow } = await host.body<{ id: string; approvalId: string; allow: boolean }>(request)
+      if (typeof id !== 'string' || !id.trim()) throw new BadRequestError('缺少帮手编号')
+      if (typeof approvalId !== 'string' || !approvalId.trim()) throw new BadRequestError('缺少批准编号')
+      if (typeof allow !== 'boolean') throw new BadRequestError('allow 需要是布尔值')
+      const item = ledger[id.trim()]
+      if (!item) throw new BadRequestError('没有这个帮手')
+      const wantedId = approvalId.trim()
+      const found = [...waiting].find(([waitId, entry]) => entry.item.id === item.id
+        && entry.item.state === 'running'
+        && (waitId === wantedId || handle(waitId) === handle(wantedId)))
+      if (!found) throw new BadRequestError('这个批准已经不在等了')
+      const [waitId, entry] = found
+      waiting.delete(waitId)
+      const pendingTimer = asking.get(waitId)
+      if (pendingTimer) {
+        clearTimeout(pendingTimer.timer)
+        asking.delete(waitId)
+      }
+      entry.settle(allow ? 'allowed-once' : 'rejected')
+      return {
+        ok: true,
+        answered: true,
+        allow,
+        message: allow
+          ? `已同意「${item.label}」${use(entry.session, entry.asked)}`
+          : `已拒绝「${item.label}」${use(entry.session, entry.asked)}`,
+      }
+    },
+  })
+  host.route('/api/kin/work/file', {
+    GET: async (request) => {
+      const params = new URL(request.url).searchParams
+      const id = (params.get('id') ?? '').trim()
+      const rel = (params.get('file') ?? '').trim()
+      if (!id || !rel) throw new BadRequestError('缺少帮手编号或文件路径')
+      const item = ledger[id]
+      if (!item) throw new BadRequestError('没有这个帮手')
+      let target: string | undefined
+      if (item.folder && existsSync(item.folder)) {
+        try {
+          const base = realpathSync(item.folder)
+          const candidate = realpathSync(resolve(base, rel))
+          if (candidate.startsWith(base + sep)) target = candidate
+        } catch {}
+      }
+      if (!target && item.files?.length) {
+        for (const recorded of item.files) {
+          if (!isRegularFile(recorded)) continue
+          try {
+            const real = realpathSync(recorded)
+            if (basename(real) === rel || recorded === rel) {
+              target = real
+              break
+            }
+          } catch {}
+        }
+      }
+      if (!target) throw new BadRequestError('not a work file')
+      const stat = statSync(target)
+      if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw new BadRequestError('file unavailable')
+      const ext = extname(target).toLowerCase()
+      const headers: Record<string, string> = {
+        'content-type': WORK_FILE_TYPES[ext] ?? 'application/octet-stream',
+        'x-content-type-options': 'nosniff',
+      }
+      if (ext === '.html' || ext === '.htm' || ext === '.svg') {
+        headers['content-security-policy'] = "sandbox allow-scripts; default-src 'self' 'unsafe-inline' data: blob:"
+      }
+      return new Response(readFileSync(target), { headers })
     },
   })
 }

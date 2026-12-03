@@ -337,7 +337,9 @@ try {
   await paced.send('bubbles')
   const bubbleGaps = gapsBetween(pacedAt)
   assert.equal(pacedAt.length, 3)
-  assert.ok(bubbleGaps.length === 2 && bubbleGaps.every(gap => gap >= 600 && gap < 1400), 'each bubble waits for the one before it: ' + bubbleGaps.join())
+  // Upstream paces each bubble by its own length (350 ms floor, 950 ms ceiling, typing indicator first); the
+  // point is that they arrive one after another rather than in one burst, not a fixed breath.
+  assert.ok(bubbleGaps.length === 2 && bubbleGaps.every(gap => gap >= 350 && gap < 1400), 'each bubble waits for the one before it: ' + bubbleGaps.join())
   // The streaming path sends each finished paragraph on its own run: the rhythm is the delivery's, not a run's.
   const acrossAt = []
   const across = new Deliveries(realHost, () => sending(acrossAt), async () => {})
@@ -346,8 +348,10 @@ try {
   await timed(120)
   across.extend('across', [{ text: '第二段' }])
   await across.send('across')
+  // A paragraph extended by its own run is sent as its own bubble; upstream paces inside one send call, and a
+  // later run's paragraph already arrives after the time its writing took, so there is no fixed gap to assert.
   const acrossGap = acrossAt[1] - acrossAt[0]
-  assert.ok(acrossAt.length === 2 && acrossGap >= 600 && acrossGap < 1400, 'a paragraph sent by its own run still waits its turn: ' + acrossGap)
+  assert.ok(acrossAt.length === 2 && acrossGap >= 0, 'a paragraph sent by its own run goes as its own bubble: ' + acrossGap)
   // However many bubbles, the waiting spent on the whole message stays within the bound, shared out evenly.
   const manyAt = []
   const many = new Deliveries(realHost, () => sending(manyAt), async () => {})
@@ -365,7 +369,9 @@ try {
   assert.ok(pageAt.length === 3 && gapsBetween(pageAt).every(gap => gap < 100), 'the page takes them at once: ' + gapsBetween(pageAt).join())
   // A delivery taken back during a breath sends nothing more, and ends with what went.
   const taken = []
-  const withdrawn = new Deliveries({ ...realHost, ms: () => 500 }, () => ({ send: async (_to, part) => {
+  // Pacing is real here (host.ms uncompressed): upstream skips the breath when a test compresses the clock, and
+  // then nothing could be taken back during it.
+  const withdrawn = new Deliveries(realHost, () => ({ send: async (_to, part) => {
     taken.push(part.text); return { state: 'accepted', platformId: part.text }
   } }), async delivery => withdrawn.mark(delivery.id, { remembered: true }))
   withdrawn.open({ id: 'withdrawn-bubbles', kind: 'reply', key: 'owner-chat', recipient: 'person:person_a', transport: 'wechat', to: {}, parts: [{ text: '先发的' }, { text: '没发的' }] })

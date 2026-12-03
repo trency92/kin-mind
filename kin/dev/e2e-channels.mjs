@@ -23,7 +23,8 @@ const { Feishu } = await lib('feishu')
 const { WeChat } = await lib('wechat')
 const { QQ } = await lib('qq')
 const { quoteFinder } = await lib('quoted')
-const { Voice, sweepVoice, oggDuration, isSilk } = await lib('voice')
+// Upstream renamed this to isSilkV3 (it also learned the 0x02 + '#!SILK_V3' variants).
+const { Voice, sweepVoice, oggDuration, isSilkV3: isSilk } = await lib('voice')
 const { stickers } = await lib('stickers')
 const { headersOf } = await lib('feishu-socket')
 
@@ -94,10 +95,12 @@ checks['feishu: the catch-up brings in a missed message, and nothing arrives twi
 
 const owner = { chat: 'oc_owner', kind: 'direct' }
 const sentText = await feishu.send(owner, { text: '我也想你' }, 'd-text')
-const sentFile = await feishu.send(owner, { file: files.pdf, kind: 'file' }, 'd-file')
+const unnamedFile = await feishu.send(owner, { file: files.pdf, kind: 'file' }, 'd-file-unnamed')
+const sentFile = await feishu.send(owner, { file: files.pdf, kind: 'file', named: true }, 'd-file')
 const sentVoice = await feishu.send(owner, { file: files.ogg, kind: 'voice' }, 'd-voice')
 const out = [...lark.state.sent.values()]
-checks['feishu: text, file and voice go out (voice as audio with its length)'] = [sentText, sentFile, sentVoice].every((sent) => sent.state === 'accepted')
+checks['feishu: text, file and voice go out (voice as audio with its length); file requires named'] = unnamedFile.state === 'failed'
+  && [sentText, sentFile, sentVoice].every((sent) => sent.state === 'accepted')
   && out.map((message) => message.msg_type).join() === 'text,file,audio'
   && lark.state.uploads.some((upload) => upload.file_type === 'pdf') && lark.state.uploads.some((upload) => upload.file_type === 'opus' && upload.duration === '2000')
 lark.state.loseNextAnswer = true

@@ -367,3 +367,65 @@ def test_affectionate_direct_style_only_renders_in_owner_private_moment(tmp_path
         with companion_scope(CompanionView(mind.engine, mind.scope, person, chat)):
             other_block = moment.current(mind, view, record=False)
         assert "亲昵互动：" not in other_block and "色色" not in other_block and "彻底放开" not in other_block
+
+
+def test_trait_compression_and_owner_intimacy_prompts_keep_natural_voice_and_scope():
+    from kin_mind import appraisal, context, recipient, traits
+
+    assert "自然口语" in appraisal.TRAIT_OBSERVATIONS_PROMPT
+    assert "自然口语" in appraisal.TRAIT_DECISIONS_PROMPT
+    assert "自然中文口语" in traits.CONSOLIDATE_SYSTEM and "90 字" in traits.CONSOLIDATE_SYSTEM
+    assert "公文总结腔" in context.COMPRESSION_SYSTEM
+    assert "日常闲聊" in appraisal.SYSTEM and "procedure_candidates" in appraisal.SYSTEM
+    assert "记忆与情绪评估器" not in appraisal.SYSTEM
+
+    provider = appraisal.DeepSeek.__new__(appraisal.DeepSeek)
+    provider.audit_sections = ("expression_intent",)
+    ctx = {"stimulus": "owner-message", "state": {}}
+    with recipient.target_scope(None, recipient.person_a):
+        owner_sys = provider._system(ctx, None)
+    with recipient.target_scope(None, "person:companion_b"):
+        other_sys = provider._system(ctx, None)
+    assert appraisal.OWNER_INTIMACY_APPRAISAL_PROMPT in owner_sys
+    assert appraisal.OWNER_INTIMACY_APPRAISAL_PROMPT not in other_sys
+    assert "绝不主动煞车降温" not in other_sys
+    assert appraisal.SESSION_ADVICE_PROMPT not in owner_sys
+    with_session = provider._system({**ctx, "session_context": {"id": "snap-1"}}, None)
+    assert appraisal.SESSION_ADVICE_PROMPT in with_session
+
+
+def test_self_recall_exclusion_moment_report_gating_and_behavior_chain_chat_tools(tmp_path):
+    from kin_mind import chat_tools, context, drives, energy, memory, moment
+
+    mind, receive, _ = _setup(tmp_path)
+    mem = memory.MemoryContinuity(mind)
+    mem.configure({"context": True, "behavior_chain": False})
+
+    # behavior_chain=False hides the 4 experimental Brier self-knowledge tools from foreground chat
+    hidden_list = {t["name"] for t in chat_tools.tools(mind.engine, scope=mind.scope.model_dump())}
+    assert not (chat_tools.BEHAVIOR_CHAIN_TOOLS & hidden_list)
+    assert "report_private_moment" in hidden_list
+    mem.configure({"behavior_chain": True})
+    full_list = {t["name"] for t in chat_tools.tools(mind.engine, scope=mind.scope.model_dump())}
+    assert chat_tools.BEHAVIOR_CHAIN_TOOLS <= full_list
+
+    # moment omits report_private_moment instruction when intimacy is low, includes it when high
+    energy.configure(mind, {"enabled": True, "night_penalty": 0, "initial": 60})
+    drives.configure(mind, {"enabled": True, "intimacy_initial": 30})
+    with companion_scope(CompanionView(mind.engine, mind.scope, "person:person_a", "owner-chat")):
+        calm = moment.current(mind, mind.read(), record=False)
+    assert "精力 60/100。" in calm and "正常" not in calm and "report_private_moment" not in calm
+    drives.configure(mind, {"intimacy_threshold": 25})
+    with companion_scope(CompanionView(mind.engine, mind.scope, "person:person_a", "owner-chat")):
+        high = moment.current(mind, mind.read(), record=False)
+    assert "report_private_moment" in high
+
+    # exclude_source_ids stops the just-arrived message from echoing back in automatic recall
+    old_src = receive("old-1", "上次一起去吃火锅的时候聊到了猫猫")
+    just_src = receive("just-1", "今晚再去吃火锅聊猫猫吧")
+    built = context.Contexts(mind).build(
+        "火锅 猫猫", purpose="chat", mode="light", budget=2000, automatic=True, exclude_source_ids=[just_src],
+    )
+    assert "上次一起去吃火锅" in built["text"]
+    assert "今晚再去吃火锅" not in built["text"]
+    assert old_src in built["text"] or "上次一起去吃火锅" in built["text"]

@@ -1,20 +1,21 @@
 /**
  * Her calendar (client/Calendar.tsx): three kinds of time, gathered for a stretch of days.
- * - Ahead, what has a time set: reminders, replies she chose to give later, words waiting for quiet hours to
+ * - Ahead, what has a time set: reminders, daily plans, replies she chose to give later, words waiting for quiet hours to
  *   end, letters' opening days, timed steps of her plans, when she means to think again.
  * - Open, what is still to do: her plans with their next step, work with her helpers, her wishes, what the
  *   two of them agreed on. One with a time of its own sits on its day as well.
  * - Behind, what a day held: diary pages, dreams, outings, steps and work that ended, what she sent on her own.
  * - Whole days: stretches of days she or the owner marked (a trip, an exam week; one day for a dated note), and
  *   the owner's anniversaries as Core keeps them.
- * Most of it is read from what she already keeps. Written here: a reminder the owner leaves on the page (a DSH
- * schedule into her desktop conversation), the marks (calendar.json), and her routines, DSH schedules into her
- * own conversation made with kin_routine (calendar-tools.ts). She reads the same gathering (`kinCalendar`,
- * `agenda`), so she and the owner look at one calendar.
+ * Most of it is read from what she already keeps. Written here: reminders (calendar.json + DSH schedules),
+ * daily plan items (calendar.json + optional DSH `own` schedules), marks (calendar.json), and her routines,
+ * DSH schedules into her own conversation made with kin_routine (calendar-tools.ts). She reads the same
+ * gathering (`kinCalendar`, `agenda`, `reviewContext`), so she and the owner look at one calendar.
  */
 import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Delivery } from './contact/deliveries.js'
+import type { People } from './contact/people.js'
 import type { Host } from './index.js'
 // Her page reads this file's words and order too (client/Calendar.tsx): nothing here may need Node to load.
 import { stamp } from './render.js'
@@ -26,6 +27,15 @@ declare module '@deepseek-ai/cordis' {
     kinCalendar: KinCalendar
   }
 }
+
+const OWNER_ID = 'person:person_a'
+const MAX_APPLIED_EVENTS = 200
+const MAX_REMIND_BEFORE_MINUTES = 1440
+const GATHER_CACHE_TTL_MS = 5_000
+const GATHER_CACHE_MAX = 32
+const MAX_CALENDAR_RANGE_DAYS = 366
+const HISTORY_KEEP_DAYS = 90
+const badRequest = (message: string) => Object.assign(new Error(message), { status: 400 })
 
 /** Her calendar for the main session: the things her page shows, for the days asked. */
 export interface KinCalendar {
@@ -45,9 +55,43 @@ export interface KinCalendar {
   routine(what: string, time: string, weekdays?: number[]): Promise<ScheduleCatalogEntry>
   /** Ends one of her routines; false when it is not one. */
   unroutine(id: string): Promise<boolean>
+  /** Daily plan items for `day` (YYYY-MM-DD, defaults to local today). */
+  daily(day?: string): DailyPlan[]
+  /** Adds a checkable daily plan item, creating an `own` DSH schedule when a future `time` is given. */
+  addDaily(input: {
+    day?: string
+    text: string
+    time?: string
+    remindBeforeMinutes?: number
+    recipient?: string
+    by: 'kin' | 'owner'
+  }): Promise<DailyPlan>
+  /** Checks off or unchecks a daily plan item; checking off deletes any pending linked DSH schedule. */
+  toggleDaily(id: string, done?: boolean): Promise<DailyPlan | null>
+  /** Removes a daily plan item and deletes any pending linked DSH schedule. */
+  removeDaily(id: string): Promise<boolean>
+  /** Tracked one-shot reminders (Kin, background review, and owner). */
+  reminders(): CalendarReminder[]
+  /** Creates a tracked one-shot reminder with optional pre-due lead time and per-recipient routing. */
+  remind(input: {
+    at: string
+    text: string
+    target?: 'own' | 'owner'
+    recipient?: string
+    remindBeforeMinutes?: number
+    by: 'kin' | 'owner'
+  }): Promise<CalendarReminder>
+  /** Removes a tracked reminder and deletes its DSH schedule. */
+  unremind(id: string): Promise<boolean>
+  /** Idempotently applies Core background review `calendar_changes` keyed by `eventId`. */
+  applyChanges(eventId: string, changes: CalendarChange[]): Promise<{ applied: number; skipped: number; errors: string[] }>
+  /** Concise calendar summary with IDs and recipient IDs for Core background reviews. */
+  reviewContext(now?: Date): Promise<string>
+  /** Display name of a recipient (`own`, `person:*`, `group:*`) for tools and labels. */
+  recipientLabel(recipient?: string): string
   /**
-   * Brings her routines in line with the owner's freeze as it stands now: frozen, they rest with the rest of
-   * her background life; thawed, each goes on from its next time. One change at a time, the latest last.
+   * Brings her Kin-owned schedules (routines, timed daily plans, `own`/Kin-initiated reminders) in line with
+   * the owner's freeze as it stands now: frozen, they rest; thawed, each goes on from its next time.
    */
   rest(): Promise<void>
 }
@@ -64,9 +108,82 @@ export interface Mark {
   at: string
 }
 
+/** A checkable single-day plan item, optionally timed with a pre-due `own` reminder schedule. */
+export interface DailyPlan {
+  id: string
+  /** Local date, YYYY-MM-DD. */
+  day: string
+  /** Optional local wall-clock time, HH:MM. */
+  time?: string
+  text: string
+  done?: boolean
+  doneAt?: string
+  remindBeforeMinutes?: number
+  scheduleId?: string
+  /** Who this daily plan is for: `'own'` (Kin herself) or a directory `person:*` / `group:*`. */
+  recipient?: string
+  by: 'kin' | 'owner'
+  at: string
+}
+
+/** A tracked one-shot calendar reminder with optional pre-due lead time and explicit recipient routing. */
+export interface CalendarReminder {
+  id: string
+  /** Target event time, ISO-8601 UTC. */
+  at: string
+  /** Actual DSH schedule fire time (`at - remindBeforeMinutes`), ISO-8601 UTC. */
+  fireAt: string
+  text: string
+  /** Coarse backward-compatible target (`'owner'` for 小光, `'own'` otherwise). */
+  target: 'own' | 'owner'
+  /** Exact recipient (`'own'`, `'person:person_a'`, or another bound `person:*` / `group:*`). */
+  recipient?: string
+  remindBeforeMinutes?: number
+  scheduleId?: string
+  by: 'kin' | 'owner'
+  createdAt: string
+}
+
+/** Structured change returned by Core background reviews (`answer.result.calendar_changes`). */
+export interface CalendarChange {
+  kind: 'daily_plan' | 'mark' | 'reminder' | 'routine'
+  action: 'add' | 'complete' | 'remove'
+  id?: string
+  text?: string
+  day?: string
+  from_day?: string
+  to_day?: string
+  time?: string
+  weekdays?: number[]
+  at?: string
+  target?: 'own' | 'owner'
+  recipient_person_id?: string | null
+  remind_before_minutes?: number
+}
+
+export interface RoutineView {
+  id: string
+  title: string
+  rule: string
+  label?: string
+  active: boolean
+  recipient?: string
+  recipientLabel?: string
+  nextAt?: number
+}
+
+interface CalendarBook {
+  marks: Mark[]
+  routines: string[]
+  routineMeta?: Record<string, { recipient?: string; rule?: string }>
+  daily: DailyPlan[]
+  reminders: CalendarReminder[]
+  appliedEvents: string[]
+}
+
 /** What a thing on her calendar is, in a word: her page's tags, and `agenda`. */
 export const KINDS = {
-  reminder: '提醒', routine: '自己的打算', held: '晚点回', waiting: '待发', letter: '时光信', darkroom: '暗房日记', review: '再想想',
+  reminder: '提醒', routine: '自己的打算', daily: '今日打算', held: '晚点回', waiting: '待发', letter: '时光信', darkroom: '暗房日记', review: '再想想',
   step: '计划的一步', plan: '计划', work: '帮手的活', wish: '心愿', promise: '约好的',
   sent: '发出的话', diary: '日记', dream: '梦', outing: '出门', period: '记着的日子', anniversary: '纪念日',
 } as const
@@ -87,12 +204,26 @@ export interface Item {
   open?: true
   /** A helper's work: the folder it is in. */
   folder?: string
-  /** A reminder the owner set by hand: the DSH schedule behind it, which her page may remove. */
+  /** A reminder the owner set by hand (or tracked schedule): the DSH schedule behind it. */
   schedule?: string
   /** A stretch of days: its last day (its first is `at`), its mark, which her page may take off, and who marked it. */
   until?: string
   mark?: string
   by?: Mark['by']
+  /** A daily plan item's id, for toggling or removing from her page. */
+  daily?: string
+  /** Whether a daily plan item is checked off. */
+  checked?: boolean
+  /** Pre-due reminder lead time in minutes, when set. */
+  remindBeforeMinutes?: number
+  /** A tracked calendar reminder's id, for removing from her page. */
+  reminderId?: string
+  /** Coarse reminder target (`'own'` | `'owner'`). */
+  target?: 'own' | 'owner'
+  /** Exact recipient id (`'own'`, `'person:*'`, `'group:*'`). */
+  recipient?: string
+  /** Resolved recipient display name for display in UI and agenda. */
+  recipientName?: string
 }
 
 const HOUR = 3_600_000
@@ -103,6 +234,48 @@ const pad = (n: number) => String(n).padStart(2, '0')
 /** YYYY-MM-DD of a date, in local time. */
 const dayKey = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 const midnight = (day: string) => new Date(day + 'T00:00:00')
+const isValidCalendarDate = (day: string) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day)
+  if (!match) return false
+  const year = Number(match[1]), month = Number(match[2]), date = Number(match[3])
+  const check = new Date(Date.UTC(year, month - 1, date))
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === date
+}
+const normalizeTime = (raw: string): string => {
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(raw.trim())
+  if (!match) throw new Error('时间写成 21:30 这样')
+  const hour = Number(match[1]), minute = Number(match[2]), second = Number(match[3] ?? '0')
+  if (hour > 23 || minute > 59 || second > 59) throw new Error('时间写成 21:30 这样')
+  return `${pad(hour)}:${pad(minute)}`
+}
+const normalizeLeadMinutes = (raw?: number): number | undefined => {
+  if (raw === undefined || raw === null) return undefined
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 0 || value > MAX_REMIND_BEFORE_MINUTES) {
+    throw new Error(`提前提醒时间需在 0 到 ${MAX_REMIND_BEFORE_MINUTES} 分钟之间`)
+  }
+  const rounded = Math.round(value)
+  return rounded > 0 ? rounded : undefined
+}
+const parseAt = (raw: string): Date => {
+  const text = raw?.trim() ?? ''
+  if (!text) throw new Error('写上要提醒的时间')
+  const local = /^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text)
+  if (local) {
+    const [, day, hh, mm, ss = '00'] = local
+    if (!isValidCalendarDate(day!)) throw new Error('日期写成 2026-01-31 这样')
+    const hour = Number(hh), minute = Number(mm), second = Number(ss)
+    if (hour > 23 || minute > 59 || second > 59) throw new Error('时间写成 21:30 这样')
+    const parsed = new Date(`${day}T${pad(hour)}:${pad(minute)}:${pad(second)}`)
+    if (Number.isNaN(parsed.getTime())) throw new Error('时间格式不对')
+    return parsed
+  }
+  const datePrefix = /^(\d{4}-\d{2}-\d{2})[T ]/.exec(text)
+  if (datePrefix && !isValidCalendarDate(datePrefix[1]!)) throw new Error('日期写成 2026-01-31 这样')
+  const parsed = new Date(text)
+  if (Number.isNaN(parsed.getTime())) throw new Error('时间格式不对，请写成 2026-01-31T15:30 或 ISO 时间')
+  return parsed
+}
 const dayAfter = (day: string) => {
   const date = midnight(day)
   date.setDate(date.getDate() + 1)
@@ -124,7 +297,14 @@ const last = (item: Item) => timeOf(item) + (item.kind === 'dream' ? DAY - 1 : 0
 /** A day's order: what belongs to the whole day, then by the clock, and the night's dream last. */
 export const inOrder = (a: Item, b: Item) => last(a) - last(b)
 
-const say = (item: Item) => `${item.done ? '✓ ' : ''}${KINDS[item.kind]}：${item.title}${item.note ? `（${item.note}）` : ''}`
+const say = (item: Item) => {
+  const who = item.recipient && item.recipient !== 'own' ? `（给 ${item.recipientName ?? item.recipient}）` : ''
+  const details = [
+    item.remindBeforeMinutes ? `提前 ${item.remindBeforeMinutes} 分钟提醒` : '',
+    item.note ?? '',
+  ].filter(Boolean).join(' · ')
+  return `${item.done ? '✓ ' : ''}${KINDS[item.kind]}${who}：${item.title}${details ? `（${details}）` : ''}`
+}
 
 /**
  * Her calendar in plain lines for her to read: each day's things in order, what already happened marked ✓,
@@ -143,6 +323,93 @@ export function agenda(items: Item[]): string {
   const open = items.filter((item) => item.open && !item.at)
   if (open.length) lines.push('还没做、也没定日子的', ...open.map((item) => '- ' + say(item)))
   return lines.join('\n') || '这段日子里，你的日程上没有记着的事。'
+}
+
+const WEEK_MAP: Record<string, number> = {
+  '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 7,
+  '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 7, '天': 7,
+  MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6, SU: 7,
+  MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6, SUN: 7,
+}
+
+/**
+ * Parse a routine recurrence rule — supports both iCalendar RRULE strings
+ * (`FREQ=DAILY;BYHOUR=9;BYMINUTE=0`, `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0`)
+ * and human-friendly forms (`daily 09:00`, `weekly 1,3,5 21:30`, `weekdays 08:30`, `每天 09:00`, `每周一、三 20:00`).
+ */
+export function parseRoutineRule(raw: string): { time: string; weekdays?: number[]; rule: string } {
+  const text = (raw ?? '').trim()
+  if (!text) throw badRequest('写上重复规则和时间（如 daily 09:00 或 weekly 1,3,5 21:00）')
+  if (/\bFREQ=/i.test(text)) {
+    const rruleLine = text.split(/\r?\n/).map((line) => line.trim()).find((line) => /\bFREQ=/i.test(line)) ?? text
+    const parts: Record<string, string> = {}
+    for (const segment of rruleLine.replace(/^RRULE:/i, '').split(';')) {
+      const eq = segment.indexOf('=')
+      if (eq <= 0) continue
+      parts[segment.slice(0, eq).trim().toUpperCase()] = segment.slice(eq + 1).trim()
+    }
+    const freq = (parts.FREQ ?? '').toUpperCase()
+    if (freq !== 'DAILY' && freq !== 'WEEKLY') throw badRequest(`不支持的重复频率：「${text}」`)
+    let time: string
+    if (parts.BYHOUR !== undefined) {
+      if (!/^\d{1,2}$/.test(parts.BYHOUR)) throw badRequest('BYHOUR 需要是 0 到 23 的整数')
+      const hour = Number(parts.BYHOUR)
+      const minuteRaw = parts.BYMINUTE ?? '0'
+      if (!/^\d{1,2}$/.test(minuteRaw)) throw badRequest('BYMINUTE 需要是 0 到 59 的整数')
+      const minute = Number(minuteRaw)
+      if (hour > 23 || minute > 59) throw badRequest('时间写成 0 到 23 点、0 到 59 分')
+      time = `${pad(hour)}:${pad(minute)}`
+    } else {
+      const fallback = /(\d{1,2}:\d{2}(?::\d{2})?)/.exec(text)
+      if (!fallback) throw badRequest('规则里缺少时间（如 BYHOUR=9;BYMINUTE=0 或 09:00）')
+      time = normalizeTime(fallback[1]!)
+    }
+    if (freq === 'DAILY' && !parts.BYDAY) return { time, rule: `daily ${time}` }
+    const byday = (parts.BYDAY ?? '').split(/[\s,，、/]+/).map((t) => t.trim().toUpperCase()).filter(Boolean)
+    if (!byday.length) throw badRequest(`每周重复缺少星期（BYDAY）：「${text}」`)
+    const nums: number[] = []
+    for (const token of byday) {
+      if (token in WEEK_MAP) nums.push(WEEK_MAP[token]!)
+      else throw badRequest(`看不懂这个重复星期：「${token}」`)
+    }
+    const weekdays = [...new Set(nums)].sort((a, b) => a - b)
+    if (weekdays.length === 7) return { time, rule: `daily ${time}` }
+    return { time, weekdays, rule: `weekly ${weekdays.join(',')} ${time}` }
+  }
+  const timeMatch = /(\d{1,2}:\d{2}(?::\d{2})?)/.exec(text)
+  if (!timeMatch) throw badRequest('规则里缺少时间（如 09:00）')
+  const time = normalizeTime(timeMatch[1]!)
+  const head = text.slice(0, timeMatch.index).trim()
+  const tail = text.slice(timeMatch.index + timeMatch[0].length).trim()
+  const spec = [head, tail].filter(Boolean).join(' ').trim()
+  if (!spec || /^(?:daily|everyday|每天|每日)$/i.test(spec)) {
+    return { time, rule: `daily ${time}` }
+  }
+  if (/^(?:weekdays?|工作日|周一[到至-]周五)$/i.test(spec)) {
+    return { time, weekdays: [1, 2, 3, 4, 5], rule: `weekly 1,2,3,4,5 ${time}` }
+  }
+  if (/^(?:weekends?|周末)$/i.test(spec)) {
+    return { time, weekdays: [6, 7], rule: `weekly 6,7 ${time}` }
+  }
+  const byday = /BYDAY=([A-Z,]+)/i.exec(spec)
+  const daySource = byday
+    ? byday[1]!
+    : spec.replace(/^(?:weekly|每周|周)\s*/i, '').replace(/周/g, '')
+  const tokens = daySource.split(/[\s,，、/]+/).map((t) => t.trim().toUpperCase()).filter(Boolean)
+  const nums: number[] = []
+  for (const token of tokens) {
+    if (token in WEEK_MAP) {
+      nums.push(WEEK_MAP[token]!)
+    } else if (/^[一二三四五六日天]+$/.test(token)) {
+      for (const ch of token) nums.push(WEEK_MAP[ch]!)
+    } else {
+      throw badRequest(`看不懂这个重复规则：「${text}」`)
+    }
+  }
+  const weekdays = [...new Set(nums)].sort((a, b) => a - b)
+  if (!weekdays.length) throw badRequest(`看不懂这个重复规则：「${text}」`)
+  if (weekdays.length === 7) return { time, rule: `daily ${time}` }
+  return { time, weekdays, rule: `weekly ${weekdays.join(',')} ${time}` }
 }
 
 /** A line of a longer text. */
@@ -166,17 +433,28 @@ export function repeatOf(task: ScheduleCatalogEntry): Repeat | undefined {
     case 'weekly': return { words: weekly(task.weekdays), days: 1, weekdays: task.weekdays }
     case 'cron': return { words: '重复' }
     case 'rrule': {
-      // Her own tools write RRULE, a one-time reminder as COUNT=1. The plain daily and weekly rules step on like
-      // the typed kinds; DSH keeps the evaluator for the rest, so any other rule shows its next time only.
-      const { FREQ, INTERVAL = '1', BYDAY, ...more } = Object.fromEntries(
-        task.rrule.split('\n')[1]!.slice('RRULE:'.length).split(';').map((part) => part.split('=') as [string, string]))
+      // Her own tools write RRULE, a one-time reminder as COUNT=1. Support both multi-line
+      // (`DTSTART:...\nRRULE:...`) and single-line (`RRULE:...` / `FREQ=...`) inputs safely.
+      const rawLines = (task.rrule ?? '').split(/\r?\n/).map((part) => part.trim()).filter(Boolean)
+      const rruleLine = rawLines.find((part) => /^RRULE:/i.test(part)) ?? rawLines.find((part) => /FREQ=/i.test(part))
+      if (!rruleLine) return { words: '重复' }
+      const parts: Record<string, string> = {}
+      for (const segment of rruleLine.replace(/^RRULE:/i, '').split(';')) {
+        const eq = segment.indexOf('=')
+        if (eq <= 0) continue
+        parts[segment.slice(0, eq).trim().toUpperCase()] = segment.slice(eq + 1).trim()
+      }
+      const { FREQ, INTERVAL = '1', BYDAY, ...more } = parts
       const n = Number(INTERVAL)
       if (more.COUNT === '1') return undefined
+      if (!Number.isInteger(n) || n <= 0) return { words: '重复' }
       if (Object.keys(more).length) return { words: '重复' }
       if (FREQ === 'DAILY') return { words: each(n, '天'), days: n }
       if (FREQ === 'WEEKLY' && !BYDAY) return { words: each(n, '周'), days: 7 * n }
       if (FREQ === 'WEEKLY' && n === 1) {
-        const weekdays = BYDAY.split(',').map((day) => RRULE_DAYS.indexOf(day) + 1)
+        const tokens = BYDAY.split(',').map((token) => token.trim().toUpperCase()).filter(Boolean)
+        if (!tokens.length || tokens.some((token) => !RRULE_DAYS.includes(token))) return { words: '重复' }
+        const weekdays = tokens.map((day) => RRULE_DAYS.indexOf(day) + 1)
         return { words: weekly(weekdays), days: 1, weekdays }
       }
       return { words: '重复' }
@@ -187,16 +465,18 @@ export function repeatOf(task: ScheduleCatalogEntry): Repeat | undefined {
 /** When a reminder comes before `to`: its next time, then on along a plain repeat, one mark a day at most. Days are this machine's, which are the owner's. */
 function times(task: ScheduleCatalogEntry, repeat: Repeat | undefined, to: number): string[] {
   const found: string[] = []
-  for (let at = new Date(task.scheduledAt); at.getTime() < to;) {
+  for (let at = new Date(task.scheduledAt); Number.isFinite(at.getTime()) && at.getTime() < to && found.length < 400;) {
     if (!repeat?.weekdays || repeat.weekdays.includes((at.getDay() + 6) % 7 + 1)) found.push(at.toISOString())
-    if (repeat?.ms) {
+    const prev = at.getTime()
+    if (repeat?.ms && repeat.ms > 0) {
       // The first of them on or after the next midnight.
-      const wait = new Date(at).setHours(24, 0, 0, 0) - at.getTime()
-      at = new Date(at.getTime() + Math.ceil(wait / repeat.ms) * repeat.ms)
-    } else if (repeat?.days) {
+      const wait = new Date(at).setHours(24, 0, 0, 0) - prev
+      at = new Date(prev + Math.max(1, Math.ceil(wait / repeat.ms)) * repeat.ms)
+    } else if (repeat?.days && repeat.days > 0) {
       at = new Date(at)
       at.setDate(at.getDate() + repeat.days)
     } else break
+    if (at.getTime() <= prev) break
   }
   return found
 }
@@ -229,6 +509,14 @@ const ENDED: Record<Work['state'], string> = { running: '还在做', done: '做�
 const SENT: Partial<Record<Delivery['kind'], string>> = { contact: '主动发的', relay: '转告的', chime: '在群里说的' }
 const OUTING: Record<string, string> = { complete: '带回了结果', failed: '没做成', interrupted: '中途停下', partial: '还没查完', running: '还在外面' }
 
+const compareDaily = (a: DailyPlan, b: DailyPlan) => {
+  if (a.day !== b.day) return a.day.localeCompare(b.day)
+  if (!a.time && b.time) return -1
+  if (a.time && !b.time) return 1
+  if (a.time && b.time && a.time !== b.time) return a.time.localeCompare(b.time)
+  return a.at.localeCompare(b.at)
+}
+
 export function calendar(host: Host) {
   const { mind } = host
   // Her finished plans, read whole from Core each time: kept a few minutes, so an open calendar does not
@@ -237,21 +525,136 @@ export function calendar(host: Host) {
   // Short-lived gather dedupe so concurrent widgets (<Today /> + <UseWeek />) share one Core read.
   const gatheredCache = new Map<string, { at: number; value: Promise<{ items: Item[]; partial: boolean }> }>()
   const invalidateCalendar = () => gatheredCache.clear()
-  // The marks, and the ids of the schedules kin_routine made.
-  const book = host.load<{ marks: Mark[]; routines: string[] }>('calendar.json', { marks: [], routines: [] })
-  const keep = () => host.save('calendar.json', book)
+  // Backward-compatible calendar.json: marks, routine ids, daily plans, tracked reminders, and applied background events.
+  const rawBook = host.load<Partial<CalendarBook>>('calendar.json', {})
+  const book: CalendarBook = {
+    marks: Array.isArray(rawBook.marks) ? rawBook.marks : [],
+    routines: Array.isArray(rawBook.routines) ? rawBook.routines : [],
+    routineMeta: rawBook.routineMeta && typeof rawBook.routineMeta === 'object' ? { ...rawBook.routineMeta } : {},
+    daily: Array.isArray(rawBook.daily) ? rawBook.daily : [],
+    reminders: Array.isArray(rawBook.reminders) ? rawBook.reminders : [],
+    appliedEvents: Array.isArray(rawBook.appliedEvents) ? rawBook.appliedEvents : [],
+  }
+  const pruneHistory = () => {
+    const cutoffMs = Date.now() - HISTORY_KEEP_DAYS * DAY
+    const cutoffDay = dayKey(new Date(cutoffMs))
+    book.daily = book.daily.filter((entry) => !entry.done || entry.day >= cutoffDay)
+    book.reminders = book.reminders.filter((entry) => {
+      const atMs = Date.parse(entry.at)
+      const fireMs = Date.parse(entry.fireAt)
+      return !Number.isFinite(atMs) || atMs >= cutoffMs || (Number.isFinite(fireMs) && fireMs >= cutoffMs)
+    })
+  }
+  const keep = () => {
+    pruneHistory()
+    host.save('calendar.json', book)
+  }
+  const applyingEvents = new Set<string>()
+
+  const directory = (): People => host.load<People>('people.json', {
+    people: [{ id: OWNER_ID, name: '', proactive: true, accounts: {} }],
+    groups: [],
+  })
+  const ownerNameOf = (dir: People) => dir.people.find((p) => p.id === OWNER_ID)?.name.trim() || '小光'
+  const labelOf = (recipient?: string, forModel = false, dir?: People): string => {
+    if (!recipient || recipient === 'own') return forModel ? '自己' : 'Kin'
+    const peopleDir = dir ?? directory()
+    if (recipient === OWNER_ID) return ownerNameOf(peopleDir)
+    const found = [...peopleDir.people, ...peopleDir.groups].find((entry) => entry.id === recipient)
+    if (found?.name.trim()) return found.name.trim()
+    return host.ctx.get('kin')?.nameOf(recipient) ?? recipient
+  }
+  const recipientOptions = () => {
+    const dir = directory()
+    return [
+      { id: 'own', name: 'Kin 自己' },
+      { id: OWNER_ID, name: ownerNameOf(dir) },
+      ...dir.people.filter((p) => p.id !== OWNER_ID).map((p) => ({ id: p.id, name: p.name.trim() || p.id })),
+      ...dir.groups.map((g) => ({ id: g.id, name: g.name.trim() || g.id, group: true })),
+    ]
+  }
+  function resolveRecipient(
+    input?: { recipient?: string; recipient_person_id?: string | null; target?: 'own' | 'owner' },
+    fallback = 'own',
+  ): string {
+    const raw = (input?.recipient_person_id ?? input?.recipient)?.trim()
+    if (!raw) {
+      if (input?.target === 'owner') return OWNER_ID
+      if (input?.target === 'own') return 'own'
+      return fallback
+    }
+    const lower = raw.toLowerCase()
+    if (lower === 'own' || lower === 'kin' || lower === 'agent:kin' || raw === '自己' || raw === '她自己' || raw === 'Kin 自己') return 'own'
+    if (lower === 'owner' || raw === OWNER_ID || raw === '主人' || raw === '小光') return OWNER_ID
+    const dir = directory()
+    const all = [...dir.people, ...dir.groups]
+    const byId = all.find((entry) => entry.id === raw)
+    if (byId) return byId.id
+    const byName = all.find((entry) => entry.name.trim() && entry.name.trim() === raw)
+    if (byName) return byName.id
+    throw new Error(`找不到提醒对象「${raw}」`)
+  }
+
   let resting: Promise<void> = Promise.resolve()
   /**
-   * Routines brought in line with the owner's freeze, one change at a time. Each reads the freeze when its turn
-   * comes, not when it was asked: a thaw that follows a freeze closely is what holds.
+   * Kin-owned schedules brought in line with the owner's freeze, one change at a time. Each reads the freeze when
+   * its turn comes, not when it was asked: a thaw that follows a freeze closely is what holds.
    */
-  const align = (routines: () => readonly string[]) => (resting = resting.then(async () => {
+  const align = (ids: () => readonly string[]) => (resting = resting.then(async () => {
+    const schedule = host.ctx.get('schedule')
+    if (!schedule) return
     const frozen = host.heartbeat.frozen
-    for (const id of routines()) {
-      await scheduler().edit({ id: id as ScheduleCatalogEntry['id'], action: 'update', patch: { active: !frozen } })
-        .catch((error: Error) => host.log(`calendar: a routine was not ${frozen ? 'rested' : 'resumed'}: ${error.message}`))
+    const catalog = await schedule.catalog().catch(() => null)
+    const byId = catalog ? new Map(catalog.map((task) => [String(task.id), task])) : null
+    let changed = false
+    const retirePastDue = async (id: string) => {
+      await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'delete' })
+        .catch((error: Error) => host.log(`calendar: past-due schedule not deleted on thaw: ${error.message}`))
+      for (const entry of book.daily) {
+        if (entry.scheduleId === id) {
+          entry.scheduleId = undefined
+          changed = true
+        }
+      }
+      for (const entry of book.reminders) {
+        if (entry.scheduleId === id) {
+          entry.scheduleId = undefined
+          changed = true
+        }
+      }
+    }
+    for (const id of [...new Set(ids())]) {
+      const existing = byId?.get(id)
+      if (byId && (!existing || existing.status === 'ended')) continue
+      if (!frozen && existing?.kind === 'at' && Date.parse(existing.scheduledAt) <= Date.now()) {
+        await retirePastDue(id)
+        continue
+      }
+      try {
+        await schedule.edit({ id: id as ScheduleCatalogEntry['id'], action: 'update', patch: { active: !frozen } })
+      } catch (error) {
+        const err = error as Error & { code?: string }
+        if (!frozen && (err.code === 'not_future' || /not_future|in the past|must be in the future/i.test(err.message))) {
+          await retirePastDue(id)
+        } else {
+          host.log(`calendar: a schedule was not ${frozen ? 'rested' : 'resumed'}: ${err.message}`)
+        }
+      }
+    }
+    if (changed) {
+      keep()
+      invalidateCalendar()
     }
   }))
+  const managedScheduleIds = () => [
+    ...book.routines,
+    ...book.daily.flatMap((entry) => (!entry.done && entry.scheduleId ? [entry.scheduleId] : [])),
+    ...book.reminders.flatMap((entry) => {
+      if (!entry.scheduleId) return []
+      const recipient = entry.recipient ?? (entry.target === 'owner' ? OWNER_ID : 'own')
+      return recipient !== OWNER_ID || entry.by === 'kin' ? [entry.scheduleId] : []
+    }),
+  ]
   const ours = (id: string) => book.routines.includes(id)
 
   // A one-time `at` into her desktop conversation is one the owner set by hand: her own tools only write RRULE.
@@ -262,6 +665,12 @@ export function calendar(host: Host) {
     const schedule = host.ctx.get('schedule')
     if (!schedule) throw new Error('这个 DSH 没有开定时提醒')
     return schedule
+  }
+
+  const deleteScheduleSilently = async (scheduleId: string | undefined, what: string) => {
+    if (!scheduleId) return
+    await host.ctx.get('schedule')?.edit({ id: scheduleId as ScheduleCatalogEntry['id'], action: 'delete' })
+      .catch((error: Error) => host.log(`calendar: ${what} schedule not deleted: ${error.message}`))
   }
 
   /**
@@ -279,12 +688,13 @@ export function calendar(host: Host) {
   }
 
   function mark({ from, to = from, text, by }: Pick<Mark, 'from' | 'text' | 'by'> & { to?: string }): Mark {
-    if (![from, to].every((day) => /^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(midnight(day).getTime()))) throw new Error('日期写成 2026-01-31 这样')
+    if (![from, to].every((day) => isValidCalendarDate(day))) throw new Error('日期写成 2026-01-31 这样')
     if (to < from) throw new Error('结束的那天要在开始那天之后')
     if (!text.trim()) throw new Error('写一句这段日子是什么')
     const added: Mark = { id: crypto.randomUUID().slice(0, 8), from, to, text: text.trim(), by, at: new Date().toISOString() }
     book.marks.push(added)
     keep()
+    invalidateCalendar()
     return added
   }
 
@@ -293,44 +703,485 @@ export function calendar(host: Host) {
     if (index < 0) return false
     book.marks.splice(index, 1)
     keep()
+    invalidateCalendar()
     return true
+  }
+
+  async function armDailySchedule(entry: DailyPlan): Promise<void> {
+    if (!entry.time || entry.done) return
+    const schedule = host.ctx.get('schedule')
+    if (!schedule) return
+    const eventDate = new Date(`${entry.day}T${entry.time}:00`)
+    const now = Date.now()
+    if (eventDate.getTime() <= now + 1_000) return
+    const desiredFire = eventDate.getTime() - (entry.remindBeforeMinutes ?? 0) * 60_000
+    const fireMs = desiredFire > now + 1_000 ? desiredFire : Math.min(eventDate.getTime(), now + 5_000)
+    const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
+    const recipient = entry.recipient ?? 'own'
+    const leadNote = entry.remindBeforeMinutes
+      ? `（提前 ${entry.remindBeforeMinutes} 分钟提醒，原定 ${entry.day} ${entry.time}）`
+      : `（${entry.day} ${entry.time}）`
+    const whoNote = recipient === 'own'
+      ? '这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。'
+      : `这件事的对象是「${labelOf(recipient, true)}」（${recipient}）。这是你自己的对话，在这里直接说话不会发给任何人；需要联系或提醒对方时，请核对对象后用 kin_tell（to 填 "${recipient}"），别发错人。`
+    const prompt = `你日程上的今日打算快到时间了${leadNote}：「${entry.text}」（编号 ${entry.id}）。${whoNote}做完后可以用 kin_daily_plan 把它勾选完成（action: "done", id: "${entry.id}"）。`
+    const task = await schedule.create({
+      title: entry.text.slice(0, 120),
+      prompt,
+      timing: { kind: 'at', at: new Date(fireMs).toISOString() },
+      target: { kind: 'session', sessionId: own.sessionId as SessionId },
+    })
+    entry.scheduleId = task.id
+    if (host.heartbeat.frozen) await align(() => [task.id])
+  }
+
+  function daily(day?: string): DailyPlan[] {
+    const targetDay = day?.trim() || dayKey(new Date())
+    if (!isValidCalendarDate(targetDay)) throw new Error('日期写成 2026-01-31 这样')
+    return book.daily.filter((entry) => entry.day === targetDay).sort(compareDaily)
+  }
+
+  async function addDaily(input: {
+    day?: string
+    text: string
+    time?: string
+    remindBeforeMinutes?: number
+    recipient?: string
+    by: 'kin' | 'owner'
+  }): Promise<DailyPlan> {
+    const targetDay = input.day?.trim() || dayKey(new Date())
+    if (!isValidCalendarDate(targetDay)) throw new Error('日期写成 2026-01-31 这样')
+    const text = input.text?.trim() ?? ''
+    if (!text) throw new Error('写一句打算做什么')
+    const time = input.time?.trim() ? normalizeTime(input.time) : undefined
+    const lead = time ? normalizeLeadMinutes(input.remindBeforeMinutes) : undefined
+    const recipient = resolveRecipient({ recipient: input.recipient }, 'own')
+    const entry: DailyPlan = {
+      id: crypto.randomUUID().slice(0, 8),
+      day: targetDay,
+      ...(time ? { time } : {}),
+      text,
+      done: false,
+      ...(lead ? { remindBeforeMinutes: lead } : {}),
+      recipient,
+      by: input.by,
+      at: new Date().toISOString(),
+    }
+    await armDailySchedule(entry)
+    book.daily.push(entry)
+    keep()
+    invalidateCalendar()
+    return entry
+  }
+
+  async function toggleDaily(id: string, done?: boolean): Promise<DailyPlan | null> {
+    const entry = book.daily.find((item) => item.id === id)
+    if (!entry) return null
+    const nextDone = done === undefined ? !entry.done : Boolean(done)
+    if (nextDone) {
+      const oldId = entry.scheduleId
+      if (oldId) await deleteScheduleSilently(oldId, 'daily')
+      entry.scheduleId = undefined
+      entry.done = true
+      entry.doneAt = new Date().toISOString()
+    } else {
+      const staged: DailyPlan = { ...entry, done: false, doneAt: undefined }
+      if (staged.time && !staged.scheduleId) await armDailySchedule(staged)
+      entry.done = false
+      entry.doneAt = undefined
+      entry.scheduleId = staged.scheduleId
+    }
+    keep()
+    invalidateCalendar()
+    return entry
+  }
+
+  async function removeDaily(id: string): Promise<boolean> {
+    const index = book.daily.findIndex((item) => item.id === id)
+    if (index < 0) return false
+    const [removed] = book.daily.splice(index, 1)
+    if (removed?.scheduleId) await deleteScheduleSilently(removed.scheduleId, 'daily')
+    keep()
+    invalidateCalendar()
+    return true
+  }
+
+  async function remind(input: {
+    at: string
+    text: string
+    target?: 'own' | 'owner'
+    recipient?: string
+    remindBeforeMinutes?: number
+    by: 'kin' | 'owner'
+  }): Promise<CalendarReminder> {
+    const text = input.text?.trim() ?? ''
+    if (!text) throw new Error('写一句要提醒什么，再选个时间')
+    const eventDate = parseAt(input.at)
+    const now = Date.now()
+    if (eventDate.getTime() <= now + 1_000) throw new Error('选一个还没到的时间')
+    const lead = normalizeLeadMinutes(input.remindBeforeMinutes)
+    const recipient = resolveRecipient({ recipient: input.recipient, target: input.target }, 'own')
+    const target: 'own' | 'owner' = recipient === OWNER_ID ? 'owner' : 'own'
+    const desiredFire = eventDate.getTime() - (lead ?? 0) * 60_000
+    const fireMs = desiredFire > now + 1_000 ? desiredFire : Math.min(eventDate.getTime(), now + 5_000)
+    const leadNote = lead ? `（提前 ${lead} 分钟提醒，原定 ${stamp(eventDate.toISOString())}）` : ''
+
+    let sessionId: string
+    let prompt: string
+    if (recipient === OWNER_ID) {
+      const app = await host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
+      sessionId = app.sessionId
+      const ownerLabel = labelOf(OWNER_ID, true)
+      prompt = input.by === 'owner'
+        ? `${ownerLabel}在你的日程页上给这个时间留了一句提醒${leadNote}：「${text}」。时间到了，去告诉${ownerLabel}（如果对方最近在微信或飞书且没开桌面页，顺手用 kin_tell，to 填 "${OWNER_ID}" 发过去）。`
+        : `你给${ownerLabel}（${OWNER_ID}）定下的提醒到时候了${leadNote}：「${text}」。时间到了，去告诉${ownerLabel}（如果对方最近在微信或飞书且没开桌面页，顺手用 kin_tell，to 填 "${OWNER_ID}" 发过去）。`
+    } else if (recipient === 'own') {
+      const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
+      sessionId = own.sessionId
+      prompt = `你给自己定的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，不是谁发来的消息；在这里说的话不会发给任何人，想告诉谁用 kin_tell。`
+    } else {
+      const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
+      sessionId = own.sessionId
+      const who = labelOf(recipient, true)
+      prompt = `你定下的一条给「${who}」（${recipient}）的提醒到时候了${leadNote}：「${text}」。这是你自己的对话，在这里直接说话不会发给任何人；请核对对象是「${who}」（${recipient}），用 kin_tell（to 填 "${recipient}"）提醒对方，别发错人。`
+    }
+
+    const task = await scheduler().create({
+      title: text.slice(0, 120),
+      prompt,
+      timing: { kind: 'at', at: new Date(fireMs).toISOString() },
+      target: { kind: 'session', sessionId: sessionId as SessionId },
+    })
+    const entry: CalendarReminder = {
+      id: crypto.randomUUID().slice(0, 8),
+      at: eventDate.toISOString(),
+      fireAt: new Date(fireMs).toISOString(),
+      text,
+      target,
+      recipient,
+      ...(lead ? { remindBeforeMinutes: lead } : {}),
+      scheduleId: task.id,
+      by: input.by,
+      createdAt: new Date().toISOString(),
+    }
+    book.reminders.push(entry)
+    keep()
+    invalidateCalendar()
+    if ((recipient !== OWNER_ID || input.by === 'kin') && host.heartbeat.frozen) {
+      await align(() => [task.id])
+    }
+    return entry
+  }
+
+  async function unremind(id: string): Promise<boolean> {
+    const index = book.reminders.findIndex((item) => item.id === id || item.scheduleId === id)
+    if (index < 0) return false
+    const [removed] = book.reminders.splice(index, 1)
+    if (removed?.scheduleId) await deleteScheduleSilently(removed.scheduleId, 'reminder')
+    keep()
+    invalidateCalendar()
+    return true
+  }
+
+  function routinePrompt(what: string, when: string, recipient: string): string {
+    const clean = what.trim()
+    if (recipient === 'own') {
+      return `你给自己定下的打算到时候了（${when}）：「${clean}」。这是你自己的对话，不是谁发来的消息；这一轮是你自己的，`
+        + '在这里说的话不会发给任何人，想告诉谁，用 kin_tell。这个打算不想要了，可以用 kin_routine 去掉。'
+    }
+    const who = labelOf(recipient, true)
+    return `一项给「${who}」（${recipient}）的例行提醒到时候了（${when}）：「${clean}」。这是你自己的对话，在这里直接说话不会发给任何人；`
+      + `需要提醒对方时请核对对象后用 kin_tell（to 填 "${recipient}"），别发错人。`
+  }
+
+  function routineTimeOf(task: ScheduleCatalogEntry): string {
+    if ((task.kind === 'daily' || task.kind === 'weekly') && typeof task.time === 'string') {
+      const m = /^(\d{2}:\d{2})/.exec(task.time)
+      if (m) return m[1]!
+    }
+    const d = new Date(task.scheduledAt)
+    return Number.isFinite(d.getTime()) ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '09:00'
+  }
+
+  function formatRoutine(task: ScheduleCatalogEntry, peopleDir: People): RoutineView {
+    const hhmm = routineTimeOf(task)
+    const meta = book.routineMeta?.[task.id]
+    const repeat = repeatOf(task)
+    const rule = meta?.rule ?? (
+      task.kind === 'daily' ? `daily ${hhmm}`
+        : task.kind === 'weekly' ? `weekly ${task.weekdays.join(',')} ${hhmm}`
+          : task.kind === 'rrule' ? task.rrule
+            : `daily ${hhmm}`
+    )
+    const recipient = meta?.recipient ?? 'own'
+    const nextMs = Date.parse(task.scheduledAt)
+    return {
+      id: task.id,
+      title: task.title,
+      rule,
+      label: `${repeat?.words ?? '重复'} ${hhmm}`,
+      active: task.status === 'active',
+      recipient,
+      recipientLabel: labelOf(recipient, false, peopleDir),
+      ...(Number.isFinite(nextMs) ? { nextAt: nextMs } : {}),
+    }
+  }
+
+  async function listRoutines(): Promise<RoutineView[]> {
+    const schedule = host.ctx.get('schedule')
+    if (!schedule) return []
+    const tasks = await schedule.catalog().catch(() => [] as ScheduleCatalogEntry[])
+    const peopleDir = directory()
+    return tasks
+      .filter((task) => ours(task.id) && task.status !== 'ended')
+      .map((task) => formatRoutine(task, peopleDir))
+  }
+
+  async function routine(what: string, time: string, weekdays?: number[], recipientInput?: string): Promise<ScheduleCatalogEntry> {
+    if (!what.trim()) throw new Error('写一句到时候想做什么')
+    const normalized = normalizeTime(time)
+    const cleanWeekdays = weekdays?.length
+      ? [...new Set(weekdays.map(Number))].sort((a, b) => a - b)
+      : undefined
+    if (cleanWeekdays?.some((d) => !Number.isInteger(d) || d < 1 || d > 7)) {
+      throw new Error('星期填 1 到 7（1 是周一，7 是周日）')
+    }
+    const recipient = resolveRecipient({ recipient: recipientInput }, 'own')
+    const clock = normalized + ':00'
+    const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
+    const when = (cleanWeekdays?.length ? weekly(cleanWeekdays) : '每天') + ' ' + normalized
+    const task = await scheduler().create({
+      title: what.trim().slice(0, 120),
+      // Model-facing: 你 is Kin. DSH frames it as a scheduled message; this says whose it is.
+      prompt: routinePrompt(what, when, recipient),
+      timing: cleanWeekdays?.length ? { kind: 'weekly', weekly: { time: clock, time_zone, weekdays: cleanWeekdays } } : { kind: 'daily', daily: { time: clock, time_zone } },
+      target: { kind: 'session', sessionId: own.sessionId as SessionId },
+    })
+    book.routines.push(task.id)
+    book.routineMeta ??= {}
+    book.routineMeta[task.id] = {
+      recipient,
+      rule: cleanWeekdays?.length ? `weekly ${cleanWeekdays.join(',')} ${normalized}` : `daily ${normalized}`,
+    }
+    keep()
+    invalidateCalendar()
+    // One made while she is frozen waits for the thaw like the others.
+    if (host.heartbeat.frozen) await align(() => [task.id])
+    return task
+  }
+
+  async function unroutine(id: string): Promise<boolean> {
+    if (!ours(id)) return false
+    await scheduler().edit({ id: id as ScheduleCatalogEntry['id'], action: 'delete' })
+    book.routines = book.routines.filter((routineId) => routineId !== id)
+    if (book.routineMeta) delete book.routineMeta[id]
+    keep()
+    invalidateCalendar()
+    return true
+  }
+
+  async function applyChanges(eventId: string, changes: CalendarChange[]): Promise<{ applied: number; skipped: number; errors: string[] }> {
+    if (!eventId || !Array.isArray(changes) || !changes.length) return { applied: 0, skipped: 0, errors: [] }
+    if (book.appliedEvents.includes(eventId) || applyingEvents.has(eventId)) {
+      return { applied: 0, skipped: changes.length, errors: [] }
+    }
+    applyingEvents.add(eventId)
+    let applied = 0
+    const errors: string[] = []
+    try {
+      for (const change of changes) {
+        try {
+          if (!change || typeof change !== 'object') throw new Error('invalid calendar change')
+          if (change.kind === 'daily_plan') {
+            if (change.action === 'add') {
+              const recipient = resolveRecipient({ recipient_person_id: change.recipient_person_id, target: change.target }, 'own')
+              await addDaily({
+                day: change.day,
+                text: change.text ?? '',
+                time: change.time,
+                remindBeforeMinutes: change.remind_before_minutes,
+                recipient,
+                by: 'kin',
+              })
+            } else if (change.action === 'complete') {
+              if (!change.id) throw new Error('daily_plan complete missing id')
+              const updated = await toggleDaily(change.id, true)
+              if (!updated) throw new Error(`daily_plan not found: ${change.id}`)
+            } else if (change.action === 'remove') {
+              if (!change.id) throw new Error('daily_plan remove missing id')
+              if (!(await removeDaily(change.id))) throw new Error(`daily_plan not found: ${change.id}`)
+            } else {
+              throw new Error(`unsupported daily_plan action: ${String(change.action)}`)
+            }
+          } else if (change.kind === 'mark') {
+            if (change.action === 'add') {
+              const from = change.from_day ?? change.day ?? ''
+              mark({ from, to: change.to_day ?? from, text: change.text ?? '', by: 'kin' })
+            } else if (change.action === 'remove') {
+              if (!change.id) throw new Error('mark remove missing id')
+              if (!unmark(change.id)) throw new Error(`mark not found: ${change.id}`)
+            } else {
+              throw new Error(`unsupported mark action: ${String(change.action)}`)
+            }
+          } else if (change.kind === 'reminder') {
+            if (change.action === 'add') {
+              const recipient = resolveRecipient({ recipient_person_id: change.recipient_person_id, target: change.target }, 'own')
+              await remind({
+                at: change.at ?? '',
+                text: change.text ?? '',
+                target: recipient === OWNER_ID ? 'owner' : 'own',
+                recipient,
+                remindBeforeMinutes: change.remind_before_minutes,
+                by: 'kin',
+              })
+            } else if (change.action === 'remove') {
+              if (!change.id) throw new Error('reminder remove missing id')
+              if (!(await unremind(change.id))) throw new Error(`reminder not found: ${change.id}`)
+            } else {
+              throw new Error(`unsupported reminder action: ${String(change.action)}`)
+            }
+          } else if (change.kind === 'routine') {
+            if (change.action === 'add') {
+              await routine(change.text ?? '', change.time ?? '', change.weekdays)
+            } else if (change.action === 'remove') {
+              if (!change.id) throw new Error('routine remove missing id')
+              if (!(await unroutine(change.id))) throw new Error(`routine not found: ${change.id}`)
+            } else {
+              throw new Error(`unsupported routine action: ${String(change.action)}`)
+            }
+          } else {
+            throw new Error(`unsupported calendar change kind: ${String((change as { kind?: unknown }).kind)}`)
+          }
+          applied++
+        } catch (error) {
+          const message = (error as Error).message || String(error)
+          errors.push(`${change?.kind ?? 'unknown'}.${change?.action ?? 'unknown'}: ${message}`)
+          host.log(`calendar: applyChanges(${eventId}) item failed: ${message}`)
+        }
+      }
+      if (applied > 0 || errors.length === 0) {
+        book.appliedEvents = [...book.appliedEvents, eventId].slice(-MAX_APPLIED_EVENTS)
+        keep()
+      }
+      invalidateCalendar()
+      return { applied, skipped: 0, errors }
+    } finally {
+      applyingEvents.delete(eventId)
+    }
   }
 
   /** Everything between `from` and `to`, and what is open now; `ahead` leaves out what is behind. One source failing leaves the rest. */
   async function gather(from: number, to: number, ahead = false) {
     let partial = false
-    const today = dayKey(new Date())
+    const now = Date.now()
+    const today = dayKey(new Date(now))
     const read = (what: string, source: () => Item[] | Promise<Item[]>) => Promise.resolve().then(source).catch((error: Error) => {
       host.log(`calendar: ${what} not read: ${error.message}`)
       partial = true
       return [] as Item[]
     })
-    const behind = !ahead && from < Date.now()
+    const behind = !ahead && from < now
 
     /** Her pages of one kind, which Core gives newest first, back to `from`. */
     const back = async <T extends { at: string }>(action: string, key: string) => {
       const found: T[] = []
-      for (let cursor: number | null = 0; cursor !== null;) {
-        const page: { cursor: number | null } & Record<string, any> = await mind.call(action, { limit: 50, cursor })
+      for (let cursor: number | null | undefined = 0; cursor != null;) {
+        const page: { cursor?: number | null } & Record<string, any> = await mind.call(action, { limit: 50, cursor })
         found.push(...page[key])
         cursor = Date.parse(page[key].at(-1)?.at) >= from ? page.cursor : null
       }
       return found
     }
 
+    const dailyScheduleIds = new Set(book.daily.flatMap((entry) => (entry.scheduleId ? [entry.scheduleId] : [])))
+    const trackedBySchedule = new Map(book.reminders.flatMap((entry) => (entry.scheduleId ? [[entry.scheduleId, entry] as const] : [])))
+    const peopleDir = directory()
+
+    const reminderItem = (rem: CalendarReminder, status: 'active' | 'paused' | 'ended', preReminded = false): Item => {
+      const recipient = rem.recipient ?? (rem.target === 'owner' ? OWNER_ID : 'own')
+      const eventPast = Date.parse(rem.at) <= now
+      const note = status === 'paused' ? '已暂停' : (preReminded && !eventPast ? '已提前提醒' : undefined)
+      return {
+        id: 'reminder:' + rem.id,
+        kind: 'reminder',
+        at: rem.at,
+        title: rem.text,
+        note,
+        done: (status === 'ended' && eventPast) ? true : undefined,
+        schedule: status !== 'ended' ? rem.scheduleId : undefined,
+        reminderId: rem.id,
+        remindBeforeMinutes: rem.remindBeforeMinutes,
+        target: rem.target,
+        recipient,
+        recipientName: labelOf(recipient, false, peopleDir),
+        by: rem.by,
+      }
+    }
+
     const found = await Promise.all([
-      // Reminders: DSH schedules that involve one of her conversations; the ones kin_routine made are her own routines.
+      // Reminders & routines: DSH schedules that involve one of her conversations, merged with tracked reminders
+      // (skipping daily-plan schedules, which are emitted as `daily` items below).
       read('reminders', async () => {
+        const scheduleService = host.ctx.get('schedule')
+        if (!scheduleService) {
+          return book.reminders.map((rem) => {
+            const fired = Date.parse(rem.fireAt) <= now
+            return reminderItem(rem, fired ? 'ended' : 'active', fired)
+          })
+        }
         const hers = new Set<string>(Object.values(host.conversations()).map((entry) => entry.sessionId))
-        const tasks = await host.ctx.get('schedule')?.catalog() ?? []
-        return tasks.filter((task) => task.involvedSessionIds.some((id) => hers.has(id))).flatMap((task): Item[] => {
+        const tasks = await scheduleService.catalog()
+        const seenScheduleIds = new Set<string>()
+        const fromSchedules = tasks.filter((task) => task.involvedSessionIds.some((id) => hers.has(id))).flatMap((task): Item[] => {
+          seenScheduleIds.add(task.id)
+          if (dailyScheduleIds.has(task.id)) return []
+          const tracked = trackedBySchedule.get(task.id)
+          if (tracked) {
+            const preReminded = Boolean(task.lastDelivery) || task.status === 'ended'
+            return [reminderItem(tracked, task.status, preReminded)]
+          }
           const repeat = repeatOf(task)
-          const item = { kind: (ours(task.id) ? 'routine' : 'reminder') as Kind, title: task.title, note: repeat?.words }
+          const isRoutine = ours(task.id)
+          const ownerDirect = !isRoutine && byHand(task)
+          const item: Omit<Item, 'id'> = {
+            kind: isRoutine ? 'routine' : 'reminder',
+            title: task.title,
+            note: repeat?.words,
+            ...(ownerDirect ? { recipient: OWNER_ID, recipientName: labelOf(OWNER_ID, false, peopleDir), target: 'owner' as const } : {}),
+          }
           return [
             ...(task.lastDelivery ? [{ ...item, id: `${task.id}@${task.lastDelivery.scheduledAt}`, at: task.lastDelivery.scheduledAt, done: true as const }] : []),
-            ...(task.status === 'active' ? times(task, repeat, to).map((at) => ({ ...item, id: `${task.id}@${at}`, at, schedule: byHand(task) ? task.id : undefined })) : []),
+            ...(task.status === 'active' ? times(task, repeat, to).map((at) => ({ ...item, id: `${task.id}@${at}`, at, schedule: ownerDirect ? task.id : undefined })) : []),
           ]
         })
+        // Include tracked reminders missing from catalog: past ones as ended, future ones flagged clearly rather than dropped.
+        const absent = book.reminders
+          .filter((rem) => !rem.scheduleId || !seenScheduleIds.has(rem.scheduleId))
+          .map((rem) => {
+            if (Date.parse(rem.fireAt) <= now) return reminderItem(rem, 'ended', Boolean(rem.scheduleId))
+            return { ...reminderItem(rem, 'paused', false), note: '提醒任务已失效' }
+          })
+        return [...fromSchedules, ...absent]
+      }),
+      // Checkable daily plan items.
+      book.daily.map((entry): Item => {
+        const recipient = entry.recipient ?? 'own'
+        const checked = Boolean(entry.done)
+        return {
+          id: 'daily:' + entry.id,
+          kind: 'daily',
+          at: entry.time ? `${entry.day}T${entry.time}:00` : entry.day,
+          title: entry.text,
+          note: checked && entry.doneAt ? `完成于 ${stamp(entry.doneAt)}` : undefined,
+          done: checked ? true : undefined,
+          daily: entry.id,
+          checked,
+          remindBeforeMinutes: entry.remindBeforeMinutes,
+          recipient,
+          recipientName: labelOf(recipient, false, peopleDir),
+          by: entry.by,
+        }
       }),
       read('held replies', () => host.load<Held[]>('replies.json', []).map((reply) => (
         { id: 'held:' + reply.inputId, kind: 'held', at: reply.due, title: `「${line(reply.text)}」`, note: reply.reason }))),
@@ -379,8 +1230,8 @@ export function calendar(host: Host) {
         read('finished plans', async () => {
           if (finished && Date.now() - finished.at < 5 * 60_000) return finished.items
           const plans: Plan[] = []
-          for (let cursor: number | null = 0; cursor !== null;) {
-            const page: { plans: Plan[]; next_cursor: number | null } = await mind.call('autonomous-plans', { status: 'completed', limit: 100, cursor })
+          for (let cursor: number | null | undefined = 0; cursor != null;) {
+            const page: { plans: Plan[]; next_cursor?: number | null } = await mind.call('autonomous-plans', { status: 'completed', limit: 100, cursor })
             plans.push(...page.plans)
             cursor = page.next_cursor
           }
@@ -401,6 +1252,82 @@ export function calendar(host: Host) {
     return { items: found.flat().filter((item) => item.open || (item.at && timeOf(item) < to && (item.at.length === 10 ? over(item) : timeOf(item) + 1) > from)), partial }
   }
 
+  async function reviewContext(now = new Date()): Promise<string> {
+    const today = dayKey(now)
+    const tomorrow = dayAfter(today)
+    const nowMs = now.getTime()
+    const horizonMs = nowMs + 2 * DAY
+    const sections: string[] = []
+    const peopleDir = directory()
+
+    const dailyItems = book.daily
+      .filter((entry) => entry.day >= today && entry.day <= tomorrow)
+      .sort(compareDaily)
+    if (dailyItems.length) {
+      sections.push(
+        '今日与明日打算（daily_plan）：\n' + dailyItems.map((entry) => {
+          const recipient = entry.recipient ?? 'own'
+          const who = `${recipient}(${labelOf(recipient, true, peopleDir)})`
+          const lead = entry.remindBeforeMinutes ? `（提前 ${entry.remindBeforeMinutes} 分钟提醒）` : ''
+          return `- [${entry.done ? '已完成' : '未完成'}] id=${entry.id} ${entry.day} ${entry.time ?? '全天'}「${entry.text}」[对象=${who}]${lead}`
+        }).join('\n'),
+      )
+    }
+
+    const upcomingReminders = book.reminders
+      .filter((entry) => Date.parse(entry.at) >= nowMs)
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+      .slice(0, 20)
+    if (upcomingReminders.length) {
+      sections.push(
+        '待触发的提醒（reminder）：\n' + upcomingReminders.map((entry) => {
+          const recipient = entry.recipient ?? (entry.target === 'owner' ? OWNER_ID : 'own')
+          const who = `${recipient}(${labelOf(recipient, true, peopleDir)})`
+          const lead = entry.remindBeforeMinutes ? `（提前 ${entry.remindBeforeMinutes} 分钟提醒）` : ''
+          return `- id=${entry.id} ${stamp(entry.at)}「${entry.text}」[对象=${who}]${lead}`
+        }).join('\n'),
+      )
+    }
+
+    const activeMarks = book.marks
+      .filter((entry) => entry.to >= today)
+      .sort((a, b) => a.from.localeCompare(b.from))
+      .slice(0, 15)
+    if (activeMarks.length) {
+      sections.push(
+        '记着的日子（mark）：\n' + activeMarks.map((entry) => (
+          `- id=${entry.id} ${entry.from}${entry.to !== entry.from ? '~' + entry.to : ''}「${entry.text}」${entry.by === 'owner' ? '（小光记的）' : ''}`
+        )).join('\n'),
+      )
+    }
+
+    const activeRoutines = await host.ctx.get('schedule')?.catalog()
+      .then((tasks) => tasks.filter((task) => ours(task.id)))
+      .catch(() => [] as ScheduleCatalogEntry[]) ?? []
+    if (activeRoutines.length) {
+      sections.push(
+        '常做的打算（routine）：\n' + activeRoutines.map((task) => (
+          `- id=${task.id} ${repeatOf(task)?.words ?? '重复'}「${task.title}」（${task.status === 'active' ? '下一次 ' + stamp(task.scheduledAt) : '停着'}）`
+        )).join('\n'),
+      )
+    }
+
+    const gathered = await gather(nowMs, horizonMs, true)
+      .catch((error: Error) => (host.log('calendar: reviewContext gather skipped: ' + error.message), { items: [] as Item[], partial: true }))
+    const otherUpcoming = gathered.items.filter((item) => (
+      item.at && !item.done && item.kind !== 'review' && item.kind !== 'daily' && item.kind !== 'period'
+      && item.kind !== 'routine' && !item.reminderId
+      && (item.at.length === 10 || timeOf(item) >= nowMs)
+    ))
+    if (otherUpcoming.length) {
+      sections.push('接下来两天的其他日程：\n' + agenda(otherUpcoming))
+    }
+
+    if (!sections.length) return ''
+    return `当前日程与今日打算（今天 ${today}；如需增改、勾选完成或移除，可在 calendar_changes 里引用下列 id；涉及具体对象时 recipient_person_id 必须写准确编号，自己写 "own"）：\n`
+      + sections.join('\n\n')
+  }
+
   host.ctx.provide('kinCalendar', {
     items: async (from, to, ahead) => (await gather(from.getTime(), to.getTime(), ahead)).items,
     // Model-facing: 你 is Kin. What the owner marked is named as the owner's words.
@@ -416,78 +1343,321 @@ export function calendar(host: Host) {
     mark,
     unmark,
     routines: async () => (await scheduler().catalog()).filter((task) => ours(task.id)),
-    async routine(what, time, weekdays) {
-      if (!what.trim()) throw new Error('写一句到时候想做什么')
-      if (!/^\d{1,2}:\d{2}$/.test(time)) throw new Error('时间写成 21:30 这样')
-      const clock = time.padStart(5, '0') + ':00'
-      const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone
-      const own = await host.conversation('own', { channel: 'own', title: 'KIN 自己的事：出门和创作' })
-      const when = (weekdays?.length ? weekly([...weekdays].sort((a, b) => a - b)) : '每天') + ' ' + clock.slice(0, 5)
-      const task = await scheduler().create({
-        title: what.trim().slice(0, 120),
-        // Model-facing: 你 is Kin. DSH frames it as a scheduled message; this says whose it is.
-        prompt: `你给自己定下的打算到时候了（${when}）：「${what.trim()}」。这是你自己的对话，不是谁发来的消息；这一轮是你自己的，`
-          + '在这里说的话不会发给任何人，想告诉谁，用 kin_tell。这个打算不想要了，可以用 kin_routine 去掉。',
-        timing: weekdays?.length ? { kind: 'weekly', weekly: { time: clock, time_zone, weekdays } } : { kind: 'daily', daily: { time: clock, time_zone } },
-        target: { kind: 'session', sessionId: own.sessionId as SessionId },
-      })
-      book.routines.push(task.id)
-      keep()
-      // One made while she is frozen waits for the thaw like the others.
-      if (host.heartbeat.frozen) await align(() => [task.id])
-      return task
-    },
-    rest: () => align(() => book.routines),
-    async unroutine(id) {
-      if (!ours(id)) return false
-      await scheduler().edit({ id: id as ScheduleCatalogEntry['id'], action: 'delete' })
-      book.routines = book.routines.filter((routine) => routine !== id)
-      keep()
-      return true
-    },
+    routine,
+    unroutine,
+    daily,
+    addDaily,
+    toggleDaily,
+    removeDaily,
+    reminders: () => [...book.reminders].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)),
+    remind,
+    unremind,
+    applyChanges,
+    reviewContext,
+    recipientLabel: (recipient?: string) => labelOf(recipient, true),
+    rest: () => align(managedScheduleIds),
   } satisfies KinCalendar)
+
+  // Reconcile freeze state on startup (e.g. a one-shot paused before restart that expired, or drift across restarts).
+  void host.ready?.then?.(() => align(managedScheduleIds), () => {})
 
   host.route('/api/kin/calendar', {
     GET: async (request) => {
       const query = new URL(request.url).searchParams
-      const from = Date.parse(query.get('from')!)
-      const to = Date.parse(query.get('to')!)
+      const from = Date.parse(query.get('from') ?? '')
+      const to = Date.parse(query.get('to') ?? '')
+      if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from || to - from > MAX_CALENDAR_RANGE_DAYS * DAY) {
+        throw badRequest('日程查询的日期范围无效')
+      }
       const ahead = query.has('ahead')
       const key = `${from}:${to}:${ahead}`
+      const nowMs = Date.now()
       const hit = gatheredCache.get(key)
-      if (hit && Date.now() - hit.at < 5_000) return hit.value
-      const pending = gather(from, to, ahead).catch((err) => { gatheredCache.delete(key); throw err })
-      gatheredCache.set(key, { at: Date.now(), value: pending })
-      return pending
+      const result = hit && nowMs - hit.at < GATHER_CACHE_TTL_MS
+        ? await hit.value
+        : await (() => {
+            for (const [k, entry] of gatheredCache) {
+              if (nowMs - entry.at >= GATHER_CACHE_TTL_MS) gatheredCache.delete(k)
+            }
+            while (gatheredCache.size >= GATHER_CACHE_MAX) {
+              const oldest = gatheredCache.keys().next().value
+              if (oldest === undefined) break
+              gatheredCache.delete(oldest)
+            }
+            const pending = gather(from, to, ahead).catch((err) => { gatheredCache.delete(key); throw err })
+            gatheredCache.set(key, { at: nowMs, value: pending })
+            return pending
+          })()
+      return { ...result, recipients: recipientOptions(), routines: await listRoutines() }
     },
-    // The owner leaves her a reminder for a time (`at`, `text`), or takes back one left here (`remove`); marks a
-    // stretch of days (`from`, `to`, `text`), or takes one off (`unmark`).
+    // The owner creates/toggles/edits/removes daily plans, reminders, routines, and stretches of days.
     POST: async (request) => {
-      invalidateCalendar()
-      const { at, text, remove, from, to, unmark: off } = await host.body<{ at: string; text: string; remove: string; from: string; to: string; unmark: string }>(request)
-      if (off) return { removed: unmark(off) }
-      if (from) {
-        const added = mark({ from, to, text: text ?? '', by: 'owner' })
-        await remember(`我在你的日程页上记了一段日子：${daysOf(added)}「${added.text}」`)
-        return { saved: true }
+      const payload = await host.body<{
+        kind: 'routine' | 'edit'
+        action: 'create' | 'update' | 'toggle' | 'delete'
+        id: string
+        entryKind: 'daily' | 'reminder' | 'mark'
+        title: string
+        rule: string
+        active: boolean
+        date: string
+        at: string
+        text: string
+        remove: string
+        removeReminder: string
+        from: string
+        to: string
+        unmark: string
+        remindBeforeMinutes: number | null
+        recipient: string
+        daily: { day?: string; text?: string; time?: string; remindBeforeMinutes?: number; recipient?: string } | boolean
+        day: string
+        time: string
+        toggleDaily: string
+        done: boolean
+        removeDaily: string
+      }>(request)
+      try {
+        if (payload.kind === 'routine') {
+          const action = payload.action
+          if (action === 'create') {
+            const title = typeof payload.title === 'string' ? payload.title.trim() : ''
+            if (!title) throw badRequest('写一句例行要做什么')
+            const parsed = parseRoutineRule(typeof payload.rule === 'string' ? payload.rule : '')
+            const task = await routine(title, parsed.time, parsed.weekdays, payload.recipient)
+            if (payload.active === false) {
+              await scheduler().edit({ id: task.id, action: 'update', patch: { active: false } })
+            }
+            const refreshed = await scheduler().view({ id: task.id }).catch(() => task)
+            const entry = 'code' in refreshed ? task : refreshed
+            return { saved: true, routine: formatRoutine(entry, directory()) }
+          }
+          if (action === 'delete') {
+            if (!payload.id) throw badRequest('缺少例行编号')
+            if (!(await unroutine(payload.id))) throw badRequest('没有这个例行安排')
+            return { removed: true }
+          }
+          if (action === 'toggle') {
+            if (!payload.id || !ours(payload.id)) throw badRequest('没有这个例行安排')
+            const schedule = scheduler()
+            const current = await schedule.view({ id: payload.id as ScheduleCatalogEntry['id'] })
+            if ('code' in current) throw badRequest('没有这个例行安排')
+            const nextActive = typeof payload.active === 'boolean' ? payload.active : current.status !== 'active'
+            const updated = await schedule.edit({ id: current.id, action: 'update', patch: { active: nextActive } })
+            const entry = 'code' in updated || 'deleted' in updated
+              ? { ...current, status: nextActive ? 'active' as const : 'paused' as const }
+              : updated
+            return { saved: true, routine: formatRoutine(entry, directory()) }
+          }
+          if (action === 'update') {
+            if (!payload.id || !ours(payload.id)) throw badRequest('没有这个例行安排')
+            const schedule = scheduler()
+            const current = await schedule.view({ id: payload.id as ScheduleCatalogEntry['id'] })
+            if ('code' in current) throw badRequest('没有这个例行安排')
+            const nextTitle = payload.title !== undefined ? payload.title.trim() : current.title
+            if (!nextTitle) throw badRequest('例行内容不能为空')
+            const existingMeta = book.routineMeta?.[current.id]
+            const nextRecipient = payload.recipient !== undefined
+              ? resolveRecipient({ recipient: payload.recipient }, 'own')
+              : (existingMeta?.recipient ?? 'own')
+            const parsed = payload.rule !== undefined
+              ? parseRoutineRule(payload.rule)
+              : parseRoutineRule(formatRoutine(current, directory()).rule)
+            const clock = parsed.time + ':00'
+            const time_zone = Intl.DateTimeFormat().resolvedOptions().timeZone
+            const when = (parsed.weekdays?.length ? weekly(parsed.weekdays) : '每天') + ' ' + parsed.time
+            const patch = {
+              title: nextTitle.slice(0, 120),
+              prompt: routinePrompt(nextTitle, when, nextRecipient),
+              timing: parsed.weekdays?.length
+                ? { kind: 'weekly' as const, weekly: { time: clock, time_zone, weekdays: parsed.weekdays } }
+                : { kind: 'daily' as const, daily: { time: clock, time_zone } },
+              ...(typeof payload.active === 'boolean' ? { active: payload.active } : {}),
+            }
+            const updated = await schedule.edit({ id: current.id, action: 'update', patch })
+            if ('code' in updated) throw badRequest('更新例行失败：' + updated.code)
+            if ('deleted' in updated) throw badRequest('例行已被删除')
+            book.routineMeta ??= {}
+            book.routineMeta[current.id] = { recipient: nextRecipient, rule: parsed.rule }
+            keep()
+            return { saved: true, routine: formatRoutine(updated, directory()) }
+          }
+          throw badRequest('不支持的例行操作')
+        }
+        if (payload.kind === 'edit') {
+          const rawId = typeof payload.id === 'string' ? payload.id.trim() : ''
+          const entryKind = payload.entryKind
+          if (!rawId || !entryKind) throw badRequest('缺少要编辑的条目编号或类型')
+          if (entryKind === 'daily') {
+            const cleanId = rawId.replace(/^daily:/, '')
+            const entry = book.daily.find((item) => item.id === cleanId)
+            if (!entry) throw badRequest('没有这个今日打算')
+            const nextText = payload.title !== undefined ? payload.title.trim() : entry.text
+            if (!nextText) throw badRequest('打算内容不能为空')
+            let nextDay = entry.day
+            let nextTime = entry.time
+            if (payload.date !== undefined) {
+              const d = payload.date.trim()
+              if (!isValidCalendarDate(d)) throw badRequest('日期写成 2026-01-31 这样')
+              nextDay = d
+            }
+            if (payload.at !== undefined) {
+              const rawAt = payload.at.trim()
+              if (!rawAt) {
+                nextTime = undefined
+              } else {
+                const dt = /^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}:\d{2}(?::\d{2})?)$/.exec(rawAt)
+                if (dt) {
+                  if (!isValidCalendarDate(dt[1]!)) throw badRequest('日期写成 2026-01-31 这样')
+                  if (payload.date === undefined) nextDay = dt[1]!
+                  nextTime = normalizeTime(dt[2]!)
+                } else {
+                  nextTime = normalizeTime(rawAt)
+                }
+              }
+            }
+            const nextLead = nextTime
+              ? (payload.remindBeforeMinutes !== undefined
+                  ? normalizeLeadMinutes(payload.remindBeforeMinutes ?? undefined)
+                  : entry.remindBeforeMinutes)
+              : undefined
+            const nextRecipient = payload.recipient !== undefined
+              ? resolveRecipient({ recipient: payload.recipient }, 'own')
+              : (entry.recipient ?? 'own')
+            const staged: DailyPlan = {
+              ...entry,
+              day: nextDay,
+              text: nextText,
+              recipient: nextRecipient,
+              scheduleId: undefined,
+            }
+            if (nextTime) staged.time = nextTime
+            else delete staged.time
+            if (nextLead) staged.remindBeforeMinutes = nextLead
+            else delete staged.remindBeforeMinutes
+            if (!staged.done && staged.time) await armDailySchedule(staged)
+            const oldScheduleId = entry.scheduleId
+            if (oldScheduleId) await deleteScheduleSilently(oldScheduleId, 'daily')
+            Object.assign(entry, staged)
+            if (!staged.time) delete entry.time
+            if (!staged.remindBeforeMinutes) delete entry.remindBeforeMinutes
+            if (!staged.scheduleId) delete entry.scheduleId
+            keep()
+            return { saved: true, daily: entry }
+          }
+          if (entryKind === 'reminder') {
+            const cleanId = rawId.replace(/^reminder:/, '')
+            const index = book.reminders.findIndex((item) => item.id === cleanId || item.scheduleId === cleanId)
+            if (index < 0) throw badRequest('没有这个提醒')
+            const existing = book.reminders[index]!
+            const nextText = payload.title !== undefined ? payload.title.trim() : existing.text
+            if (!nextText) throw badRequest('提醒内容不能为空')
+            const nextAtRaw = payload.at?.trim() || (payload.date ? `${payload.date.trim()}T${pad(new Date(existing.at).getHours())}:${pad(new Date(existing.at).getMinutes())}` : existing.at)
+            const nextRecipient = payload.recipient !== undefined
+              ? resolveRecipient({ recipient: payload.recipient }, existing.recipient ?? (existing.target === 'owner' ? OWNER_ID : 'own'))
+              : (existing.recipient ?? (existing.target === 'owner' ? OWNER_ID : 'own'))
+            const nextLead = payload.remindBeforeMinutes !== undefined
+              ? normalizeLeadMinutes(payload.remindBeforeMinutes ?? undefined)
+              : existing.remindBeforeMinutes
+            const created = await remind({
+              at: nextAtRaw,
+              text: nextText,
+              target: nextRecipient === OWNER_ID ? 'owner' : 'own',
+              recipient: nextRecipient,
+              remindBeforeMinutes: nextLead,
+              by: existing.by,
+            })
+            // Replace in-place keeping the original reminder id & createdAt, then remove old schedule + duplicate tail entry.
+            const dupIdx = book.reminders.findIndex((item) => item.id === created.id)
+            if (dupIdx >= 0) book.reminders.splice(dupIdx, 1)
+            const oldScheduleId = existing.scheduleId
+            Object.assign(existing, {
+              at: created.at,
+              fireAt: created.fireAt,
+              text: created.text,
+              target: created.target,
+              recipient: created.recipient,
+              scheduleId: created.scheduleId,
+            })
+            if (created.remindBeforeMinutes) existing.remindBeforeMinutes = created.remindBeforeMinutes
+            else delete existing.remindBeforeMinutes
+            if (oldScheduleId && oldScheduleId !== existing.scheduleId) await deleteScheduleSilently(oldScheduleId, 'reminder')
+            keep()
+            return { saved: true, reminder: existing }
+          }
+          if (entryKind === 'mark') {
+            const cleanId = rawId.replace(/^mark:/, '')
+            const entry = book.marks.find((item) => item.id === cleanId)
+            if (!entry) throw badRequest('没有这段记着的日子')
+            const nextText = payload.title !== undefined ? payload.title.trim() : entry.text
+            if (!nextText) throw badRequest('写一句这段日子是什么')
+            const nextFrom = payload.date !== undefined ? payload.date.trim() : entry.from
+            let nextTo = payload.to !== undefined ? payload.to.trim() : entry.to
+            if (payload.date !== undefined && payload.to === undefined && entry.from === entry.to) nextTo = nextFrom
+            if (![nextFrom, nextTo].every((day) => isValidCalendarDate(day))) throw badRequest('日期写成 2026-01-31 这样')
+            if (nextTo < nextFrom) throw badRequest('结束的那天要在开始那天之后')
+            entry.text = nextText
+            entry.from = nextFrom
+            entry.to = nextTo
+            keep()
+            return { saved: true, mark: entry }
+          }
+          throw badRequest('不支持的编辑类型')
+        }
+        if (payload.unmark) return { removed: unmark(payload.unmark) }
+        if (payload.removeDaily) return { removed: await removeDaily(payload.removeDaily) }
+        if (payload.toggleDaily) {
+          const updated = await toggleDaily(payload.toggleDaily, payload.done)
+          if (!updated) throw badRequest('没有这个今日打算')
+          return { updated }
+        }
+        if (payload.removeReminder) return { removed: await unremind(payload.removeReminder) }
+        if (payload.daily) {
+          const spec = typeof payload.daily === 'object'
+            ? payload.daily
+            : { day: payload.day, text: payload.text, time: payload.time, remindBeforeMinutes: payload.remindBeforeMinutes ?? undefined, recipient: payload.recipient }
+          const added = await addDaily({
+            day: spec.day,
+            text: spec.text ?? '',
+            time: spec.time,
+            remindBeforeMinutes: spec.remindBeforeMinutes,
+            recipient: spec.recipient,
+            by: 'owner',
+          })
+          const whoPart = added.recipient && added.recipient !== 'own' ? `（给${labelOf(added.recipient, true)}）` : ''
+          await remember(`我在你的日程页上记了一条今日打算${whoPart}：${added.day}${added.time ? ' ' + added.time : ''}「${added.text}」`)
+          return { saved: true, daily: added }
+        }
+        if (payload.from) {
+          const added = mark({ from: payload.from, to: payload.to, text: payload.text ?? '', by: 'owner' })
+          await remember(`我在你的日程页上记了一段日子：${daysOf(added)}「${added.text}」`)
+          return { saved: true, mark: added }
+        }
+        if (payload.remove) {
+          if (await unremind(payload.remove)) return { removed: true }
+          const schedule = scheduler()
+          const task = await schedule.view({ id: payload.remove as ScheduleCatalogEntry['id'] })
+          if ('code' in task || !byHand(task)) throw badRequest('这个提醒不是在日程页上定的')
+          await schedule.edit({ id: task.id, action: 'delete' })
+          return { removed: true }
+        }
+        if (!payload.at || !payload.text?.trim()) throw badRequest('写一句要提醒什么，再选个时间')
+        const recipient = resolveRecipient({ recipient: payload.recipient }, OWNER_ID)
+        const added = await remind({
+          at: payload.at,
+          text: payload.text,
+          target: recipient === OWNER_ID ? 'owner' : 'own',
+          recipient,
+          remindBeforeMinutes: payload.remindBeforeMinutes ?? undefined,
+          by: 'owner',
+        })
+        const whoPart = recipient !== OWNER_ID ? `（给${labelOf(recipient, true)}）` : ''
+        const leadPart = added.remindBeforeMinutes ? `（提前 ${added.remindBeforeMinutes} 分钟提醒）` : ''
+        await remember(`我在你的日程页上记了一条提醒${whoPart}：${stamp(added.at)}${leadPart}「${added.text}」`)
+        return { saved: true, reminder: added }
+      } finally {
+        invalidateCalendar()
       }
-      const schedule = scheduler()
-      if (remove) {
-        const task = await schedule.view({ id: remove as ScheduleCatalogEntry['id'] })
-        if ('code' in task || !byHand(task)) throw new Error('这个提醒不是在日程页上定的')
-        await schedule.edit({ id: task.id, action: 'delete' })
-        return { removed: true }
-      }
-      if (!at || !text?.trim()) throw new Error('写一句要提醒什么，再选个时间')
-      const { sessionId } = await host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
-      await schedule.create({
-        title: text.trim().slice(0, 120),
-        prompt: `小光在你的日程页上给这个时间留了一句提醒：「${text.trim()}」。时间到了，去告诉小光。`,
-        timing: { kind: 'at', at },
-        target: { kind: 'session', sessionId: sessionId as SessionId },
-      })
-      await remember(`我在你的日程页上记了一条：${stamp(at)}「${text.trim()}」`)
-      return { saved: true }
     },
   })
 }

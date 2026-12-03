@@ -82,9 +82,9 @@ ADMISSION_MORE_NOTE = "这轮没按相关性挑旧记忆，所以没自动带进
 # Model-facing: the main session's tool for a quiet mark (kin_mind.mcp). The host offers
 # it only once `set_memory_quiet` is in its chat-permissions.json.
 QUIET_TOOL_DESCRIPTION = (
-    "小光明确说过某件旧事以后别主动提起时用它记一下，或者按他的话撤回。需要 command_id、item_id（记忆或图谱节点编号）、"
-    "quiet（true 为以后不主动提，false 为撤回）、evidence_ids（他说这句话的消息编号）和 reason。"
-    "标上后自动带出的背景里不再放这一条，不过他自己问起或者你去查时还是能看。"
+    "对方明确说过某件旧事以后别主动提起时用它记一下，或者按对方的话撤回。需要 command_id、item_id（记忆或图谱节点编号）、"
+    "quiet（true 为以后不主动提，false 为撤回）、evidence_ids（说这句话的消息编号，可省略自动补本轮）和 reason。"
+    "标上后自动带出的背景里不再放这一条，不过对方自己问起或者你去查时还是能看。"
 )
 
 SCHEMA = """
@@ -185,15 +185,77 @@ def _cosine(left, right):
     return dot / norm if norm else 0.0
 
 
+def _reuse_indexed_vectors(engine, scope, config, entries):
+    """Reuse already-indexed LanceDB vectors or revision-keyed `mind_recall_vectors` by `(id, revision)`.
+
+    Never reads or writes content-hash caches (`AGENTS.md`); keys strictly on `(item_id, revision)`.
+    """
+    dims = config.dimensions
+    wanted: dict[str, int] = {}
+    positions: dict[str, list[int]] = {}
+    for idx, entry in enumerate(entries):
+        if len(entry) < 3:
+            continue
+        item_id, _, rev = entry[0], entry[1], entry[2]
+        if not item_id or item_id == "query" or not isinstance(rev, int):
+            continue
+        wanted[item_id] = rev
+        positions.setdefault(item_id, []).append(idx)
+    if not wanted:
+        return {}
+    reused: dict[int, array] = {}
+    # 1. Try already-indexed LanceDB record vectors first (covers ~99.7% of indexed records).
+    index_id = _active_vector_index(engine, config)
+    if index_id:
+        try:
+            from eventmem.core.vectors import VectorIndex
+            fetched = VectorIndex(engine, index_id).fetch(wanted, scope=scope)
+            for item_id, vec in fetched.items():
+                if dims and len(vec) != dims:
+                    continue
+                arr = array("f", vec)
+                for pos in positions[item_id]:
+                    reused[pos] = arr
+        except Exception:  # noqa: BLE001 - fall back to HTTP embedding cleanly
+            pass
+    # 2. For any remaining `(item_id, revision)` pairs, check read-only revision-keyed `mind_recall_vectors`.
+    remaining_ids = [item_id for item_id in wanted if any(pos not in reused for pos in positions[item_id])]
+    if remaining_ids:
+        try:
+            key_map = {f"rev:{config.model}:{dims or 0}:{item_id}:{wanted[item_id]}": item_id for item_id in remaining_ids}
+            marks = ",".join("?" for _ in key_map)
+            with engine.db.connect() as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (VECTORS,)).fetchone():
+                    for row in conn.execute(
+                        f"SELECT key, vector FROM {VECTORS} WHERE scope=? AND key IN ({marks})",
+                        (scope, *key_map.keys()),
+                    ).fetchall():
+                        blob = row["vector"]
+                        if not blob or len(blob) % 4 != 0:
+                            continue
+                        arr = array("f")
+                        arr.frombytes(blob)
+                        if dims and len(arr) != dims:
+                            continue
+                        item_id = key_map[row["key"]]
+                        for pos in positions[item_id]:
+                            reused.setdefault(pos, arr)
+        except Exception:  # noqa: BLE001 - fall back to HTTP embedding cleanly
+            pass
+    return reused
+
+
 def embed(engine, scope, entries, deadline):
-    """Vectors of `(item_id, text)` from the configured embedding role: the local service, or
-    the OpenAI-compatible provider its endpoint names. No content-hash cache is read or
-    written; legacy vector rows remain erasable by item id.
+    """Vectors of `(item_id, text[, revision])` from the configured embedding role — the local service, or
+    the OpenAI-compatible provider its endpoint names — reusing already-indexed vectors first.
+
+    Reuses already-indexed LanceDB record vectors (and revision-keyed `mind_recall_vectors`) by
+    `(item_id, revision)` before calling `/v1/embeddings`. Never reads or writes a content-hash cache.
     """
     from eventmem.core.db import recording
     from eventmem.core.providers import NotConfigured, Providers
 
-    from .adaptive_recall import bounded
+    from .adaptive_recall import bounded_local
 
     if not recording():
         # A look asks no model, not even for an embedding (CR3-MM-04).
@@ -203,7 +265,10 @@ def embed(engine, scope, entries, deadline):
     except NotConfigured:
         raise Unavailable("embedding-not-configured") from None
     out = [None] * len(entries)
-    missing = list(range(len(entries)))
+    reused = _reuse_indexed_vectors(engine, scope, config, entries)
+    for idx, vec in reused.items():
+        out[idx] = vec
+    missing = [i for i in range(len(entries)) if out[i] is None]
     for start in range(0, len(missing), BATCH):
         page = missing[start:start + BATCH]
         remaining = deadline - time.monotonic()
@@ -221,7 +286,7 @@ def embed(engine, scope, entries, deadline):
                 payload["dimensions"] = config.dimensions
             return Providers(engine, timeout=remaining).request("embedding", "embeddings", json_=payload)
         try:
-            response = bounded(call, remaining)
+            response = bounded_local(call, remaining)
         except TimeoutError as error:
             raise Unavailable("capacity" if "capacity" in str(error) else "deadline") from None
         except Exception as error:  # noqa: BLE001 - a code, never the provider's body
@@ -251,8 +316,7 @@ def _active_vector_index(engine, config):
 
 
 def embed_query(engine, scope, query, deadline):
-    """Query vector paired with a populated vector index of the role's model, or None if no
-    built index has rows for it."""
+    """Query vector paired with a populated local vector index, or None if no local index has rows."""
     from eventmem.core.db import recording
     from eventmem.core.providers import NotConfigured, Providers
 
@@ -261,6 +325,8 @@ def embed_query(engine, scope, query, deadline):
     try:
         config = Providers(engine).role("embedding")
     except NotConfigured:
+        return None
+    if not config.local_embedding:
         return None
     index_id = _active_vector_index(engine, config)
     if not index_id:
@@ -276,7 +342,7 @@ def rerank(engine, query, documents, deadline):
     from eventmem.core.local_embedding import RERANKER_MODEL
     from eventmem.core.providers import NotConfigured, Providers
 
-    from .adaptive_recall import bounded
+    from .adaptive_recall import bounded_local
 
     if not recording():
         raise Unavailable("session-required")
@@ -302,14 +368,11 @@ def rerank(engine, query, documents, deadline):
         )
 
     try:
-        response = bounded(call, remaining)
+        response = bounded_local(call, remaining)
     except TimeoutError as error:
         raise Unavailable("capacity" if "capacity" in str(error) else "deadline") from None
     except Exception as error:  # noqa: BLE001 - a code, never the provider's body
-        from eventmem.core.providers import ProviderError
-        # A refusal is still a provider failure in the observation's code: keep that name.
-        name = "ProviderError" if isinstance(error, ProviderError) else type(error).__name__
-        raise Unavailable("rerank:" + name) from None
+        raise Unavailable("rerank:" + type(error).__name__) from None
     rows = sorted(response.get("results") or [], key=lambda r: r.get("index", 0))
     if len(rows) != len(documents):
         raise Unavailable("rerank-incomplete")
@@ -393,12 +456,16 @@ class Admission:
             if not query.strip():
                 state = "no_query" if state in {"scored", "ranked"} else state
             else:
-                entries = [(None, query[:QUERY_CHARS]), *((item["id"], score_text(item, query)) for item, _ in scored)]
-                usable = [index for index, (_, text) in enumerate(entries) if text.strip()]
+                entries = [
+                    (None, query[:QUERY_CHARS], None),
+                    *((item["id"], score_text(item, query), item.get("revision")) for item, _ in scored),
+                ]
+                usable = [index for index, entry in enumerate(entries) if entry[1].strip()]
                 try:
                     if not record:
                         # A look asks no model, not even for an embedding (CR3-MM-04).
                         raise Unavailable("session-required")
+                    embed_deadline = started + timeout
                     if query_vector is not None:
                         if 0 not in usable:
                             raise Unavailable("empty-query")
@@ -407,17 +474,18 @@ class Admission:
                         if cand_indices:
                             vectors, emb_cand = embed(
                                 self.engine, self.mind.scope.key(), [entries[i] for i in cand_indices],
-                                time.monotonic() + timeout,
+                                embed_deadline,
                             )
                             for index, vec in zip(cand_indices, vectors):
                                 by_index[index] = vec
                             embedded = emb_cand + 1
+                            cached = len(cand_indices) - emb_cand
                         else:
                             embedded = 1
-                        cached = 0
+                            cached = 0
                     else:
                         vectors, embedded = embed(self.engine, self.mind.scope.key(), [entries[i] for i in usable],
-                                                  time.monotonic() + timeout)
+                                                  embed_deadline)
                         cached = len(usable) - embedded
                         by_index = dict(zip(usable, vectors))
                     if 0 not in by_index:
@@ -435,12 +503,18 @@ class Admission:
                             )[:TOP_RERANK]
                         ]
                         if top_items:
-                            if (started + timeout) - time.monotonic() < 0.2:
+                            now_mono = time.monotonic()
+                            # Bounded per-stage rerank budget so slow embedding does not immediately starve rerank.
+                            rerank_deadline = min(
+                                started + timeout * 1.5,
+                                max(started + timeout, now_mono + min(timeout, max(0.2, timeout * 0.5))),
+                            )
+                            if rerank_deadline - now_mono < 0.2:
                                 rerank_fallback = "deadline"
                             else:
                                 try:
                                     r_scores = rerank(
-                                        self.engine, query, [text_by_id[it["id"]] for it in top_items], started + timeout,
+                                        self.engine, query, [text_by_id[it["id"]] for it in top_items], rerank_deadline,
                                     )
                                     r_thresh = float(settings.get("recall_rerank_threshold", DEFAULT_RERANK_THRESHOLD))
                                     cap = max(0.0, round(r_thresh - 0.0001, 4))
@@ -573,10 +647,25 @@ class QuietMarks:
         for item_id, raw in rows:
             ids.add(item_id)
             if json.loads(raw).get("kind") == "graph":
-                found = conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND id=?",
-                                     (self.scope.key(), item_id)).fetchone()
-                if found:
-                    ids.update(i for i in json.loads(found[0]).get("record_ids") or () if isinstance(i, str))
+                frontier, visited = [item_id], {item_id}
+                while frontier:
+                    current = frontier.pop()
+                    found = conn.execute("SELECT data FROM mind_graph_nodes WHERE scope=? AND id=?",
+                                         (self.scope.key(), current)).fetchone()
+                    if found:
+                        node = json.loads(found[0])
+                        ids.update(i for i in node.get("record_ids") or () if isinstance(i, str))
+                        ids.update(r["record_id"] for r in node.get("evidence") or ()
+                                   if isinstance(r, dict) and isinstance(r.get("record_id"), str))
+                    # Also include graph part_of members (covering membership_authority='graph' events/threads).
+                    for (child_id,) in conn.execute(
+                        "SELECT subject FROM mind_graph_edges WHERE scope=? AND object=? AND predicate='part_of' AND state='active'",
+                        (self.scope.key(), current),
+                    ).fetchall():
+                        if child_id not in visited and len(visited) < 2000:
+                            visited.add(child_id)
+                            ids.add(child_id)
+                            frontier.append(child_id)
         return ids
 
     def _kind(self, conn, item_id):

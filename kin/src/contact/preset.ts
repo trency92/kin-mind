@@ -36,9 +36,9 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'kin_quiet',
-    description: '这段对话里的人让你这一阵先别找他（「三点前别找我」「我去开会，一小时后再说」「今晚别吵我」），就用它记下来：'
-      + '到那时为止你不主动找他，替别人转告给他的话也等到那之后；他来找你，你照常回。他说可以了、不用等了，minutes 填 0。'
-      + '只记对方自己的意思，别替他决定。',
+    description: '这段对话里的人让你这一阵先别打扰（「三点前别找我」「我去开会，一小时后再说」「今晚别吵我」），就用它记下来：'
+      + '到那时为止你不主动找对方，替别人转告给对方的话也等到那之后；对方来找你，你照常回。对方说可以了、不用等了，minutes 填 0。'
+      + '只记对方自己的意思，别替对方决定。',
     parameters: {
       until: { type: 'string', description: '到什么时候：钟点「15:00」（已经过了就算明天），或带日期的「2026-01-02 09:00」' },
       minutes: { type: 'integer', description: '或者从现在起多少分钟；0 是取消' },
@@ -76,26 +76,44 @@ export function apply(ctx: Context) {
     execute: (args, exec) => contact.voice(exec.agent?.session.id ?? '', exec.callId, args.text, args.style),
   }))
 
-  // Stickers by what they mean in the moment, after the old meme library's pragmatics (core/adapters/meme-library.mjs).
+  // Stickers by what they mean in the moment, plus saving incoming memes into her library.
   ctx.tools.register(defineTool({
     name: 'kin_sticker',
-    description: '从你的表情包里挑一张最合意思的发到这段对话里。同一张图在不同场合意思不同（反讽、装乖、接梗…），'
-      + '按此刻想表达的找；不必每条都配，没有合适的就不发。',
+    description: '从你的表情库（炭炭猫、贴贴兔、困困灵、淡定蛙、戏精团以及你收藏的图）里挑一张最合此刻意思的发到这段对话里。'
+      + '逗嘴、撒娇、得意、装乖、委屈、吐槽、斗图或发完一句话想补个情绪时都可以顺手发一张；不必每条都配，没合适的就不发。',
     parameters: {
-      meaning: { type: 'string', required: true, description: '这张表情此刻要表达的意思或情绪' },
+      meaning: { type: 'string', required: true, description: '这张表情此刻要表达的意思或情绪，如「得意偷笑」「委屈求抱」「摸鱼」「无语」「抱抱」' },
     },
     output: answer,
     execute: (args, exec) => contact.sticker(exec.agent?.session.id ?? '', exec.callId, args.meaning),
   }))
 
   ctx.tools.register(defineTool({
-    name: 'kin_conversations',
-    description: '看看你在别处的对话：不填 who 就列出都有哪些（谁、在哪、最近什么时候说过话）；填一个人或群的名字，就看那边最近谁说了什么、发过哪些文件及其路径和状态。'
-      + '看到了不等于要转述：说不说、说多少由你判断，别人请你别外传的话替对方守着。',
+    name: 'kin_sticker_save',
+    description: '把对方发来的好玩梗图或表情包收进你的表情库，以后聊天斗图时就能用 kin_sticker 发出来。'
+      + 'file 填这张图在本机的路径（从本轮收到的图片附件或 kin_conversations 附件路径里拿），再写一句画面/意思和几个标签。',
     parameters: {
-      who: { type: 'string', description: '人或群的名字' },
+      file: { type: 'string', required: true, description: '图片本机文件路径（png/jpg/webp/gif）' },
+      description: { type: 'string', required: true, description: '一句话描述画面和它表达的意思' },
+      tags: { type: 'array', items: { type: 'string' }, description: '几个常用关键词，比如 ["无语", "猫猫", "偷笑"]' },
+      emotions: { type: 'array', items: { type: 'string' }, description: '适合的情绪，比如 ["得意", "委屈", "搞笑"]' },
+      contexts: { type: 'array', items: { type: 'string' }, description: '适合什么时候发，比如 ["被拆台时", "撒娇求抱时"]' },
+      ocr: { type: 'string', description: '图上如果有文字，顺手抄进来方便以后搜' },
     },
     output: answer,
-    execute: (args, exec) => contact.look(exec.agent?.session.id ?? '', args.who),
+    execute: async (args, exec) => contact.saveSticker(exec.agent?.session.id ?? '', args),
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'kin_conversations',
+    description: '看看你在别处的对话：不填 who 就列出都有哪些（谁、在哪、最近什么时候说过话）；填一个人或群的名字，就看最近谁说了什么、收到/发出/生成或跨对话转寄过哪些文件及其本机路径和状态。'
+      + '要翻更早聊过的事或找以前的图片/文件，可以传 query 关键词搜索整段会话历史，或加大 limit。看过的别处聊天自己心里有数就行，说不说、说多少由你拿主意，别人嘱咐别外传的替对方守着。',
+    parameters: {
+      who: { type: 'string', description: '人或群的名字' },
+      query: { type: 'string', description: '可选：按关键词在整段历史对话和附件里搜索（找更早的图片、文件或某件事时填）' },
+      limit: { type: 'integer', description: '最多返回多少条对话，默认 20，最多 60' },
+    },
+    output: answer,
+    execute: (args, exec) => contact.look(exec.agent?.session.id ?? '', args.who, args.query, args.limit),
   }))
 }

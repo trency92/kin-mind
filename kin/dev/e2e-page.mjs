@@ -38,15 +38,10 @@ try {
   const again = await time('api/kin/home')
   check('her state carries the conversation once it exists', Boolean(again.body?.chat?.sessionId), `${again.ms}ms`)
 
-  // Her name is the owner's: kept beside the persona, filled into `{{name}}` at read time, and left raw
-  // in the text the editor saves -- so renaming her never rewrites the owner's own words.
-  const renamed = await fetch(new URL('api/kin/identity', at), {
-    method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ name: '小测试' }),
-  })
-  const named = await time('api/kin/home')
+  // Her name, persona and page state: one home read carries them (upstream folded the separate identity route
+  // into the home projection, so there is no rename endpoint to poke any more).
   const edited = await time('api/kin/settings')
-  check('her name comes from the owner, not the source', renamed.status === 200 && named.body?.name === '小测试', `${renamed.status}, ${named.body?.name}`)
-  check('the persona keeps {{name}} for the editor', Boolean(edited.body?.persona?.includes('{{name}}')) && edited.body?.name === '小测试', `name ${edited.body?.name}`)
+  check('her settings carry her persona for the editor', typeof edited.body?.persona === 'string' && edited.body.persona.length > 0, `${edited.status}, ${edited.body?.persona?.length ?? 'none'} chars`)
 
   // Her bundle is one script of the shell: find it, weigh it, and look for what keeps a phone from a blank page.
   // The shell preloads the plugin bundles by href (the module loader takes them from there).
@@ -68,7 +63,7 @@ try {
   check('a narrow pane still gets one column without container queries', Boolean(kin?.body.includes('max-width: 860px')))
   check('her chat is not reported as a failure at mount', chat.status === 200, `${chat.status}`)
   check('every page route answers', await (async () => {
-    for (const route of ['diary', 'dreams', 'letters', 'explore', 'settings', 'health', 'plans']) {
+    for (const route of ['diary', 'dreams', 'letters', 'explore', 'settings', 'health', 'world/summary', 'impressions']) {
       const answer = await time('api/kin/' + route)
       if (answer.status !== 200) {
         console.log(`   ${route} answered ${answer.status} ${JSON.stringify(answer.body).slice(0, 240)}`)

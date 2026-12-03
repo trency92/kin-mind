@@ -157,7 +157,9 @@ class ActionEvents:
                 "desire_id": desire["id"], "reason": "This contact wish has stood a day or more without being sent",
                 "evidence_ids": [r["record_id"] for r in refs], "agent_version": state["agent_version"]}))
         expired = sorted(d["id"] for d in state["desires"].values()
-                         if d["status"] in {"wanted", "waiting", "in_progress"} and timestamp(d["expires_at"]) <= timestamp(now))
+                         if recipient.belongs(d)
+                         and d["status"] in {"wanted", "waiting", "in_progress"}
+                         and timestamp(d["expires_at"]) <= timestamp(now))
         if expired:
             # One question for the wishes whose window closed unsettled; asked again only when that set changes.
             fresh = []
@@ -197,6 +199,10 @@ class ActionEvents:
                     "evidence_ids": [entry["record_id"]], "agent_version": state["agent_version"]}))
         timed = {cid: c for cid, c in (state.get("concerns") or {}).items() if c.get("surface_after")}
         if timed and settings.get("timed_concerns") is True and self.mind._continuity_flags(conn, state)["concerns"]:
+            from .memory import in_quiet_hours
+            if settings.get("idle_quiet_minutes") is not None and in_quiet_hours(self.mind, conn, now):
+                timed = {}
+        if timed and settings.get("timed_concerns") is True and self.mind._continuity_flags(conn, state)["concerns"]:
             from .continuity import low_confidence, timed_entering
             shown = [{**c, "needs_review": low_confidence(c) or not self.mind._concern_fresh(conn, c)} for c in timed.values()]
             for cid in timed_entering(conn, self.mind.scope.key(), shown, now):
@@ -223,6 +229,7 @@ class ActionEvents:
                 "SELECT * FROM mind_action_events WHERE scope=? AND " + recipient.predicate() + " AND state IN ('pending','queued') ORDER BY created_at,id LIMIT 16",
                 (self.mind.scope.key(),),
             ).fetchall()
+        idle_batch = []
         for row in rows:
             data = json.loads(row["data"])
             with self.mind.engine.db.connect(write=True) as conn:
@@ -258,6 +265,9 @@ class ActionEvents:
                         },
                     )
                 )
+                if row["kind"] == "idle-review":
+                    idle_batch.append((row, data, source))
+                    continue
                 ids = list(dict.fromkeys([source["id"], *data.get("evidence_ids", [])]))
                 job = jobs.enqueue(
                     ids,
@@ -279,6 +289,30 @@ class ActionEvents:
                         row["id"],
                     ),
                 )
+        if idle_batch:
+            # Coalesce multiple idle-review triggers firing in the same drain (e.g. several concerns
+            # sharing an exact surface_after timestamp) into one appraisal job instead of N duplicate calls.
+            combined_ids = list(dict.fromkeys(
+                identifier
+                for _, data, source in idle_batch
+                for identifier in (source["id"], *data.get("evidence_ids", []))
+            ))
+            job = jobs.enqueue(
+                combined_ids,
+                idle_batch[0][1]["agent_version"],
+                origin="reflection",
+                stimulus="idle-review",
+            )
+            status = jobs.status(job["id"])
+            ended = {"complete": "complete", "superseded": "superseded", "needs-repair": "needs-review"}
+            next_state = ended.get(status["state"], "queued")
+            with self.mind.engine.db.connect(write=True) as conn:
+                for row, data, source in idle_batch:
+                    data.update(job_id=job["id"], source_id=source["id"])
+                    conn.execute(
+                        "UPDATE mind_action_events SET state=?,data=? WHERE id=?",
+                        (next_state, dumps({**data, "recipient_person_id": recipient.current()}), row["id"]),
+                    )
 
     def review_unselected(self):
         view = self.mind.read()
@@ -334,6 +368,7 @@ class ActionEvents:
     def exploration_candidate(self):
         from datetime import timedelta
 
+        from .companions import person_a
         from .habits import ConversationHabits
         from .state import timestamp
         preferences = ConversationHabits(self.mind).read()["preferences"]
@@ -350,24 +385,38 @@ class ActionEvents:
         if (view.get("action_policy") or {}).get("needs_review"):
             return {"state": "waiting", "reason": "action-policy-needs-review"}
         from .autonomy_schema import enabled
+        current_person = recipient.current()
         with self.mind.engine.db.connect() as conn:
             semantic = enabled(conn, self.mind.scope.key())
-        with self.mind.engine.db.connect() as conn:
             if self.mind._action_review_pending(conn):
                 return {"state": "waiting", "reason": "action-appraisal-pending"}
+            extra_recipients = sorted({
+                d.get("recipient_person_id", person_a)
+                for d in self.mind._load(conn)["desires"].values()
+                if d.get("kind") == "explore" and d.get("status") == "wanted"
+            } - {current_person})
+        desires = list(view["desires"])
+        for person in extra_recipients:
+            with recipient.target_scope(self.mind, person):
+                desires.extend(self.mind.read()["desires"])
         choices = [
             d
-            for d in view["desires"]
+            for d in desires
             if d["kind"] == "explore"
             and d["status"] == "wanted"
             and not d["expired"]
             and not d["needs_review"]
             and not d.get("concern_needs_review")
         ]
+        from .plans import AutonomousPlans
+        plans = AutonomousPlans(self.mind)
         with self.mind.engine.db.connect() as conn:
-            choices = [d for d in choices if not self.mind._action_review_pending(conn, d)]
-            from .plans import AutonomousPlans
-            choices = [d for d in choices if AutonomousPlans(self.mind).linked_ready(conn, d)]
+            ready_choices = []
+            for d in choices:
+                with recipient.target_scope(self.mind, d.get("recipient_person_id", person_a)):
+                    if not self.mind._action_review_pending(conn, d) and plans.linked_ready(conn, d):
+                        ready_choices.append(d)
+            choices = ready_choices
         if view.get("action_policy"):
             with self.mind.engine.db.connect() as conn:
                 choices = [
@@ -381,7 +430,11 @@ class ActionEvents:
         # is not zero, so only an explicit count that has run out holds her back.
         from .play import play_left
         with self.mind.engine.db.connect() as conn:
-            owners = {d["id"] for d in choices if AutonomousPlans(self.mind).owner_linked(conn, d)}
+            owners = set()
+            for d in choices:
+                with recipient.target_scope(self.mind, d.get("recipient_person_id", person_a)):
+                    if plans.owner_linked(conn, d):
+                        owners.add(d["id"])
         left = play_left(self.mind)
         limited = left is not None and left <= 0 and any(d["id"] not in owners for d in choices)
         if limited:
@@ -395,7 +448,18 @@ class ActionEvents:
             if pausing:
                 return {"state": "waiting", "reason": "exploration-retry-pending", "next_at": min(pausing, key=timestamp)}
             return {"state": "waiting", "reason": "daily-limit-reached" if limited else "no-exploration-intent"}
-        desire = min(choices, key=lambda d: (-d["strength"], d["created_at"], d["id"]))
+        from .play import recent_target_balance
+        with self.mind.engine.db.connect() as conn:
+            play_boost = 15 if recent_target_balance(conn, self.mind.scope.key())["play_underrepresented"] else 0
+        desire = min(
+            choices,
+            key=lambda d: (
+                0 if current_person == person_a or d.get("recipient_person_id", person_a) == current_person else 1,
+                -(d["strength"] + (play_boost if d.get("exploration_target") == "play" else 0)),
+                d["created_at"],
+                d["id"],
+            ),
+        )
         return {
             "state": "ready",
             "desire": desire,

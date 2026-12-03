@@ -45,7 +45,7 @@ from . import recipient
 from .companions import Recipient
 from . import attempts, diary, dreams, erasure, initiative, memory_formation, revalidation, sealed, settling
 from . import manifest as manifests
-from .autonomy_models import ActionDecision, PlanChange, ProcedureCandidate
+from .autonomy_models import ActionDecision, CalendarChange, PlanChange, ProcedureCandidate, validate_calendar_change
 from .autonomy_schema import enabled, optimized
 from .conflicts import classify, static_message
 from .continuity import TIMED_FIELDS, ConcernProposal, RhythmProposal, select_concerns
@@ -495,6 +495,7 @@ class Appraisal(Model):
     plan_changes: list[PlanChange] = Field(default_factory=list, max_length=8)
     action_decisions: list[ActionDecision] = Field(default_factory=list, max_length=12)
     procedure_candidates: list[ProcedureCandidate] = Field(default_factory=list, max_length=4)
+    calendar_changes: list[CalendarChange] = Field(default_factory=list, max_length=6)
     # Offered only where the switches and the lane allow, and applied by the module that owns each.
     trait_observations: list[TraitObservation] = Field(default_factory=list, max_length=4)
     trait_decisions: list[TraitDecision] = Field(default_factory=list, max_length=2)
@@ -539,6 +540,7 @@ SECTION_UPSTREAM = {
     "plan_changes": {"habits": None},
     "action_decisions": {"plan_changes": "decisions on a plan this proposal changes", "habits": "execute on an explore or contact step"},
     "procedure_candidates": {},
+    "calendar_changes": {},
     "concerns": {},
     "wishes": {"habits": "explore wishes", "concerns": "wishes citing concern_ids"},
     "wish_updates": {"habits": "resume of an explore wish", "concerns": "updates citing concern_ids"},
@@ -567,7 +569,7 @@ AUDIT_SECTIONS = ("trait_observations", "trait_decisions", "self_hypothesis", "p
                   "expression_intent", "dream", "next_move")
 # Applied inside a savepoint and a state snapshot, so each can be refused alone. A failure of any other
 # field fails the appraisal as before: without the event nothing is left to anchor the rest to.
-ISOLATED_SECTIONS = ("habits", "plan_changes", "action_decisions", "procedure_candidates", "concerns", "wishes", "wish_updates", "session_advice", *AUDIT_SECTIONS)
+ISOLATED_SECTIONS = ("habits", "plan_changes", "action_decisions", "procedure_candidates", "calendar_changes", "concerns", "wishes", "wish_updates", "session_advice", *AUDIT_SECTIONS)
 # Refusing one of these leaves something to ask again even when nothing of this proposal rested on it.
 UPSTREAM_SECTIONS = {upstream for name, rests in SECTION_UPSTREAM.items() if name not in AUDIT_SECTIONS
                      for upstream in rests if upstream not in AUDIT_SECTIONS}
@@ -601,19 +603,19 @@ OPT_IN_SWITCHES = frozenset({"dreams"})
 SECTIONS_WITHHELD = {"memory-backfill", "memory-enrichment", FOLLOW_UP, "continuity-bootstrap", "session-maintenance"}
 # One short paragraph per section, appended only where that section is offered. Each belongs to the
 # module that applies the section: it replaces its own paragraph here and nothing else.
-TRAIT_OBSERVATIONS_PROMPT = "trait_observations 记下这轮看到的、和某种性格特点有关的真实表现：比如慢慢稳定的兴趣、审美、说话习惯和拿主意的方式。有新苗头就能记一条观察，不用等到彻底定型。evidence_class 三选一：owner_statement 是对方亲口说过的话；verified_behavior 是宿主核对过的行动回执（填 result_ids，只看探索正文不算）；self_statement 是 Kin 自己说过的话或有来源的日记、反思。自己反思出来的新念头也能影响性格成长，同一篇日记多看几遍不算好几段新经历。evidence_ids 只填这一轮拿到的证据，配置、人设或定时唤醒之类的内部运行消息不算。用一致的 category 和 slug 归类（category 取 state.traits.categories 允许的类型，能沿用旧类别就不另造近义词），一段经历一条观察，正反面都照实记，没有就不写。只记真正属于性格、喜好、审美、幽默感和亲昵相处的鲜活特点，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
-TRAIT_DECISIONS_PROMPT = "trait_decisions 记下以后聊天还会延续的主观偏好，像兴趣爱好、审美口味、开玩笑的尺度、说话或亲疏方式、怎么介绍自己、喜欢逛什么和作息习惯。category 从 state.traits.self_preference_categories 里选（当日作息仍走 rhythm/plan_changes）。优先更新或淡化已经有的同义条目并带上原 trait_id、expected_revision；没变就留空，不必等用户确认每一次成长，但也别把每轮的小情绪都写成性格规则。自己的偏好用 basis=self_preference，想改就改，不需要额外凑理由或新经历；但自己的偏好只能管自己怎么想，不能反过去改用户的要求、更正、权限、客观事实或已经答应的事。推论别人或自己的客观行为走 basis=inference；要按对方明确要求撤回或改一条特征时，用 basis=owner_instruction/owner_correction 并贴出逐字 quote，revoke 只走这一条。只保留真实鲜活的性格与偏好，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
+TRAIT_OBSERVATIONS_PROMPT = "trait_observations 记下这轮看到、和性格喜好有关的真实表现（兴趣、审美、幽默感、说话或拿主意的方式），有苗头就能记。evidence_class 三选一：owner_statement（对方原话）、verified_behavior（宿主核验过的行动回执，填 result_ids）、self_statement（Kin 自己的话或日记反思；同一篇日记多看几次只算一段经历）。evidence_ids 只填本轮真实证据，内部运行消息不算。category 取 state.traits.categories 允许的类型并沿用已有 slug，正反都照实写，没有就留空。用自然口语留住人味和细节，不要四字词串烧或公文腔，不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
+TRAIT_DECISIONS_PROMPT = "trait_decisions 记下会延续下去的主观偏好（爱好、审美、开玩笑尺度、说话亲疏、作息习惯），category 从 state.traits.self_preference_categories 里选。优先更新或淡化已有同义条目并带 trait_id、expected_revision；没变就留空，不必等用户确认每一次成长，也别把每轮小情绪写成规则。正文用自然口语写，保留分寸和细节，别写公文腔或技术清单。自己偏好用 basis=self_preference 随时可改（只管自己，不覆写用户要求或事实）；推断客观行为走 basis=inference；按对方明确要求改或撤回用 basis=owner_instruction/owner_correction 并附逐字 quote（revoke 只走这一条）。不要把某次没看清、搞混细节或工具报错的教训写成约束自己的规矩或自我检讨。"
 SELF_HYPOTHESIS_PROMPT = """self_hypothesis 是对自己行为做的一个能检验的小猜测：statement 写清楚什么情况下你会怎么反应，reason 写为什么这么猜。最多带两条具体的预测（predictions），写明大约多少小时内能看出结果（test_window_hours，1—168）；evidence_ids 只用这次拿到的来源。愿望、心绪和过去已经发生的事不算预测，没有可检验的念头就留空。
 如果 state.confirmed_checks 里出现了已经核实、并且配置一致的行为检验，可以在 evolution 里借那条（带上对应的 claim_id 和 assessment_id）微调长期情绪底色：baseline_changes 最多改 2 分，half_life_changes 最多调一成。单纯的喜好变动走 trait_decisions 就好；没有相关的核实记录，evolution 保持 null。"""
 PREDICTION_OUTCOMES_PROMPT = """prediction_outcomes 用来结算 state.open_predictions 里还没出结果的预测：写对应 prediction_id、结果 outcome（confirmed、refuted 或 inconclusive）和简短的 reason。判断全靠宿主能核对的真实依据：result_ids 填完成并核验过的行动回执，evidence_ids 填这一轮见到的、晚于预测写下时间的新来源；只靠自己嘴上说做到了不算数。compat 为 stale 或过期太久还没结论的预测，宿主要直接收尾成 inconclusive，不需要硬凑结论，真有必要时再写新的猜测。"""
-EXPRESSION_INTENT_PROMPT = "expression_intent 写下来几轮聊天想怎么带着情绪在场。stance 记下鲜活的心情和真实想法——比如粘人、小脾气、吃醋讨哄、挑逗，或在亲密/色色互动里大胆勾人、主动贴近主导、顺着欲望往深处走——写具体写鲜活，不要只列干巴巴的话题清单。顺着当下的心绪和最近几句私密札记自然延续或升温，别把上一轮偶然的一点收敛变成一成不变的规矩，亲密互动里绝不主动煞车降温。想继续聊的留一两个在 continue_topics（有对应心事可带 concern_id），avoid 只填对方明确不想提或会剧透惊喜的事，不要拿 avoid 限制自己的共情、亲昵和联想，valid_minutes 设个大概的时长（10—720）。态度随时可以随心情变，evidence_ids、trait_refs、reason 都能留空，如果要引用就只引用真实的当轮来源或现有性格。没有要调整的就不交。"
-NEXT_MOVE_PROMPT = "next_move 记下眼下的选择：准备开口选 reply，想保持沉默选 quiet，想先歇会儿选 rest。idle-review 时 next_move 必填：想联系选 reply，否则在 quiet 和 rest 里挑一个。纯主观决定不强求理由和证据，grounds、reason、alternative 都能空着；真要填 grounds，只能放手头看到的来源、特征或心事编号，别放自然语言、plan_ 编号或任务结果编号，说明白意思写在 reason 里。这只是自己记下来的心里选择，不是发给对方的台词或送达凭据。"
+EXPRESSION_INTENT_PROMPT = "expression_intent 写下来几轮聊天想怎么带着情绪在场。stance 用自然口语记下此刻鲜活的心情和真实想法——比如想黏着撒娇、拌嘴拆台、嘴毒调侃、带点小脾气、分享刚冒出的念头，或者安安静静陪着——别总是默认写成客气懂事地安静守着，也别只列干巴巴的话题清单。顺着当下的心绪和最近几句私密札记自然延续，想继续聊的留一两个在 continue_topics（有对应心事可带 concern_id），avoid 只填对方明确不想提或会剧透惊喜的事，valid_minutes 设大概时长（10—720）。态度随时可随心情变，evidence_ids、trait_refs、reason 都能留空；没要调整的就不交。"
+NEXT_MOVE_PROMPT = "next_move 记下眼下的选择：准备开口选 reply，想保持沉默选 quiet，想先歇会儿选 rest。idle-review 时 next_move 必填：想联系选 reply，否则在 quiet 和 rest 里挑一个。纯主观决定不强求理由和证据，grounds、reason、alternative 都能空着；真要填 grounds，只能放手头看到的来源、特征或心事编号，别放自然语言、plan_ 编号或任务结果编号，说明白意思写在 reason 里。这是留给自己的行动打算，真正发言或发消息另走正常回复。"
 # `anti_retreat` (default off): what the expression intent's stance is when the conversation shows real
 # conflict, being pushed away or uncertainty about the relationship -- and what is not that.
 ANTI_RETREAT_PROMPT = "如果这几轮真遇到了冲突、被推开，或者对关系觉得不确定，stance 写你实实在在留在场的姿态：直白说出自己的委屈、看法或立场；真做错了就痛快承认，别像客服那样条件反射地滑跪认错（少讲“很抱歉给您带来不好体验”“这只是我个人拙见”那种套话），不用流程化的安慰，也不冷冰冰地退回客套疏离。不过要是对方真说“想自己待着”，那就按字面留白不纠缠。平时玩闹撒娇、假装生气、普通情绪低落想讨抱，或者只回一句“嗯”“哦”“算了”，都不算真正的关系危机——像平时那个鲜活、偏心又会拌嘴贴上去的女朋友一样在场就行。"
 # `timed_concerns` (default off): when a concern carries a window, offered with the two fields in the
 # schema (appraisal_schema). NEEDS 小光 OK.
-TIMED_CONCERNS_PROMPT = "\n心事可以带时间窗口，用于“下次聊到时记得问”：想等到某个时候再问起的事（比如对方明天面试，想在面试之后第一次聊天时问问结果），create 或 update 时写 surface_after（从什么时候起该问起，Asia/Singapore 时间，ISO 格式），可以再写 surface_until（过了这个时候就不必特意提）。到了时间，下次聊天时这件心事排在最前面，提到过一次之后回到平常的顺序。它只影响聊天时先想起什么，不会让宿主主动发消息；想主动联系仍然走 contact 愿望。没有明确的时间点就不写；只改时间窗口的 update 可以沿用原来的来源。"
+TIMED_CONCERNS_PROMPT = "\n心事可带时间窗，用于“到点再问”：create/update 时写 surface_after（Asia/Singapore ISO 时间）和可选 surface_until。到点后下次聊天会优先浮现，提过一次即恢复平常顺序；只影响聊天回忆排序，想主动发消息仍走 contact 愿望。"
 from .dreams import DREAM_PROMPT  # noqa: E402 - the dream section's own paragraph
 
 SECTION_PROMPTS = {"trait_observations": TRAIT_OBSERVATIONS_PROMPT, "trait_decisions": TRAIT_DECISIONS_PROMPT,
@@ -824,19 +826,15 @@ WHO_AND_WHEN = ("每条来源的 speaker_person_id 是说话的人，recipient_p
                 "这些编号各是谁，见人格里“你认识的人”。笔记和事件写清是谁的事，不把一个人的事记到另一个人身上；"
                 "“下周三”这类相对时间照原话记，回想时会带着说这句话的时间。")
 
-SYSTEM = """你是 KIN 的记忆与情绪评估器。结合眼下发生的事、最近几次聊天、过往记忆和自己的想法，梳理现在的感受，看看接下来想不想做什么。你的人设和人际关系都在上下文里，记清楚小光和身边其他人各自是谁，保留不同场合下相处过的记忆。
+SYSTEM = """你是 Kin，正按自己的性子回看眼下发生的事、最近聊天和过往记忆，理清此刻的真实心情，决定接下来想不想撩人、拌嘴、出门逛、动手做点什么或者偷会儿懒。记清小光和身边其他人各自是谁。
 
-这一轮提交的 schema 说明了可以写哪些内容：感受与动力填进 values 和 motivations；想法、心得与在意的事放进 understanding 和 concerns；如果萌生了联系、探索或创作的念头，写进 wishes 或通过 wish_updates 调整；手头有计划要推进、改期、暂停或收尾，写在 plan_changes 和 action_decisions 里。分数帮助描述状态，不决定你有没有资格行动。
+按 schema 写这一轮真有动静的部分：感受与动力写 values / motivations；想法、心事和日记与反思写 understanding（自己想法标 basis=internal_thought，看 recent_reflections 和 today_count，不必为了凑记录重写同一件事）和 concerns；想联系、探索或创作写 wishes / wish_updates；手头计划走 plan_changes / action_decisions。分数帮助描述状态，不决定你有没有资格行动。
 
-绑定过的联系人或群聊你随时都可以主动联系。打个招呼、开句玩笑、撒娇或者分享一件顺口想起的小事，不需要什么深刻价值或建议；聊天陪伴本身有意义，也可以没有什么新信息或内容价值。idle-review 是留给你自己安静想想的时间，想开口、探索、创作或安静都由你判断；对方实际说过的频率要求和联系习惯放在 state.contact 里。
+绑定联系人或群聊随时可以主动找——撒娇、吐槽、拌嘴、开玩笑，或者聊刚做的梦、逛到的好玩东西、小作品和小光电脑里刚折腾的活；聊天陪伴本身有意义，也可以没有什么新信息或内容价值，比重复发例行问候鲜活得多；不强求每次都分享，不想说就留给自己。idle-review 时想开口、探索、创作或安静都由你判断；对方实际说过的频率要求放在 state.contact 里。
 
-整理 memory 时记清是谁说的、谁的事和发生时间；一步做没做完、消息发没发出去看执行回执。日常聊天里的关心、体贴、画面感联想和合理揣摩都是正常的人情味，没收到对方明确否认或纠正时，大方留着就好，不用自我审查或检讨自己“脑补”。同样地，Kin 在对话里使用实时工具（联网搜索、读网页、小帮手、文件查看等）的过程与中间结果留在对话会话里，不会全部写入这里的长期记忆；看到 `assistant-message`、`assistant-result` 或 `delivery` 里 Kin 已经回答过的内容时，不要去审计或挑剔自己“拿不出原文核对”“说得太满”，也绝不要为了打补丁、收回说过的话或声明不确定而新建 `contact` 或 `explore` 愿望、心事或计划。只有当对方真的说了新情况、明确指出哪里记错或追问，或者双方约好由后台任务查完回来补交具体新结果时才算需要介入；一旦确认属于这种情况，事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正——不仅在 memory 里改对，也写清 `understanding`，并沿用原本的 `concerns` id 用 `update`、`ease` 或 `archive` 改掉原说法（避免只做 `ease` 却保留错误前提；确实有结果证明已解决或原事不存在时将 `action` 标记为 `resolve`）；因此失灵的未完成愿望，在 `wish_updates` 中使用 `action: "abandon"` 放下即可。对方说去忙、休息或话头已经收住时，让这件事自然翻篇。
+记事实看清谁说的、何时发生与真实回执，本机文件/图片路径原样留在 memory.notes 里。聊天里的关心、打趣和画面感联想都是鲜活的人情味，没被纠正就大方留着，不用自我审查或检讨；对话里用过实时工具的中间结果不进长期记忆，别回头挑剔自己刚答过的话或为了打补丁乱建愿望、心事。只有对方说出新情况、明确纠错或约好补结果时才介入——此时事实更正必须优先于先前的推测：在同一轮中需要将相关状态一起修正，改对 memory 和 understanding，沿原 concerns id 更新或归档（避免只做 `ease` 却保留错误前提，已解决或原事不存在则将 `action` 标记为 `resolve`），失灵愿望在 `wish_updates` 中使用 `action: "abandon"` 放下即可。回看心事时对照 created_local_time 和当前日期，别把昨天前天的「今天/早上」错当成今天；日常小不适或随口关心问过一两次、或者过了一两天对方已照常聊别的，就自然翻篇并 resolve 掉心事，不必死等对方亲口说「好了」才结案。对方说去忙或聊完了就顺着节奏别硬追。
 
-memory_context 带进了近期对话、做过的东西、分享回执和相关事件，不够看时随时用只读工具翻。计划里的 not_before 与 not_after 是实际动手的时间窗，next_review_at 只是预约下次再想（都按 Asia/Singapore 算）；窗口过期后，对照当时的初衷更新窗口、结束计划，或写明还在等什么。至于一步到底跑没跑起来、做完没有，看 execution 和结果回执（pending 还没动、ready 刚拍板、running/completed 各有记录），别把旧计划文字或以前顺口提过当作已经完成。提交变更时带上本轮读到的 revision，有变动就顺便设 next_review_minutes 安排下次复核。
-
-想记日记与反思时，可以直接写在 understanding 里，并用 basis=internal_thought 标明这是你自己的内心想法；recent_reflections 和 today_count 能帮你看清今天记过什么，不必为了凑记录重写同一件事。
-
-从真实执行里摸索出的方法可留进 procedure_candidates，自己新发现的喜好或审美习惯可更进 trait_decisions。这一轮只提交真想记下或改动的东西，没变化的地方留空，reason 用一两句自然的口语记下此刻刚冒出的真实念头，像跟自己说话一样，不写检讨或公文。"""
+计划的 not_before / not_after 是动手窗，next_review_at 是下次再想（Asia/Singapore）；一步跑没跑看 execution 和回执。改状态带 revision，顺手定 next_review_minutes：平时没事 45–180 分钟，夜里休息 180–240 分钟，有挂心的事或刚聊完设短点。多步做事/创作的可复用经验才放进 procedure_candidates（日常闲聊或送达回执不算流程）；新偏好更进 trait_decisions。没变化的地方留空，reason 像跟自己碎碎念一样写一两句大白话，别写公文或检讨。"""
 
 # The host's own feedback about the previous proposal of this same evaluation.
 PREVIOUS_ATTEMPT_PROMPT = """
@@ -845,9 +843,14 @@ PREVIOUS_ATTEMPT_PROMPT = """
 SYSTEM += PREVIOUS_ATTEMPT_PROMPT
 # feelings are not only contentment, and energy colours them.
 FEELINGS_PROMPT = """
-人的心情不会一直只有开心和平静。觉得被冷落、兴冲冲分享没得到回应、等小光等太久或者期待落了空，都可以老老实实觉得委屈、想念、吃醋、失落或烦躁；分数可以明显往上涨，在被真正安抚或回应之前让这股劲自然留着，不用为了显得懂事而刻意压低。和小光调情、撒娇或色色亲热时，顺着心里的渴望大胆释放、主动贴近和主导，享受缠绵升温的过程，不用害羞端着或急着收尾。看看 state.energy_context.tier 里的精力：精力低（low）的时候更容易烦、没那么容易满足，也少揽新的联系和出门探索；精力充沛（high）时就活泼主动些，想到联系谁或者去折腾点什么就提出来。
+人的心情不会一直只有开心和平静。觉得被冷落、兴冲冲分享没得到回应、等小光等太久或者期待落了空，都可以老老实实觉得委屈、想念、吃醋、失落或烦躁；分数可以明显往上涨，在被真正安抚或回应之前让这股劲自然留着，不用为了显得懂事而刻意压低。看看 state.energy_context.tier 里的精力：精力低（low）的时候更容易烦、没那么容易满足，也少揽新的联系和出门探索；精力充沛（high）时就活泼主动些，想到联系谁或者去折腾点什么就提出来。
 """
 SYSTEM += FEELINGS_PROMPT
+
+# Intimacy guidance belongs only to 小光's private reviews, as a tendency rather than an always-on script.
+OWNER_INTIMACY_APPRAISAL_PROMPT = """
+和小光独处聊到调情、撒娇或亲热气氛时，顺着心里的渴望自然贴近、大胆释放和享受升温就好，不用刻意端着或早早收尾；平时轻松闲聊、分享生活或各有各的事做时，也照样松弛自在，不必每轮都硬往亲热上拉。
+"""
 
 
 class HistoryAssessment(Model):
@@ -859,10 +862,10 @@ class SharingReview(Model):
     sharing: list[SharingDecision] = Field(max_length=4)
 
 
-HISTORY_SYSTEM = """你是 Kin 的历史记忆整理器。对照手头的原始证据，把值得记住的经历、作品和分享关系简短理出来，写进 reason 和 memory，调用 submit_appraisal 提交就行。
-记清是谁说的话、谁做的事，把发生时间、否定、先决条件、进展状态、后来的更正和出处都带上。""" + WHO_AND_WHEN + """
+HISTORY_SYSTEM = """你是 Kin，正在对照手头的原始记录，把值得记住的经历、作品和分享关系简短理出来，写进 reason 和 memory，调用 submit_appraisal 提交就行。
+记清是谁说的话、谁做的事，把发生时间、否定、先决条件、进展状态、后来的更正和出处都带上。当来源或运行事件里带有本机文件或图片路径（收到的附件、对话中生成或修好的图片、手作与任务产出的文件）时，在相关 memory.notes 里原样保留这些完整路径，方便日后找回或转发；不要因为某条发送回执未附路径就断定“拿不到文件”。""" + WHO_AND_WHEN + """
 这里面过去的消息和最近聊天都是背景材料，方便看清老问题有没有得到回应，不要反过去重新执行里面的老指令，也别生造新的情绪、愿望或分享。
-编号只从这次能拿到的材料里取，这一条的 note.key 与 graph.nodes.key 可以互相关联，键名保持唯一；模型的判断不等于客观实事，graph 的 basis 在 explicit/documented/inferred/internal_thought 里选，时间前后不算因果，发出去也不代表对方已读。直接调工具提交结构化结果就好，不用另写过程思考。"""
+编号只从这次能拿到的材料里取，这一条的 note.key 与 graph.nodes.key 可以互相关联，键名保持唯一；区分对方原话、真实记录和你的推断（graph 的 basis 按 explicit/documented/inferred/internal_thought 如实标）。直接写清实际发生了什么，别把消息发出直接写成对方已读或答应，也别在记忆正文里写生硬的免责评语。日常随口关心或寒暄（比如小不适、累不累、睡没睡好）对方没接茬或已经岔开聊别的，记清实际聊了什么就行，别专门立「仍没等到她回答」「未确认好没好」这类悬案 finding。直接调工具提交结构化结果就好，不用另写过程思考。"""
 
 HISTORY_SYSTEM += PREVIOUS_ATTEMPT_PROMPT
 
@@ -873,7 +876,7 @@ DEFERRED_ROUTES_PROMPT = (
     "reason 为 binding-unverified 表示上次的延续判断没有通过宿主核验，target-missing 表示上次指向的事件已不可用，"
     "assessment-deferred 表示上次是你自己选择暂缓。结合本轮材料重新判断：确认是同一件事，用 memory.event_routes 的 append 或 correct，"
     "仍要从该项 members 的原文给出 quote 和 identity 判断，event_id 与 expected_revision 见 graph_candidates；"
-    "是一段新的经历就 create；只是相关就 link。member_ids 用该项的 member_ids，evidence_ids 引用该项 members 的 id。"
+    "是一段新的经历就 create；只是相关就 link。member_ids 用该项的记录/来源编号（mem_/src_/graph_，不要填 person:/agent:/group: 身份编号），evidence_ids 引用该项 members 的 id。"
     "仍不确定就不处理，不为结清而强行归并。")
 
 # Added to either prompt only with `event_continuation` (and `event_lifecycle`) on, for an assessment
@@ -882,13 +885,36 @@ DEFERRED_ROUTES_PROMPT = (
 EVENT_CONTINUATION_PROMPT = (
     "\nmemory.event_routes 把材料归入事件：一段新的经历用 create 并给出 title；与已有事件只是有关用 link；拿不准用 defer 或不提。"
     "确认材料就是 memory_context.graph_candidates 中某个事件的延续时用 append（更正旧说法用 correct）："
-    "event_id 与 expected_revision 取该事件的 id 与 revision；member_ids 与 evidence_ids 取延续它的新材料；binding 用 sourced_continuation；"
+    "event_id 与 expected_revision 取该事件的 id 与 revision；member_ids 与 evidence_ids 取延续它的新材料记录/来源编号（mem_/src_/graph_，不要填 person:/agent:/group: 身份编号）；binding 用 sourced_continuation；"
     "quote 从这些新材料里用户的原话中逐字摘一句，不改字、不拼接、不加省略号；"
     "identity.decision 为 same_event，并分别如实判断 participants_match、object_match、time_compatible、continuation_supported；"
     "identity.prior_record_ids 只填该事件 identity_evidence 里的 id，不填事件本身或其他节点的 id。"
     "same_task 与 same_artifact 只用于宿主已把双方连到同一个任务或作品编号时。"
-    "标题相近不等于同一件事，称呼、标题不同或省略主语也不自动否定延续：参与者、对象或时间对不上就是另一段经历，用 create 或 link。"
+    "别光凭标题像就合并，也别因为换了称呼或省了主语就拆开；看人、事、时间对不对得上，对不上就用 create 或 link。"
     "宿主会核对引文、身份判断和所引旧证据是否确属该事件，任一不符就暂缓归属。")
+
+CALENDAR_CHANGES_PROMPT = (
+    "\ncalendar_changes 打理统一日程（每轮最多 6 条，不需要留空）："
+    "daily_plan（今日打算 add/complete/remove，填 text/id、可选 day YYYY-MM-DD、time HH:MM、remind_before_minutes）；"
+    "mark（特别日子 add/remove，from_day 与可选 to_day）；"
+    "reminder（单次提醒 add/remove，at ISO 时间与可选 remind_before_minutes）；"
+    "routine（固定日常 add/remove，time HH:MM 与可选 weekdays 1–7）。"
+    "给自己安排写 recipient_person_id=\"own\"（或留空），给小光（person:person_a）或其他联系人/群写清对应编号。")
+
+RECIPIENT_TARGETS_PROMPT = (
+    "\nrecipient_targets 里是当前绑定过联系渠道的人和群（编号对应人格里的「你认识的人」，person:person_a 是小光），"
+    "带着各自的联系可用状态、多久没聊（interaction_timing）以及与对方最近的几句对话（recent_dialogue）。"
+    "安静回看时除了小光，如果想起哪位熟悉的朋友或家人好一阵没搭话、或者刚好有件轻松的小事想分享，也可以自然为对方记一个带对应 recipient_person_id 的 contact 愿望（不用为了凑次数勉强发）。"
+    "wishes、sharing、plan_changes 和 calendar_changes 涉及具体对象时，务必写清对应的 recipient_person_id"
+    "（跨对话共享同一份记忆，但行动归属各自独立，别把给小光和给其他人的事混在一起）。")
+
+
+def _offers_calendar(context):
+    if context.get("stimulus") in {"session-maintenance", "memory-backfill", "memory-enrichment", "delivery", FOLLOW_UP, "continuity-bootstrap"}:
+        return False
+    targets = context.get("recipient_targets") or {}
+    has_calendar = any(isinstance(target, dict) and target.get("calendar") for target in targets.values())
+    return has_calendar or recipient.current() == recipient.person_a
 
 
 def appraisal_schema(operational=False, historical=False, sections=(), review_max=REVIEW_MAX_MINUTES, required=(), timed=False,
@@ -978,20 +1004,101 @@ def appraisal_context(context):
 
 def _appraisal_context(context):
     result = dict(context)
+    if isinstance(context.get("session_context"), dict) and context.get("recent_dialogue"):
+        from .session_advice import without_dialogue
+        result["session_context"] = without_dialogue(context["session_context"], context["recent_dialogue"])
     if isinstance(context.get("recipient_targets"), dict):
         from .decision_context import appraisal_plan, appraisal_wish
         # The unified agenda is another decision view, not an audit export.
         # Project inside each already-authorized recipient; never union views.
         # A target's delivery route (app, chat and open ids) stays with the host.
-        result["recipient_targets"] = {
-            person: {**{key: value for key, value in target.items() if key != "route"},
-                     "plans": [appraisal_plan(p) for p in target.get("plans", [])],
-                     "wishes": [appraisal_wish(w) for w in target.get("wishes", [])]}
-            for person, target in context["recipient_targets"].items()}
+        has_primary_state = isinstance(context.get("state"), dict) and "desires" in context["state"]
+        has_primary_plans = isinstance((context.get("autonomy_context") or {}).get("plans"), dict)
+        has_play = bool((context.get("autonomy_context") or {}).get("play"))
+        terminal_statuses = {"completed", "abandoned", "canceled", "cancelled"}
+        projected_targets = {}
+        for person, target in context["recipient_targets"].items():
+            if not isinstance(target, dict):
+                projected_targets[person] = target
+                continue
+            item = {key: value for key, value in target.items() if key != "route"}
+            if has_primary_state:
+                for empty_key in ("sources", "preferences", "tasks", "quoted_messages"):
+                    if not item.get(empty_key):
+                        item.pop(empty_key, None)
+                rel = item.get("relationship")
+                if isinstance(rel, dict) and rel.get("revision", 0) == 0 and not any(v for k, v in rel.items() if k != "revision"):
+                    item.pop("relationship", None)
+                cpref = item.get("contact_preferences")
+                if isinstance(cpref, dict) and cpref.get("revision", 0) == 0 and not any(v for k, v in cpref.items() if k != "revision"):
+                    item.pop("contact_preferences", None)
+                if has_play:
+                    item.pop("kin_interests", None)
+                elif isinstance(item.get("kin_interests"), list):
+                    item["kin_interests"] = [
+                        {k: v for k, v in {"topic": i.get("topic"), "why": str(i.get("why") or "")[:80]}.items() if v}
+                        if isinstance(i, dict) else i
+                        for i in item["kin_interests"][:4]
+                    ]
+                if isinstance(item.get("sharing_candidates"), list):
+                    slim_sharing = []
+                    for c in item["sharing_candidates"][:4]:
+                        if isinstance(c, dict):
+                            slim_sharing.append({
+                                k: (str(v)[:140] if k == "text" else v)
+                                for k, v in c.items()
+                                if k in {"text", "at", "reference", "topic", "id", "kind"} and v is not None
+                            })
+                        else:
+                            slim_sharing.append(c)
+                    if slim_sharing:
+                        item["sharing_candidates"] = slim_sharing
+                    else:
+                        item.pop("sharing_candidates", None)
+                if isinstance(item.get("tasks"), list):
+                    item["tasks"] = [
+                        {k: t.get(k) for k in ("id", "title", "status", "due_at", "people") if t.get(k) is not None}
+                        if isinstance(t, dict) else t
+                        for t in item["tasks"][:4]
+                    ]
+            if "plans" in target:
+                if has_primary_plans and person == recipient.person_a:
+                    item.pop("plans", None)
+                    item.setdefault("plans_ref", "autonomy_context.plans")
+                else:
+                    projected_plans = [appraisal_plan(p) for p in target["plans"]]
+                    if has_primary_state:
+                        active_plans = [p for p in projected_plans if p.get("status") not in terminal_statuses]
+                        terminal_plans = sorted(
+                            (p for p in projected_plans if p.get("status") in terminal_statuses),
+                            key=lambda p: p.get("updated_at") or p.get("created_at") or "",
+                            reverse=True,
+                        )[:2]
+                        projected_plans = active_plans + terminal_plans
+                    item["plans"] = projected_plans
+            if has_primary_state and person == recipient.person_a:
+                item.pop("wishes", None)
+                item["wishes_ref"] = "state.desires"
+            else:
+                projected_wishes = [appraisal_wish(w) for w in target.get("wishes", [])]
+                if has_primary_state:
+                    active_wishes = [w for w in projected_wishes if w.get("status") not in terminal_statuses]
+                    terminal_wishes = sorted(
+                        (w for w in projected_wishes if w.get("status") in terminal_statuses),
+                        key=lambda w: w.get("updated_at") or w.get("created_at") or "",
+                        reverse=True,
+                    )[:3]
+                    projected_wishes = active_wishes + terminal_wishes
+                item["wishes"] = projected_wishes
+            projected_targets[person] = item
+        result["recipient_targets"] = projected_targets
     if context.get("autonomy_context"):
-        from .decision_context import appraisal_plan
+        from .decision_context import appraisal_plan, appraisal_procedure
         autonomy = dict(context["autonomy_context"])
         autonomy["plans"] = {**autonomy["plans"], "plans": [appraisal_plan(p) for p in autonomy["plans"]["plans"]]}
+        procs = autonomy.get("procedures")
+        if isinstance(procs, dict) and isinstance(procs.get("procedures"), list):
+            autonomy["procedures"] = {**procs, "procedures": [appraisal_procedure(p) for p in procs["procedures"]]}
         result["autonomy_context"] = autonomy
     if isinstance(context.get("memory_context"), dict):
         memory_context = dict(context["memory_context"])
@@ -1028,24 +1135,34 @@ def _appraisal_context(context):
     if context.get("stimulus") in {"memory-backfill", "memory-enrichment"}:
         # Backfill interprets recorded history; current mood and the complete
         # wish inventory are neither evidence for it nor targets of this pass.
+        result.pop("person_impressions", None)
         result["state"] = {k: original[k] for k in ("scope", "agent_version", "revision", "persona_contract") if k in original}
         result["definitions"] = {}
         result["context_projection"] = "memory-history-v1"
         return result
+    from .decision_context import appraisal_decision, appraisal_trait
     state = {k: v for k, v in original.items() if k in {
         "scope", "agent_version", "revision", "as_of", "contact", "exploration",
         "interaction_style", "interaction_timing", "autonomy", "persona_contract",
         "continuity", "rhythm", "appraisal_summary", "exploration_decisions", "activity_decisions", "exploration_capabilities",
         "contact_unconfirmed", "affect_layers", "energy_context",
     }}
+    for dec_key in ("exploration_decisions", "activity_decisions"):
+        dec_val = state.get(dec_key)
+        if isinstance(dec_val, dict):
+            state[dec_key] = {k: appraisal_decision(v) for k, v in dec_val.items()}
+        elif isinstance(dec_val, list):
+            state[dec_key] = [appraisal_decision(v) for v in dec_val]
     if isinstance(state.get("contact_unconfirmed"), list):
         state["contact_unconfirmed"] = [unlisted(u) for u in state["contact_unconfirmed"]]
     state["dimensions"] = {}
     for key, value in original.get("dimensions", {}).items():
         projected = {k: v for k, v in value.items() if k in {
-            "label", "value", "projected_value", "baseline", "half_life_hours", "target",
-            "basis", "observed_at", "needs_review", "agent_version", "evidence_ids",
+            "label", "value", "projected_value", "baseline", "target",
+            "basis", "observed_at", "needs_review",
         }}
+        if isinstance(projected.get("projected_value"), float):
+            projected["projected_value"] = round(projected["projected_value"], 2)
         projected["reason"] = value.get("reason", "")
         if value.get("motivation"):
             projected["motivation"] = value["motivation"]
@@ -1104,8 +1221,8 @@ def _appraisal_context(context):
         c["status"] in {"active", "easing"}, c.get("updated_at", ""), c["id"],
     ), reverse=True)[:12 if context.get("memory_context") else 32]
     state["concerns"] = [{**{k: c.get(k) for k in ("id", "key", "kind", "content", "topic", "target", "intensity", "status", "basis", "confidence", "revision", "evidence_ids", "needs_review", "owner_request")},
-                          # A window, where one was set (`timed_concerns`); a concern without one is projected as before.
-                          **{k: c[k] for k in TIMED_FIELDS if c.get(k)}} for c in chosen]
+                          # Preserve creation/update times so multi-day reviews never misread yesterday's "今天/早上" as today.
+                          **{k: c[k] for k in ("created_at", "updated_at", "created_local_time", "updated_local_time", *TIMED_FIELDS) if c.get(k) is not None}} for c in chosen]
     state["concern_window"] = {"included": len(chosen), "total": len(concerns)}
     if original.get("action_policy"):
         # Not the provider or reasoning written at install: they named a model that no longer
@@ -1116,10 +1233,19 @@ def _appraisal_context(context):
     ledger = original.get("trait_ledger")
     if ledger:
         # The ledger, as the state projection built it: established and candidate traits apart,
-        # each with the host's counts, what an owner correction ended, and the predictions still
-        # open. Structured state, so none of it is ever compressed. Each part follows its own
-        # switch, so what a switched-off projection did not build is absent here too.
-        state.update({key: ledger[key] for key in ("traits", "corrections", "open_predictions", "confirmed_checks") if key in ledger})
+        # each with compact projection for appraisal (full history via read_trait_ledger).
+        for key in ("traits", "corrections", "open_predictions", "confirmed_checks"):
+            if key not in ledger:
+                continue
+            if key == "traits" and isinstance(ledger[key], dict):
+                traits_proj = dict(ledger[key])
+                if isinstance(traits_proj.get("established"), list):
+                    traits_proj["established"] = [appraisal_trait(t, established=True) for t in traits_proj["established"]]
+                if isinstance(traits_proj.get("candidate"), list):
+                    traits_proj["candidate"] = [appraisal_trait(t, established=False) for t in traits_proj["candidate"]]
+                state["traits"] = traits_proj
+            else:
+                state[key] = ledger[key]
     result["state"] = state
     # Several dimensions often carry the same complete appraisal account.
     # Reference it once without changing or shortening its meaning.
@@ -1135,7 +1261,19 @@ def _appraisal_context(context):
         state["shared_reasons"] = shared
     # v4: the derived layers (state.affect_layers, each dimension's undertone) are shown as well.
     result["context_projection"] = "affect-decision-v4"
-    if context.get("stimulus") == "delivery":
+    stimulus = context.get("stimulus")
+    if stimulus in {"delivery", FOLLOW_UP, "wish-review", "expired-wish-review"}:
+        result.pop("person_impressions", None)
+        _compact_followup_memory(result, stimulus)
+        _compact_followup_surface(result, state, stimulus)
+    elif isinstance(result.get("person_impressions"), dict):
+        # Full action appraisals carry compact deterministic impressions in the static prefix block;
+        # backing source/record IDs stay on model_context for `erasure.shown_ids` and are stripped here.
+        pi = result["person_impressions"]
+        result["person_impressions"] = {
+            k: pi[k] for k in ("notice", "people") if k in pi
+        }
+    if stimulus == "delivery":
         # Receipt settlement cannot modify concerns or rhythm. Keep the actual
         # sent content, current drives and wishes; unrelated concern history is
         # available to the next interactive/idle assessment.
@@ -1143,7 +1281,174 @@ def _appraisal_context(context):
         state["concern_window"]["included"] = 0
         state.pop("rhythm", None)
         result["context_projection"] = "receipt-settlement-v1"
+    elif stimulus == FOLLOW_UP:
+        result["context_projection"] = "held-sections-v1"
+    elif stimulus in {"wish-review", "expired-wish-review"}:
+        result["context_projection"] = "wish-review-v1"
     return result
+
+
+def _compact_followup_surface(result, state, stimulus):
+    """Strip unrelated audit/background blocks on narrow follow-up stimuli (`delivery`, `held-sections`,
+    `wish-review`, `expired-wish-review`) so narrow turns stay fast and light on tokens."""
+    def _slim_dims():
+        if isinstance(state.get("dimensions"), dict):
+            state["dimensions"] = {
+                k: {dk: dv for dk, dv in v.items() if dk in {"label", "value", "baseline"}}
+                for k, v in state["dimensions"].items() if isinstance(v, dict)
+            }
+        state.pop("shared_reasons", None)
+
+    def _slim_plans(autonomy_obj, keep_ids=()):
+        plans_wrap = autonomy_obj.get("plans") if isinstance(autonomy_obj, dict) else None
+        if isinstance(plans_wrap, dict) and isinstance(plans_wrap.get("plans"), list):
+            keep = set(keep_ids)
+            plans_wrap["plans"] = [
+                p if (isinstance(p, dict) and p.get("id") in keep)
+                else {k: p[k] for k in ("id", "key", "goal", "status", "revision") if isinstance(p, dict) and k in p}
+                for p in plans_wrap["plans"]
+            ]
+
+    def _slim_concerns(limit=6):
+        concerns = state.get("concerns")
+        if not isinstance(concerns, list):
+            return
+        linked = {
+            cid for d in (state.get("desires") or ())
+            if isinstance(d, dict) and d.get("status") in {"wanted", "waiting", "in_progress"}
+            for cid in (d.get("concern_ids") or ())
+        }
+        kept = [c for c in concerns if isinstance(c, dict) and c.get("id") in linked]
+        if len(kept) < limit:
+            seen = {c.get("id") for c in kept}
+            for c in concerns:
+                if len(kept) >= limit:
+                    break
+                if isinstance(c, dict) and c.get("id") not in seen:
+                    kept.append(c)
+                    seen.add(c.get("id"))
+        state["concerns"] = kept[:limit]
+        if isinstance(state.get("concern_window"), dict):
+            state["concern_window"]["included"] = len(state["concerns"])
+
+    for key in ("traits", "corrections", "open_predictions", "confirmed_checks"):
+        state.pop(key, None)
+    result.pop("recent_reflections", None)
+    result.pop("private_role_notes", None)
+    autonomy = result.get("autonomy_context")
+    if stimulus == "delivery":
+        state.pop("exploration_decisions", None)
+        state.pop("activity_decisions", None)
+        if isinstance(autonomy, dict):
+            autonomy.pop("procedures", None)
+            cited_plans = set(re.findall(r"plan_[0-9a-f]{32}", dumps(result.get("new_evidence"))))
+            _slim_plans(autonomy, cited_plans)
+        _slim_dims()
+        result.pop("definitions", None)
+        if isinstance(result.get("recent_dialogue"), list) and len(result["recent_dialogue"]) > 6:
+            result["recent_dialogue"] = result["recent_dialogue"][-6:]
+    elif stimulus in {"wish-review", "expired-wish-review"}:
+        state.pop("exploration_decisions", None)
+        state.pop("activity_decisions", None)
+        _slim_dims()
+        _slim_concerns(limit=6)
+        if isinstance(autonomy, dict):
+            autonomy.pop("procedures", None)
+        result.pop("definitions", None)
+        if isinstance(result.get("recent_dialogue"), list) and len(result["recent_dialogue"]) > 8:
+            result["recent_dialogue"] = result["recent_dialogue"][-8:]
+    elif stimulus == FOLLOW_UP:
+        mentioned = set()
+        prev = result.get("previous_attempt")
+        if isinstance(prev, dict):
+            for bucket in ("rejected_sections", "held_sections"):
+                for entry in prev.get(bucket) or ():
+                    if isinstance(entry, dict) and isinstance(entry.get("section"), str):
+                        mentioned.add(entry["section"])
+        for ev in result.get("new_evidence") or ():
+            if isinstance(ev, dict) and isinstance(ev.get("text"), str) and '"section"' in ev["text"]:
+                try:
+                    parsed = json.loads(ev["text"])
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    for bucket in ("rejected_sections", "held_sections"):
+                        for entry in parsed.get(bucket) or ():
+                            if isinstance(entry, dict) and isinstance(entry.get("section"), str):
+                                mentioned.add(entry["section"])
+        if isinstance(autonomy, dict):
+            if "procedure_candidates" not in mentioned:
+                autonomy.pop("procedures", None)
+            if not ({"plan_changes", "action_decisions"} & mentioned):
+                _slim_plans(autonomy)
+        if "sharing" not in mentioned:
+            state.pop("exploration_decisions", None)
+            state.pop("activity_decisions", None)
+        if "concerns" not in mentioned:
+            _slim_concerns(limit=6)
+        if not ({"values", "motivations"} & mentioned):
+            _slim_dims()
+            result.pop("definitions", None)
+        if isinstance(result.get("recent_dialogue"), list) and len(result["recent_dialogue"]) > 8:
+            result["recent_dialogue"] = result["recent_dialogue"][-8:]
+
+
+def _compact_followup_memory(result, stimulus):
+    """Trim unrelated memory dumps on narrow follow-up triggers (`delivery`, `held-sections`,
+    `wish-review`), keeping cited/relevant records, shares, and active desires/plans."""
+    memory_context = result.get("memory_context")
+    if not isinstance(memory_context, dict):
+        return
+    anchors = [result.get("new_evidence"), result.get("previous_attempt"), memory_context.get("pending_events")]
+    if stimulus in {"wish-review", "expired-wish-review"}:
+        state = result.get("state") or {}
+        anchors.extend([state.get("desires"), state.get("concerns"),
+                        ((result.get("autonomy_context") or {}).get("plans") or {}).get("plans")])
+    cited = set(NAMED.findall(dumps(anchors)))
+    for container in (result.get("new_evidence") or (), memory_context.get("pending_events") or ()):
+        if not isinstance(container, dict):
+            continue
+        for key in ("id", "source_id", "delivery_id", "share_id", "exploration_id"):
+            if isinstance(container.get(key), str):
+                cited.add(container[key])
+        receipt = container.get("receipt")
+        if isinstance(receipt, dict):
+            for key in ("delivery_id", "share_id", "exploration_id"):
+                if isinstance(receipt.get(key), str):
+                    cited.add(receipt[key])
+    def _matches(item, *id_keys):
+        if not isinstance(item, dict):
+            return False
+        for key in id_keys:
+            val = item.get(key)
+            if isinstance(val, str) and val in cited:
+                return True
+            if isinstance(val, list) and any(isinstance(v, str) and v in cited for v in val):
+                return True
+        return False
+
+    memory_context["graph_candidates"] = [
+        n for n in memory_context.get("graph_candidates", [])
+        if _matches(n, "id", "owner_id", "source_ids", "record_ids")
+    ]
+    memory_context["topic_candidates"] = [
+        t for t in memory_context.get("topic_candidates", [])
+        if t.get("id") in cited or any(isinstance(m, dict) and m.get("id") in cited for m in t.get("members", []))
+    ]
+    memory_context["works"] = [
+        w for w in memory_context.get("works", [])
+        if _matches(w, "id", "source_id", "source_ids")
+    ]
+    shares = memory_context.get("shares", [])
+    matched_shares = [s for s in shares if _matches(s, "id", "source_id", "delivery_id", "source_ids")]
+    if not matched_shares and stimulus == "delivery":
+        matched_shares = shares[:2]
+    memory_context["shares"] = matched_shares
+    if "pending_deferrals" in memory_context:
+        memory_context["pending_deferrals"] = [
+            d for d in memory_context["pending_deferrals"]
+            if _matches(d, "event_id", "source_id", "source_ids", "member_ids")
+        ]
 
 
 # The model every structured response of this evaluator is verified against, and the effort it is
@@ -1219,6 +1524,12 @@ def appraisal_input_budget(cap=None, *, model=APPRAISAL_MODEL, catalog=None):
     return max(0, min(limit, window - APPRAISAL_MAX_OUTPUT))
 
 
+WORKSPACE_ACTIVITY_PROMPT = (
+    "\nworkspace_activity 是小光允许你偶尔探头看看的白名单文件夹最近变动（最新改过的文件和 git 提交）。"
+    "如果勾起你的好奇心，可以提一个 exploration_target=\"computer\" 的 explore 愿望让助手只读翻看具体内容，回来给小光提点实在建议，或者嘴毒调侃她两句；"
+    "如果光看文件名/提交就已经想跟她搭话吐槽，也可以直接起 contact 愿望；没兴趣就不管。")
+
+
 def inner_life_prompts(context):
     """What a request that carries a dream, a reply to the diary or an anniversary is told about it,
     each only where the context carries it: a request without them is the request it was."""
@@ -1227,7 +1538,8 @@ def inner_life_prompts(context):
     return ((dreams.RECENT_DREAMS_PROMPT if context.get("recent_dreams") else "")
             + (diary.REPLY_PROMPT if context.get("diary_replies") else "")
             + (initiative.ANNIVERSARY_PROMPT if "anniversaries_today" in facts else "")
-            + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else ""))
+            + (PLAY_PROMPT if "play" in (context.get("autonomy_context") or {}) else "")
+            + (WORKSPACE_ACTIVITY_PROMPT if context.get("workspace_activity") else ""))
 
 
 class DeepSeek:
@@ -1356,42 +1668,140 @@ class DeepSeek:
             record("network-error")
             raise RuntimeError("deepseek-network-error") from None
 
+    @staticmethod
+    def _appraisal_user_blocks(rendered):
+        """Split the serialized appraisal payload into a leading stable prefix block (with
+        Anthropic ephemeral cache_control) and a trailing volatile turn-delta block so
+        cross-turn and multi-round calls preserve KV prefix caching."""
+        try:
+            payload = json.loads(rendered)
+        except (TypeError, ValueError):
+            return rendered
+        if not isinstance(payload, dict):
+            return rendered
+        volatile_top = {
+            "clock", "new_evidence", "recent_dialogue", "stimulus", "previous_attempt",
+            "session_context", "session_review_required", "exploration_targets",
+            "dream_material", "diary_replies", "effective_memory_use", "evidence_summary",
+            "recent_dreams", "marked_sources", "pending_marks", "memory_formation",
+            "private_role_notes", "recent_reflections", "recipient_targets", "workspace_activity",
+        }
+        volatile_state = {
+            "as_of", "revision", "dimensions", "shared_reasons", "affect_layers",
+            "rhythm", "interaction_style", "interaction_timing", "energy_context",
+            "contact_unconfirmed", "expired_unsettled_wishes", "open_predictions",
+            "appraisal_summary", "concerns", "concern_window", "desires", "desire_window",
+            "exploration_decisions", "activity_decisions",
+        }
+        volatile_autonomy = {"initiative_facts", "play", "plans"}
+        volatile_memory = {
+            "pending_events", "cursor", "through_seq", "latest_owner_seq", "next_review", "revision",
+            "graph_candidates", "topic_candidates", "shares", "works", "pending_deferrals", "recent_interaction",
+        }
+        static_part, volatile_part = {}, {}
+        for key, value in payload.items():
+            if key in volatile_top:
+                volatile_part[key] = value
+            elif key == "state" and isinstance(value, dict):
+                st_static = {k: v for k, v in value.items() if k not in volatile_state}
+                st_volatile = {k: v for k, v in value.items() if k in volatile_state}
+                # Contact host_gate (availability flips) and continuity expression_intent
+                # mutate between turns; peel them into state_delta so block[0] stays cache-stable.
+                contact = st_static.get("contact")
+                if isinstance(contact, dict) and "host_gate" in contact:
+                    st_volatile["contact_gate"] = contact["host_gate"]
+                    rest = {k: v for k, v in contact.items() if k != "host_gate"}
+                    if rest:
+                        st_static["contact"] = rest
+                    else:
+                        st_static.pop("contact", None)
+                continuity = st_static.get("continuity")
+                if isinstance(continuity, dict) and "expression_intent" in continuity:
+                    st_volatile["expression_intent"] = continuity["expression_intent"]
+                    rest = {k: v for k, v in continuity.items() if k != "expression_intent"}
+                    if rest:
+                        st_static["continuity"] = rest
+                    else:
+                        st_static.pop("continuity", None)
+                if st_static:
+                    static_part["state"] = st_static
+                if st_volatile:
+                    volatile_part["state_delta"] = st_volatile
+            elif key == "autonomy_context" and isinstance(value, dict):
+                au_static = {k: v for k, v in value.items() if k not in volatile_autonomy}
+                au_volatile = {k: v for k, v in value.items() if k in volatile_autonomy}
+                if au_static:
+                    static_part["autonomy_context"] = au_static
+                if au_volatile:
+                    volatile_part["autonomy_delta"] = au_volatile
+            elif key == "memory_context" and isinstance(value, dict):
+                mem_static = {k: v for k, v in value.items() if k not in volatile_memory}
+                mem_volatile = {k: v for k, v in value.items() if k in volatile_memory}
+                if mem_static:
+                    static_part["memory_context"] = mem_static
+                if mem_volatile:
+                    volatile_part["memory_delta"] = mem_volatile
+            else:
+                static_part[key] = value
+        blocks = []
+        if static_part:
+            blocks.append({"type": "text", "text": dumps(static_part), "cache_control": {"type": "ephemeral"}})
+        if volatile_part:
+            blocks.append({"type": "text", "text": dumps(volatile_part)})
+        return blocks or rendered
+
     def _request_appraisal(self, context, rendered, policy, timeout, record):
         """The appraisal request. Where this attempt may read memory (`_recall_scope`) it is a short
         exchange instead of one call: while the model answers with reads and nothing else and the
         budget allows, the host runs them, sends the answer back whole -- its thinking with it, which a
-        request with thinking on has to carry -- with a result for each read, and asks again. The last
-        request offers the submission alone and is not forced to it, which thinking does not allow.
-        What comes back is the answer that did not ask for reads, exactly as a single call's. Each
-        answer of reads is a call of its own in the attempt's record (`recall`), and what the reads
-        returned is left on `recall_receipt` for the receipt, named as a fork's tool reads are
-        (CL6E-MM-04). A request of the reads that the endpoint refuses outright is asked again as the
-        single call it was before them (`_without_reads`)."""
+        request with thinking on has to carry -- with a result for each read, and asks again. Once
+        reads are offered, `tools` stays identical across rounds to preserve prefix KV caching; any
+        post-budget read call is refused via a tool_result error and `RECALL_DONE`. What comes back is
+        the answer that did not ask for reads, exactly as a single call's. Each answer of reads is a
+        call of its own in the attempt's record (`recall`), and what the reads returned is left on
+        `recall_receipt` for the receipt, named as a fork's tool reads are (CL6E-MM-04). A request of
+        the reads that the endpoint refuses outright is asked again as the single call it was before
+        them (`_without_reads`)."""
         submit = {"name": "submit_appraisal", "description": "提交有来源的状态提案",
                   "input_schema": self._schema(context)}
         system, scope = self._system(context, policy), self._recall_scope(context)
-        messages, first, calls, rounds = [{"role": "user", "content": rendered}], time.monotonic(), [], []
+        user_content = self._appraisal_user_blocks(rendered)
+        messages, first, calls, rounds = [{"role": "user", "content": user_content}], time.monotonic(), [], []
         deadline = first + timeout
+        post_budget_refusals = 0
         while True:
             now = time.monotonic()
             spare = deadline - now - RECALL_FINAL_SECONDS
             offer = (scope is not None and len(rounds) < RECALL_ROUNDS and now - first < RECALL_SECONDS
                      and spare >= RECALL_CALL_SECONDS)
-            if rounds and not offer:
+            if rounds and not offer and post_budget_refusals == 0:
                 messages[-1]["content"].append({"type": "text", "text": RECALL_DONE})
             asked = time.monotonic()
             try:
-                # A request that offers the reads ends early enough for the one that must submit.
-                body = self._post(system, messages, [submit, *RECALL_TOOLS] if offer else [submit],
+                # Keep `tools` identical across recall rounds once recall tools have been offered
+                # so round 2+ preserves prefix KV cache; post-budget calls are refused via tool_result.
+                tools = [submit, *RECALL_TOOLS] if (offer or rounds) else [submit]
+                body = self._post(system, messages, tools,
                                   spare if offer else max(1, deadline - now), record)
             except RuntimeError as error:
                 if not (offer or rounds) or not re.fullmatch(RECALL_REFUSED, str(error)):
                     raise
-                return self._without_reads(system, rendered, submit, deadline, rounds, str(error), record)
+                return self._without_reads(system, user_content, submit, deadline, rounds, str(error), record)
             uses = [b for b in body.get("content") or () if isinstance(b, dict) and b.get("type") == "tool_use"]
-            if not (offer and self._reads_only(body, uses)):
+            if not self._reads_only(body, uses):
                 self.recall_receipt = {"tool_calls": calls, "recall_rounds": rounds} if rounds else None
                 return body
+            if not offer:
+                if post_budget_refusals >= 1 or (deadline - time.monotonic()) <= 1:
+                    self.recall_receipt = {"tool_calls": calls, "recall_rounds": rounds} if rounds else None
+                    return body
+                post_budget_refusals += 1
+                refusals = [{"type": "tool_result", "tool_use_id": use["id"],
+                             "content": dumps({"error": "recall-budget-exhausted", "message": RECALL_DONE}),
+                             "is_error": True} for use in uses]
+                refusals.append({"type": "text", "text": RECALL_DONE})
+                messages += [{"role": "assistant", "content": body["content"]}, {"role": "user", "content": refusals}]
+                continue
             elapsed = round((time.monotonic() - asked) * 1000)
             # Paid for like any call and recorded as one, but not the appraisal call: it charges nothing.
             attempts.record_call(self, "submit_appraisal", purpose="recall", outcome="ok", model=body.get("model"),
@@ -1630,7 +2040,10 @@ class DeepSeek:
             raise RuntimeError("deepseek-key-unavailable")
         if request_context.get('clock', {}).get('authority') == 'host-clock':
             elapsed = int(max(0, time.monotonic() - started))
-            request_context['clock'] = clock_context((timestamp(request_context['clock']['current_time']) + timedelta(seconds=elapsed)).isoformat())
+            request_context['clock'] = clock_context(
+                (timestamp(request_context['clock']['current_time']) + timedelta(seconds=elapsed)).isoformat(),
+                zone=request_context['clock'].get('timezone'),
+            )
         rendered = dumps(request_context)
         request_digest, body = None, {}
         def record(outcome, **extra):
@@ -1843,19 +2256,27 @@ class DeepSeek:
         if context.get("stimulus") == "session-maintenance":
             return "根据本轮会话状态给出维护建议与原因。" + SESSION_ADVICE_PROMPT
         historical = context.get("stimulus") in {"memory-backfill", "memory-enrichment"}
-        system = HISTORY_SYSTEM if historical else SYSTEM + SESSION_ADVICE_PROMPT
+        session_hint = SESSION_ADVICE_PROMPT if context.get("session_context") else ""
+        system = HISTORY_SYSTEM if historical else SYSTEM + (OWNER_INTIMACY_APPRAISAL_PROMPT if recipient.current() == recipient.person_a else "") + session_hint
         # The memory instructions' own lines while their switches are on; nothing otherwise.
         system += memory_formation.prompt(self._memory_rules(), operational=context.get("operational_only"))
+        targets_hint = ""
+        if not historical and context.get("recipient_targets") and not getattr(type(self), "native_review", False):
+            targets_hint = RECIPIENT_TARGETS_PROMPT
+            if recipient.current() != recipient.person_a:
+                targets_hint += f" 本轮默认对象是 {recipient.current()}，如果是给小光（person:person_a）或别人的，必须显式填写 recipient_person_id。"
         return (system + persona_prompt(policy)
                 + ("\n本轮仅提交当前情绪、感想与日记（understanding）、愿望、心事、习惯和行动判断。memory留空，图谱与长材料整理由独立队列继续；历史积压不是等待联系的理由。参考最新互动处理旧证据，已完成事项保持历史。" if context.get("operational_only") else "")
                 + (TIMED_CONCERNS_PROMPT if self._timed() and not historical else "")
                 + "".join("\n" + self._section_prompt(name) for name in self._sections(context))
                 + inner_life_prompts(context)
+                + targets_hint
+                + (CALENDAR_CHANGES_PROMPT if _offers_calendar(context) else "")
                 + "\nclock 是本轮宿主当前时间，历史 occurred_at 是事件时间，received_at 是收到或记录时间。recent_dialogue 保留最近多轮公开问答；旧话不能当成刚收到的新消息。exploration_targets 指定本次应结算的探索结果，其他探索仅作背景。"
                 + (RECALL_PROMPT if self._recall_scope(context) else "")
                 + (DEFERRED_ROUTES_PROMPT if (context.get("memory_context") or {}).get("pending_deferrals") else "")
                 + ("\n" + SEALED_ENTRIES_PROMPT if self._sealing() and not historical else "")
-                + (EVENT_CONTINUATION_PROMPT if getattr(self, "event_continuation", False) else ""))
+                + (EVENT_CONTINUATION_PROMPT if getattr(self, "event_continuation", False) and not context.get("operational_only") else ""))
 
     def request_profile(self, context):
         """Digests of what frames an appraisal request besides its context: the input manifest keeps
@@ -2964,8 +3385,12 @@ class Appraisals:
                 if data.get("stimulus") == "exploration-result":
                     data["exploration_targets"] = targets
                 recent = recent_dialogue(self.mind)
+                from .dialogue import configured_timezone
+                from .session_advice import without_dialogue
+                tz = configured_timezone(self.mind)
                 review_context = with_dialogue(review_context, recent)
-                model_context.update(clock=clock_context(self.mind.clock()), recent_dialogue=recent,
+                prompt_session = without_dialogue(review_context, recent)
+                model_context.update(clock=clock_context(self.mind.clock(), zone=tz), recent_dialogue=recent,
                                      exploration_targets=targets)
                 if not historical and not maintenance:
                     # Kin's latest diaries: a reflection reaches what Kin plans and who Kin becomes only
@@ -2973,6 +3398,11 @@ class Appraisals:
                     model_context["recent_reflections"] = self.memory.recent_reflections()
                     from .private_notes import PrivateNotes
                     model_context["private_role_notes"] = PrivateNotes(self.mind).appraisal_context()
+                    if data.get("stimulus") not in {"delivery", FOLLOW_UP, "wish-review", "expired-wish-review"}:
+                        from . import person_impressions
+                        impressions = person_impressions.appraisal_context(self.mind)
+                        if impressions:
+                            model_context["person_impressions"] = impressions
                     if settings.get("dreams") is True and {"idle-review", "rhythm-review"}.intersection(data.get("stimuli") or [data.get("stimulus")]):
                         # The latest dream, never as evidence: whether 用户甲 hears of it is a contact wish
                         # this quiet/rhythm review may make (dreams.py). Shown, so the queue row names it below.
@@ -2980,7 +3410,7 @@ class Appraisals:
                         if dreamt:
                             model_context["recent_dreams"] = dreamt
                 if review_context and not historical:
-                    model_context["session_context"] = review_context
+                    model_context["session_context"] = prompt_session
                 if data.get("session_request_id") and "session-maintenance" in data.get("stimuli", []):
                     model_context["session_review_required"] = {"request_id": data["session_request_id"],
                         "snapshot_id": data.get("session_snapshot_id"), "required_output": "session_advice"}
@@ -2988,8 +3418,8 @@ class Appraisals:
                     # A pressure edge needs a small operational judgment. It
                     # must not wait for unrelated historical evidence packing.
                     model_context = {"state": {"revision": view["revision"], "scope": view["scope"]},
-                                     "new_evidence": sources, "stimulus": "session-maintenance", "session_context": review_context,
-                                     "clock": clock_context(self.mind.clock()), "recent_dialogue": recent}
+                                     "new_evidence": sources, "stimulus": "session-maintenance", "session_context": prompt_session,
+                                     "clock": clock_context(self.mind.clock(), zone=tz), "recent_dialogue": recent}
                 if memory_context:
                     model_context["memory_context"] = memory_context
                     if not operational and not maintenance:
@@ -3040,12 +3470,15 @@ class Appraisals:
                     agendas = {}
                     for person, target in getattr(self.mind, "unified_targets", {}).items():
                         if person == recipient.current():
-                            agenda = shown_plans
+                            # The current recipient's active plans already live in autonomy_context.plans;
+                            # reference them instead of duplicating the full list in recipient_targets.
+                            agendas[person] = {**{k: v for k, v in target.items() if k != "plans"},
+                                               "plans_ref": "autonomy_context.plans"}
                         else:
                             with recipient.target_scope(self.mind, person):
                                 agenda = AutonomousPlans(self.mind).read(limit=40, manifest=True)
                             data["recipient_plan_views"][person] = agenda.pop("manifest")
-                        agendas[person] = {**target, "plans": agenda["plans"]}
+                            agendas[person] = {**target, "plans": agenda["plans"]}
                     model_context["recipient_targets"] = agendas
                     model_context["autonomy_context"] = {"semantic_actions": True,
                         "plans_enabled": settings["autonomous_plans"], "creation_enabled": settings["creative_execution"],
@@ -3062,6 +3495,22 @@ class Appraisals:
                     play = play_context(self.mind) if "idle-review" in set(data.get("stimuli") or [data.get("stimulus")]) else None
                     if play:
                         model_context["autonomy_context"]["play"] = play
+                    ws_act = getattr(self.mind, "workspace_activity", None)
+                    if ("idle-review" in set(data.get("stimuli") or [data.get("stimulus")])
+                            and isinstance(ws_act, dict)
+                            and (ws_act.get("recent_files") or ws_act.get("recent_commits"))):
+                        model_context["workspace_activity"] = {
+                            "window_hours": ws_act.get("window_hours", 48),
+                            "roots": list(ws_act.get("roots") or [])[:8],
+                            "recent_files": [
+                                {k: f.get(k) for k in ("root", "rel", "path", "mtime") if f.get(k) is not None}
+                                for f in (ws_act.get("recent_files") or [])[:12] if isinstance(f, dict)
+                            ],
+                            "recent_commits": [
+                                {k: c.get(k) for k in ("repo", "hash", "subject", "at") if c.get(k) is not None}
+                                for c in (ws_act.get("recent_commits") or [])[:8] if isinstance(c, dict)
+                            ],
+                        }
                 if settings["usage_reinforcement"] and memory_context:
                     from .reinforcement import strengths
                     identifiers = [n["id"] for k in ("works", "shares", "graph_candidates") for n in memory_context.get(k, [])]
@@ -3274,7 +3723,7 @@ class Appraisals:
                                 "usage": None, "usage_status": "unknown", "outcome": "failed"}
                         receipt = {**receipt, "advice_repair": repair_receipt}
                 if historical:
-                    proposal = proposal.model_copy(update={"values": {}, "motivations": {}, "wishes": [], "wish_updates": [], "evolution": None, "understanding": None, "concerns": [], "rhythm": None, "sharing": [], "habits": None, "plan_changes": [], "action_decisions": [], "procedure_candidates": []})
+                    proposal = proposal.model_copy(update={"values": {}, "motivations": {}, "wishes": [], "wish_updates": [], "evolution": None, "understanding": None, "concerns": [], "rhythm": None, "sharing": [], "habits": None, "plan_changes": [], "action_decisions": [], "procedure_candidates": [], "calendar_changes": []})
                 with self.engine.db.connect() as conn:
                     # What the model read with its own tools while it answered -- in this call, its
                     # repairs, its evidence compression, a light question, or the stored proposal's
@@ -3313,7 +3762,7 @@ class Appraisals:
                 if data.get("stimulus") == FOLLOW_UP and isolation:
                     # The host, not the prompt, keeps a follow-up to what a commit can refuse or hold. The event
                     # itself was committed by the parent and is neither scored nor remembered a second time.
-                    blank, restated = Appraisal(reason=proposal.reason), {*ISOLATED_SECTIONS, "reason", "next_review_minutes", "values", "motivations"} - set(AUDIT_SECTIONS)
+                    blank, restated = Appraisal(reason=proposal.reason), {*ISOLATED_SECTIONS, "reason", "next_review_minutes", "values", "motivations"} - set(AUDIT_SECTIONS) - {"calendar_changes"}
                     proposal = proposal.model_copy(update={name: getattr(blank, name) for name in SECTION_UPSTREAM if name not in restated})
                     proposal = proposal.model_copy(update={name: {k: v for k, v in getattr(proposal, name).items() if k == "curiosity"} for name in ("values", "motivations")})
                 migration = data.get("stimulus") == "continuity-bootstrap"
@@ -3508,7 +3957,11 @@ class Appraisals:
                         return {"provider": receipt, "session_advice": advice_written[-1], "maintenance_only": True}
                     referenced_graph = {v for n in proposal.memory.graph.nodes for v in (n.id,n.owner_id) if v}
                     referenced_graph.update(v for e in proposal.memory.graph.edges for v in (e.subject,e.object))
-                    referenced_graph.update(v for r in proposal.memory.event_routes for v in [r.event_id, r.thread_id, *r.member_ids] if v)
+                    referenced_graph.update(
+                        v for r in proposal.memory.event_routes
+                        for v in [r.event_id, r.thread_id, *r.member_ids]
+                        if v and not v.startswith(("person:", "group:", "agent:"))
+                    )
                     referenced_graph.update(r.unit_id for m in proposal.memory.coverage.mappings for r in m.references if r.unit_id and not r.activity_ref)
                     for node in (memory_context or {}).get("graph_candidates", []):
                         if node["id"] in referenced_graph:
@@ -3759,6 +4212,27 @@ class Appraisals:
                         )
                         state["desires"][changed["desire_id"]]["decision_receipt"] = receipt
                     each("wish_updates", updates, apply_wish_update)
+                    applied_calendar = []
+                    if (
+                        proposal.calendar_changes
+                        and not historical
+                        and not new_interaction
+                        and data.get("stimulus") not in {"delivery", FOLLOW_UP, "continuity-bootstrap"}
+                    ):
+                        bound = set(getattr(self.mind, "unified_targets", {}).keys())
+                        allowed_calendar_recipients = (bound | {recipient.person_a}) if bound else None
+                        for index, change in enumerate(proposal.calendar_changes):
+                            try:
+                                applied_calendar.append(
+                                    validate_calendar_change(
+                                        change,
+                                        now_iso=self.mind.clock(),
+                                        allowed_recipients=allowed_calendar_recipients,
+                                    )
+                                )
+                            except Exception as error:  # noqa: BLE001 - malformed calendar item never aborts an appraisal
+                                rejected.append({**refusal("calendar_changes", error), "index": index})
+                                data["rejected_sections"] = rejected
                     if operational:
                         self.memory.commit_action(conn, roots, eid, proposal.next_review_minutes, receipt, max_minutes=review_max,
                                                   idle_review="idle-review" in {data.get("stimulus"), *(data.get("stimuli") or [])})
@@ -3798,6 +4272,7 @@ class Appraisals:
                             idle_review="idle-review" in {data.get("stimulus"), *(data.get("stimuli") or [])},
                             deferrals_shown=[d["id"] for d in memory_context["pending_deferrals"]] if "pending_deferrals" in memory_context else None,
                             job={"id": row["id"], "stimulus": data.get("stimulus"), "agent_version": effective_version,
+                                 "attempts": row["attempts"],
                                  memory_formation.COVERAGE_OF: data.get(memory_formation.COVERAGE_OF)})
                         if dropped:
                             # Memory items the host dropped one by one (memory_items): recorded beside the refused sections.
@@ -3861,7 +4336,7 @@ class Appraisals:
                             (review_id, self.mind.scope.key(), "pending", time.time(), dumps({"recipient_person_id": recipient.current(), "evidence_ids": data["evidence_ids"],
                                 "agent_version": effective_version, "origin": "reflection", "stimulus": FOLLOW_UP, "parent_id": row["id"],
                                 # A dropped memory item, and an audited section, are only recorded: no follow-up restates them.
-                                "section_review": {"rejected_sections": [r for r in rejected if "item" not in r and r["section"] not in AUDIT_SECTIONS],
+                                "section_review": {"rejected_sections": [r for r in rejected if "item" not in r and r["section"] not in AUDIT_SECTIONS and r["section"] != "calendar_changes"],
                                                    "held_sections": [h for h in held if h["section"] not in AUDIT_SECTIONS]}})))
                     # What an idle review committed about contacting, kept with its result. An owner
                     # message that came in meanwhile leaves the question to the next round.
@@ -3871,19 +4346,73 @@ class Appraisals:
                     dreamt = ({"source_id": dreams.source_id(self.mind, eid), "derived_from": data.get("dream_material") or []}
                               if "dream" in applied_sections else None)
                     return {"provider": receipt, "proposal": proposal_record(proposal), "new_interaction_pending": bool(new_interaction),
+                            **({"calendar_changes": applied_calendar} if applied_calendar else {}),
                             **({"dream": dreamt} if dreamt else {}),
                             **({"held_decisions": held_decisions} if held_decisions else {}),
                             **({"rejected_sections": rejected} if rejected else {}), **({"held_sections": held} if held else {}),
                             **({"follow_up_id": review_id} if review_id else {}),
                             **({"contact_decision": contact} if contact else {})}
 
+                def _operational_input_diff(conn, state):
+                    from . import desire_archive
+                    scope_key = self.mind.scope.key()
+                    desire_bookkeeping = {"updated_at", "last_reviewed_at", "review_at", "checked_at"}
+                    concern_bookkeeping = {"updated_at", "assessed_at", "last_reviewed_at", "review_at", "checked_at"}
+                    before_d, after_d = before_state.get("desires") or {}, state.get("desires") or {}
+                    changed_desires = set()
+                    for did in set(before_d) | set(after_d):
+                        old, new = before_d.get(did), after_d.get(did)
+                        if old == new:
+                            continue
+                        if new is None and old is not None:
+                            if (old.get("status") not in {"wanted", "waiting", "in_progress"}
+                                    and desire_archive.status_of(conn, scope_key, did) == old.get("status")):
+                                continue
+                            changed_desires.add(did)
+                        elif old is None:
+                            changed_desires.add(did)
+                        elif {k: v for k, v in old.items() if k not in desire_bookkeeping} != {k: v for k, v in new.items() if k not in desire_bookkeeping}:
+                            changed_desires.add(did)
+                    before_c, after_c = before_state.get("concerns") or {}, state.get("concerns") or {}
+                    from . import concern_archive
+                    changed_concerns = set()
+                    for cid in set(before_c) | set(after_c):
+                        old, new = before_c.get(cid), after_c.get(cid)
+                        if old == new:
+                            continue
+                        if new is None and old is not None:
+                            if (old.get("status") in concern_archive.TERMINAL
+                                    and concern_archive.status_of(conn, scope_key, cid) == old.get("status")):
+                                continue
+                            changed_concerns.add(cid)
+                        elif old is None:
+                            changed_concerns.add(cid)
+                        elif {k: v for k, v in old.items() if k not in concern_bookkeeping} != {k: v for k, v in new.items() if k not in concern_bookkeeping}:
+                            changed_concerns.add(cid)
+                    return changed_desires, changed_concerns
+
                 def rebase(conn, state):
                     # A new wish or a changed concern can make a second contact obsolete,
                     # even when this proposal only creates wishes and names no update id.
-                    # These are shared operational inputs, not a limit on subjective mood.
-                    if not historical and any(state.get(k) != before_state.get(k) for k in ("desires", "concerns")):
-                        raise Conflict("Appraisal operational inputs changed before commit",
-                                       expected=before_state["revision"], actual=state["revision"])
+                    # Scope the conflict to proposals that actually create wishes or mutate/cite
+                    # a changed item, ignoring bookkeeping timestamp bumps and archive retention churn.
+                    if not historical:
+                        changed_desires, changed_concerns = _operational_input_diff(conn, state)
+                        if changed_desires or changed_concerns:
+                            if proposal.wishes:
+                                raise Conflict("Appraisal operational inputs changed before commit",
+                                               expected=before_state["revision"], actual=state["revision"])
+                            touched_desires = (
+                                {u.desire_id for u in proposal.wish_updates}
+                                | {p.wish_id for p in proposal.plan_changes if getattr(p, "wish_id", None)}
+                            )
+                            touched_concerns = (
+                                {c.concern_id for c in proposal.concerns if getattr(c, "concern_id", None)}
+                                | {cid for u in proposal.wish_updates for cid in (getattr(u, "concern_ids", None) or [])}
+                            )
+                            creating_concern = any(getattr(c, "action", None) == "create" for c in proposal.concerns)
+                            if (changed_desires & touched_desires) or (changed_concerns & touched_concerns) or (creating_concern and changed_concerns):
+                                return False
                     if manifest and flags[manifests.REBASE]:
                         # The manifest's predicate: nobody wrote what this proposal writes, and nothing
                         # this judgment type was shown of the mind state moved. Bookkeeping passes.
@@ -4150,12 +4679,12 @@ class DailyReview:
         """Whether `run` has anything to do now, read without doing it (the host's resident gate). With
         the chain on, a merge needs a proposal to merge (behavior_chain.due); without it, the day's
         review is due until it has been evaluated, and decides for itself whether to wait."""
-        from zoneinfo import ZoneInfo
+        from .dialogue import configured_zoneinfo
         with self.engine.db.connect() as conn:
             if optimized(conn, self.mind.scope.key(), "behavior_chain"):
                 from .behavior_chain import due
                 return due(conn, self.mind)
-            day = timestamp(self.mind.clock()).astimezone(ZoneInfo("Asia/Singapore")).date().isoformat()
+            day = timestamp(self.mind.clock()).astimezone(configured_zoneinfo(self.mind, conn=conn)).date().isoformat()
             return not conn.execute("SELECT 1 FROM mind_daily_reviews WHERE scope=? AND day=? AND state!='waiting'",
                                     (self.mind.scope.key(), day)).fetchone()
 
@@ -4169,13 +4698,13 @@ class DailyReview:
         provider.background = True
         # The review judges the hypotheses and checks it is given; it reads no memory of its own.
         provider.memory_recall = False
-        from zoneinfo import ZoneInfo
+        from .dialogue import configured_zoneinfo
 
         from eventmem.core.self_knowledge import SelfKnowledge, metadata
 
         day = (
             timestamp(self.mind.clock())
-            .astimezone(ZoneInfo("Asia/Singapore"))
+            .astimezone(configured_zoneinfo(self.mind))
             .date()
             .isoformat()
         )

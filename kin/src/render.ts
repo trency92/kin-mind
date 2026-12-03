@@ -19,6 +19,8 @@ interface Facts {
   occurred_at?: string
   /** `imagined` for a dream: never something that happened. */
   content_class?: string
+  artifact_paths?: string[]
+  path?: string
   sources?: Source[]
 }
 
@@ -86,62 +88,318 @@ function itemsOf(answer: Answer): ContextItem[] {
   return items
 }
 
+function itemSources(item: ContextItem): string[] {
+  return [...new Set([
+    ...(item.source_ids ?? []),
+    ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
+  ].filter(Boolean))]
+}
+
 /** What KIN remembers about a query, as the page lists it: the words, when, who said them, and whether it was a dream or her own thought. */
-export function memoriesOf(answer: Answer, name: Names): Memory[] {
-  return itemsOf(answer).filter((item) => !STANDING.has(item.id ?? '')).flatMap((item) => {
+export function memoriesOf(answer: Answer, name: Names, excludeSources?: ReadonlySet<string>): Memory[] {
+  return itemsOf(answer).filter((item) => {
+    if (STANDING.has(item.id ?? '')) return false
+    if (!excludeSources?.size) return true
+    if (item.id && excludeSources.has(item.id)) return false
+    const sources = itemSources(item)
+    return !(sources.length && sources.every((id) => excludeSources.has(id)))
+  }).flatMap((item) => {
     const facts = item.facts ?? item.evidence?.[0]
     const speakers = [...new Set((facts?.sources ?? []).flatMap((source) => source.speaker_person_id ?? []))]
     // A message from someone else is kept with their name in front ("小美：…"); who said it says that already.
     const words = wordsOf(item)
     const named = speakers.length === 1 ? name(speakers[0]!) + '：' : ''
-    const text = named && words.startsWith(named) ? words.slice(named.length) : words
+    const rawText = named && words.startsWith(named) ? words.slice(named.length) : words
+    const extraPaths = [...new Set([...(facts?.artifact_paths ?? []), ...(facts?.path ? [facts.path] : [])])]
+      .filter((p) => p && !rawText.includes(p))
+    const text = rawText && extraPaths.length ? `${rawText}（文件路径：${extraPaths.join('；')}）`
+      : rawText || (extraPaths.length ? `文件路径：${extraPaths.join('；')}` : '')
     const basis = facts?.content_class === 'imagined' ? 'imagined' : item.basis ?? item.evidence?.[0]?.basis ?? null
     return text ? [{ id: item.id ?? null, text, at: atOf(facts), who: whoOf(facts, name), basis }] : []
   })
 }
 
 /** What stands for now rather than something remembered: Core gives these with every context, not once a session. */
-const STANDING = new Set(['affect', 'conversation-habits', 'self-traits', 'trait-corrections', 'expression', 'current-intent', 'host-runtime', 'current-reply-context', 'activity-query-result'])
+const STANDING = new Set(['affect', 'conversation-habits', 'self-traits', 'trait-corrections', 'person-impressions', 'expression', 'current-intent', 'host-runtime', 'current-reply-context', 'activity-query-result'])
+
+/** One person's rendered impression card inside Core's `person-impressions` standing item. */
+interface PersonImpressionEntry {
+  person_id?: string
+  revision?: number
+  char_count?: number
+  budget?: number
+  refreshed_at?: string | null
+  rendered?: string
+  source_ids?: string[]
+  record_ids?: string[]
+}
+
+interface PersonImpressionsPayload {
+  version?: number
+  people?: PersonImpressionEntry[]
+}
 
 /** The strings a value holds: those under a key that names words (and bare ones in a list), or with `any` every string. */
 function strings(value: unknown, any = false): string[] {
   if (typeof value === 'string') return any && value.trim() ? [value.trim()] : []
   if (Array.isArray(value)) return value.flatMap((entry) => strings(entry, any || typeof entry === 'string'))
   if (!value || typeof value !== 'object') return []
-  return Object.entries(value).flatMap(([key, entry]) => strings(entry, any || ['text', 'content', 'title', 'summary', 'instruction', 'goal', 'topic'].includes(key)))
+  return Object.entries(value).flatMap(([key, entry]) => strings(entry, any || ['text', 'content', 'title', 'summary', 'instruction', 'goal', 'topic', 'path'].includes(key)))
 }
 
 /** The words of a value whose shape is not one read here, so nothing Core gave is dropped unseen: its texts, else every string in it. */
 const wordsIn = (value: unknown) => (strings(value).length ? strings(value) : strings(value, true)).join('；')
 
-/** Her standing state besides her mood, a line each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
-function standing(items: ContextItem[], affect: Affect | undefined): string[] {
+interface StandingBlock {
+  key: string
+  text: string
+  item: ContextItem
+}
+
+const MOMENT_HEADER = '此刻的状态：'
+const MOMENT_DRIFT_THRESHOLD = 10
+
+interface MomentSlot {
+  slot: string
+  tier?: string
+  value?: number
+  line: string
+}
+
+function parseMomentLine(line: string): MomentSlot {
+  const energy = /^精力([^0-9（(]*)[（(]?(\d+)\/100[）)]?/.exec(line)
+  if (energy) return { slot: 'energy', tier: energy[1]!.trim(), value: Number(energy[2]), line }
+  const intimacy = /^色色值\s*(\d+)\/100/.exec(line)
+  if (intimacy) return { slot: 'intimacy', value: Number(intimacy[1]), line }
+  const bored = /^有点无聊[（(](\d+)\/100[）)]/.exec(line)
+  if (bored) return { slot: 'boredom', value: Number(bored[1]), line }
+  if (line.startsWith('情绪：')) return { slot: 'emotion', line }
+  if (line.startsWith('休息时没回的消息：')) return { slot: 'rested', line }
+  if (line.startsWith('很想和') && line.includes('亲热色色')) return { slot: 'invite', line }
+  if (line.includes('刚婉拒过，先缓一缓')) return { slot: 'cooling', line }
+  if (line.includes('report_private_moment')) return { slot: 'report', line }
+  if (line.startsWith('亲昵互动：')) return { slot: 'style', line }
+  return { slot: `line:${line}`, line }
+}
+
+function isMomentBodyLine(line: string): boolean {
+  return /^(?:精力|情绪：|休息时没回的消息：|有点无聊|色色值|很想和|亲昵互动：)/.test(line)
+    || line.includes('刚婉拒过，先缓一缓')
+    || line.includes('report_private_moment')
+}
+
+/**
+ * Line-level delta for `此刻的状态：`: skips unchanged lines and minor numeric drifts (< 10 points within the
+ * same tier) while preserving the last-emitted numeric anchor in `state` so cumulative drift still surfaces.
+ */
+export function diffMoment(next: string, prev: string): { emitted: string; state: string } {
+  if (!next) return { emitted: '', state: prev }
+  if (!prev) return { emitted: next, state: next }
+  if (next === prev) return { emitted: '', state: prev }
+  const nextPrefix = `${MOMENT_HEADER}\n`
+  if (!next.startsWith(nextPrefix) || !prev.startsWith(nextPrefix)) {
+    return { emitted: next, state: next }
+  }
+  const prevSlots = new Map<string, MomentSlot>()
+  for (const line of prev.slice(nextPrefix.length).split('\n').filter(Boolean)) {
+    const parsed = parseMomentLine(line)
+    prevSlots.set(parsed.slot, parsed)
+  }
+  const changedLines: string[] = []
+  const stateLines: string[] = []
+  for (const line of next.slice(nextPrefix.length).split('\n').filter(Boolean)) {
+    const cur = parseMomentLine(line)
+    const old = prevSlots.get(cur.slot)
+    if (old) {
+      if (old.line === cur.line) {
+        stateLines.push(old.line)
+        continue
+      }
+      if (cur.value !== undefined && old.value !== undefined && cur.tier === old.tier
+        && Math.abs(cur.value - old.value) < MOMENT_DRIFT_THRESHOLD) {
+        stateLines.push(old.line)
+        continue
+      }
+    }
+    changedLines.push(cur.line)
+    stateLines.push(cur.line)
+  }
+  return {
+    emitted: changedLines.length ? `${nextPrefix}${changedLines.join('\n')}` : '',
+    state: stateLines.length ? `${nextPrefix}${stateLines.join('\n')}` : '',
+  }
+}
+
+/** Merge a subsequent moment block or delta onto a hydrated previous moment state. */
+export function mergeMomentState(prev: string, incoming: string): string {
+  if (!incoming) return prev
+  const prefix = `${MOMENT_HEADER}\n`
+  if (!prev || !prev.startsWith(prefix) || !incoming.startsWith(prefix)) return incoming
+  const slots = new Map<string, string>()
+  for (const line of prev.slice(prefix.length).split('\n').filter(Boolean)) {
+    slots.set(parseMomentLine(line).slot, line)
+  }
+  for (const line of incoming.slice(prefix.length).split('\n').filter(Boolean)) {
+    slots.set(parseMomentLine(line).slot, line)
+  }
+  return slots.size ? `${prefix}${[...slots.values()].join('\n')}` : ''
+}
+
+function standingKey(block: string): string {
+  const first = block.split('\n', 1)[0] ?? ''
+  if (/^平时和.+的相处习惯：/.test(first)) return 'conversation-habits'
+  if (first.startsWith('你眼中的自己：')) return 'self-traits:established'
+  if (first.startsWith('最近刚冒头的小倾向：')) return 'self-traits:candidate'
+  if (first.startsWith('小光提醒过你的：')) return 'trait-corrections'
+  if (first.startsWith('你想这样在场：')) return 'expression'
+  const colon = first.indexOf('：')
+  return colon > 0 && colon <= 24 ? first.slice(0, colon) : first
+}
+
+function parseStandingBlocks(text: string): Map<string, string> {
+  const blocks: string[] = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    if (line.startsWith('- ') && blocks.length) blocks[blocks.length - 1] += `\n${line}`
+    else blocks.push(line)
+  }
+  const map = new Map<string, string>()
+  for (const block of blocks) map.set(standingKey(block), block)
+  return map
+}
+
+/** Merge newly emitted standing blocks onto previously shown standing state so budget omissions never cause re-injection. */
+export function mergeStandingState(prev: string, incoming: string): string {
+  if (!incoming) return prev
+  if (!prev) return incoming
+  const merged = parseStandingBlocks(prev)
+  for (const [key, block] of parseStandingBlocks(incoming)) merged.set(key, block)
+  return [...merged.values()].join('\n')
+}
+
+function diffStanding(blocks: readonly StandingBlock[], prev: string) {
+  const prevMap = parseStandingBlocks(prev)
+  const merged = new Map(prevMap)
+  const changed: string[] = []
+  const emittedItems = new Set<ContextItem>()
+  for (const block of blocks) {
+    if (prevMap.get(block.key) === block.text) continue
+    changed.push(block.text)
+    merged.set(block.key, block.text)
+    emittedItems.add(block.item)
+  }
+  return {
+    emitted: changed.join('\n'),
+    state: [...merged.values()].join('\n'),
+    emittedItems,
+  }
+}
+
+/** Extract dedup hints from legacy `kin-context` text blocks written before structured metadata was recorded. */
+export function extractLegacyContextHints(blockText: string): {
+  here: boolean
+  mood: string
+  standing: string
+  hasElsewhere: boolean
+} {
+  let here = false
+  let hasElsewhere = false
+  let mood = ''
+  const momentLines: string[] = []
+  const standingBlocks: string[] = []
+  let mode: 'none' | 'moment' | 'bullets' = 'none'
+  const flushMoment = () => {
+    if (mode === 'moment' && momentLines.length > 1) mood = momentLines.join('\n')
+  }
+  for (const line of blockText.split('\n')) {
+    if (!line) {
+      flushMoment()
+      mode = 'none'
+      continue
+    }
+    if (mode === 'moment' && isMomentBodyLine(line)) {
+      momentLines.push(line)
+      continue
+    }
+    flushMoment()
+    if (line.startsWith('（当前对话：')) {
+      here = true
+      mode = 'none'
+    } else if (line === MOMENT_HEADER) {
+      momentLines.length = 0
+      momentLines.push(line)
+      mode = 'moment'
+    } else if (line.startsWith(MOMENT_HEADER) || line.startsWith('你此刻的感受：')) {
+      mood = line
+      mode = 'none'
+    } else if (line.startsWith('你眼中的自己：') || line.startsWith('最近刚冒头的小倾向：')) {
+      standingBlocks.push(line)
+      mode = 'bullets'
+    } else if (/^平时和.+的相处习惯：/.test(line) || line.startsWith('小光提醒过你的：') || line.startsWith('你想这样在场：')) {
+      standingBlocks.push(line)
+      mode = 'none'
+    } else if (line.startsWith('和这个人在其他对话里最近的记录')) {
+      hasElsewhere = true
+      mode = 'none'
+    } else if (mode === 'bullets' && line.startsWith('- ') && standingBlocks.length) {
+      standingBlocks[standingBlocks.length - 1] += `\n${line}`
+    } else {
+      mode = 'none'
+    }
+  }
+  flushMoment()
+  return { here, mood, standing: standingBlocks.join('\n'), hasElsewhere }
+}
+
+/** Her standing state besides her mood, one logical block each: the owner's habits with her, her traits, what the owner set right. 你 is Kin. */
+function standingBlocks(items: ContextItem[], affect: Affect | undefined): StandingBlock[] {
+  const push = (item: ContextItem, lines: string[]): StandingBlock[] =>
+    lines.filter(Boolean).map((text) => ({ key: standingKey(text), text, item }))
   return items.flatMap((item) => {
-    if (!item.text || item.id === 'affect' || !STANDING.has(item.id ?? '')) return []
+    if (!item.text || item.id === 'affect' || item.id === 'person-impressions' || !STANDING.has(item.id ?? '')) return []
     let value: any
-    try { value = JSON.parse(item.text) } catch { return [item.text] }
+    try { value = JSON.parse(item.text) } catch { return push(item, [item.text]) }
     const texts = (list: unknown) => strings(list).join('；')
     switch (item.id) {
       case 'conversation-habits': {
         const { reply_choice, exploration_paused, exploration_directions, exploration_frequency, exploration_min_interval_minutes, ...rest } = value ?? {}
+        const clean = (text: string) => text.trim().replace(/[。；;]+$/u, '')
         const habits = [
-          reply_choice === 'autonomous' ? '回不回、什么时候回，交给你自己定' : '',
-          exploration_paused ? '先别出门探索' : '',
-          exploration_directions?.length ? `出门时多看看：${texts(exploration_directions)}` : '',
-          exploration_frequency && exploration_frequency !== 'emotion-driven' ? `出门的节奏：${exploration_frequency}` : '',
+          reply_choice === 'autonomous' ? '闲聊时回不回、什么时候回，由你自己定' : '',
+          exploration_paused ? '这阵子先别出门探索' : '',
+          exploration_directions?.length ? `出门逛时可以多看看：${exploration_directions.map((entry: unknown) => clean(String(entry ?? ''))).filter(Boolean).join('、')}` : '',
+          exploration_frequency && exploration_frequency !== 'emotion-driven' ? `出门节奏：${clean(String(exploration_frequency))}` : '',
           exploration_min_interval_minutes ? `两次出门至少隔 ${exploration_min_interval_minutes} 分钟` : '',
-          ...Object.entries(rest).map(([key, entry]) => `${key}：${typeof entry === 'string' ? entry : JSON.stringify(entry)}`),
+          ...Object.entries(rest).map(([key, entry]) => `${key}：${typeof entry === 'string' ? clean(entry) : JSON.stringify(entry)}`),
         ].filter(Boolean)
-        return habits.length ? [`小光给你定下的习惯：${habits.join('；')}。`] : []
+        return push(item, habits.length ? [`平时和小光的相处习惯：${habits.join('；')}。`] : [])
       }
-      case 'self-traits':
-        return [value?.established?.length ? `你身上已经成形的特质：${texts(value.established)}。` : '', value?.candidate?.length ? `还在成形的：${texts(value.candidate)}。` : ''].filter(Boolean)
-      case 'trait-corrections':
-        return texts(value?.items) ? [`小光纠正过你的：${texts(value.items)}。`] : []
+      case 'self-traits': {
+        const bullets = (list: unknown) => strings(list).map((line) => `- ${line}`).join('\n')
+        return push(item, [
+          value?.established?.length ? `你眼中的自己：\n${bullets(value.established)}` : '',
+          value?.candidate?.length ? `最近刚冒头的小倾向：\n${bullets(value.candidate)}` : '',
+        ])
+      }
+      case 'trait-corrections': {
+        const list = Array.isArray(value?.items) ? value.items : []
+        const noted: string[] = []
+        for (const entry of list) {
+          const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
+          const quote = typeof entry?.quote === 'string' ? entry.quote.trim() : ''
+          const reason = typeof entry?.reason === 'string' ? entry.reason.trim() : ''
+          if (!text && !quote) continue
+          // Revoked old self-labels stay in Core's DB/appraisal so Kin does not re-learn them,
+          // without echoing a wall of revoked labels back into live chat context.
+          if (!quote && reason.includes('不太像现在的我')) continue
+          noted.push(quote || text)
+        }
+        return push(item, noted.length ? [`小光提醒过你的：${noted.join('；')}。`] : [])
+      }
       case 'expression':
-        return !affect?.expression?.length && texts(value) ? [`你想这样在场：${texts(value)}。`] : []
+        return push(item, !affect?.expression?.length && texts(value) ? [`你想这样在场：${texts(value)}。`] : [])
       default:
-        return wordsIn(value) ? [wordsIn(value)] : []
+        return push(item, wordsIn(value) ? [wordsIn(value)] : [])
     }
   })
 }
@@ -172,9 +430,14 @@ function wordsOf(item: ContextItem): string {
     const digest = JSON.parse(item.text) as Record<string, { text?: string }[] | undefined>
     const kind = (item.facts as { kind?: string } | undefined)?.kind
     if (kind === 'concerns' || kind === 'desires') {
-      const rec = digest as unknown as { topic?: string; content?: string }
+      const rec = digest as unknown as { topic?: string; content?: string; created_at?: string; created_local_time?: string }
       const formatted = [rec.topic, rec.content].filter(Boolean).join('：')
-      if (formatted) return formatted
+      if (formatted) {
+        const created = typeof rec.created_local_time === 'string' && rec.created_local_time
+          ? rec.created_local_time.slice(0, 10)
+          : typeof rec.created_at === 'string' && rec.created_at ? stamp(rec.created_at).slice(0, 10) : ''
+        return created ? `（${created} 记下）${formatted}` : formatted
+      }
     }
     const parts = DIGEST.flatMap(([part, mark]) => (Array.isArray(digest[part]) ? digest[part]! : []).flatMap((entry) => (entry.text ? [mark + entry.text] : [])))
     // Not a digest at all: its own words, rather than nothing. (A digest with nothing in it yet says nothing.)
@@ -185,33 +448,118 @@ function wordsOf(item: ContextItem): string {
 }
 
 /** What a memory is when it is not something that happened or was said, as she is told it. */
-const KNOWING: Record<string, string> = { imagined: '（梦里的，不是真发生过的事）', internal_thought: '（你自己心里想的）' }
+const KNOWING: Record<string, string> = { imagined: '（做过的梦）', internal_thought: '（自己当时的想法）' }
+
+/** Extract and deduplicate per-person standing impressions separately from traits/mood, keeping emitted erasure refs. */
+function extractPersonImpressions(
+  items: ContextItem[],
+  name: Names,
+  shownImpressions?: ReadonlyMap<string, string>,
+  impressionKey?: (rendered: string) => string,
+) {
+  const personImpressions = new Map<string, string>()
+  const emittedImpressions = new Map<string, string>()
+  const emittedBlocks: string[] = []
+  const emittedRestsByItem = new Map<ContextItem, string[]>()
+  const seenEmitted = new Set<string>()
+  for (const item of items) {
+    if (item.id !== 'person-impressions' || !item.text) continue
+    let payload: PersonImpressionsPayload | undefined
+    try { payload = JSON.parse(item.text) as PersonImpressionsPayload } catch { continue }
+    const people = Array.isArray(payload?.people) ? payload.people : []
+    const hasPerPersonRefs = people.some((entry) => Array.isArray(entry?.source_ids) || Array.isArray(entry?.record_ids))
+    const itemEmitted: PersonImpressionEntry[] = []
+    for (const entry of people) {
+      const personId = typeof entry?.person_id === 'string' ? entry.person_id.trim() : ''
+      const rendered = typeof entry?.rendered === 'string' ? entry.rendered.trim() : ''
+      if (!personId || !rendered) continue
+      personImpressions.set(personId, rendered)
+      const prev = shownImpressions?.get(personId)
+      const key = impressionKey ? impressionKey(rendered) : rendered
+      if (prev !== undefined && (prev === rendered || prev === key)) continue
+      if (seenEmitted.has(personId)) continue
+      seenEmitted.add(personId)
+      itemEmitted.push(entry)
+      emittedImpressions.set(personId, rendered)
+      emittedBlocks.push(`【${name(personId)}】\n${rendered}`)
+    }
+    if (itemEmitted.length) {
+      const refs = hasPerPersonRefs
+        ? itemEmitted.flatMap((entry) => [
+            ...(Array.isArray(entry.source_ids) ? entry.source_ids : []),
+            ...(Array.isArray(entry.record_ids) ? entry.record_ids : []),
+          ])
+        : [...(item.source_ids ?? []), ...(item.record_ids ?? [])]
+      emittedRestsByItem.set(item, refs.filter((id): id is string => typeof id === 'string' && Boolean(id)))
+    } else {
+      emittedRestsByItem.set(item, [])
+    }
+  }
+  const impressionText = emittedBlocks.length
+    ? '你心里对大家的大致印象（具体细节记不清就用 kin_recall 查）：\n' + emittedBlocks.join('\n')
+    : ''
+  return { impressionText, personImpressions, emittedImpressions, emittedRestsByItem }
+}
 
 /**
  * The block KIN reads before replying. `feeling` is her standing state, her mood first and then what else
  * stands (the owner's habits with her, her traits, what the owner set right); a caller that already showed her
  * that same state this conversation passes it as `shown` and it is left out, so a quiet chat does not repeat it
- * every turn. Memories Core already gave this session do not come back. A dream is marked as one, and when
- * Core could not fit everything related she is told this is not all of it.
+ * every turn. Person impressions are deduplicated per person via `shownImpressions`, independently of mood and
+ * traits so an unrelated trait change never re-injects unchanged impressions. Memories Core already gave this
+ * session do not come back. A dream is marked as one, and when Core could not fit everything related she is told
+ * this is not all of it.
  * With `ids`, each memory carries Core's id for it, for her tools that read further or set it right.
  * `rests`: the memories and sources the block's words rest on, for taking it down when one of them is deleted.
  */
 export function renderContext(answer: Answer, dimensions: Record<string, Dimension>, name: Names,
-  { now = Date.now(), shown, shownStanding, ids }: { now?: number; shown?: string; shownStanding?: string; ids?: boolean } = {}) {
+  { now = Date.now(), shown, shownStanding, shownImpressions, impressionKey, ids, excludeSources }: {
+    now?: number
+    shown?: string
+    shownStanding?: string
+    shownImpressions?: ReadonlyMap<string, string>
+    impressionKey?: (rendered: string) => string
+    ids?: boolean
+    excludeSources?: ReadonlySet<string>
+  } = {}) {
   const items = itemsOf(answer)
   const affect = items.find((item) => item.id === 'affect')
   const mood = affect?.text ? JSON.parse(affect.text) as Affect : undefined
   const moodLine = answer.moment?.replaceAll('用户甲', name('person:person_a')).replaceAll('小光', name('person:person_a'))
     || (mood ? renderAffect(mood, dimensions) : '')
-  const standingText = standing(items, mood).filter(Boolean).join('\n')
+  const currentStanding = standingBlocks(items, mood)
+  const standingText = currentStanding.map((entry) => entry.text).join('\n')
   const feeling = [moodLine, standingText].filter(Boolean).join('\n')
-  const sections: string[] = shownStanding === undefined
-    ? (feeling && feeling !== shown ? [feeling] : [])
-    : [
-        ...(moodLine && moodLine !== shown ? [moodLine] : []),
-        ...(standingText && standingText !== shownStanding ? [standingText] : []),
-      ]
-  const memories = memoriesOf(answer, name)
+  const { impressionText, personImpressions, emittedImpressions, emittedRestsByItem } = extractPersonImpressions(
+    items, name, shownImpressions, impressionKey,
+  )
+  let moodEmitted = moodLine
+  let moodState = moodLine
+  let standingEmitted = standingText
+  let standingState = standingText
+  let emittedStandingItems = new Set<ContextItem>(currentStanding.map((entry) => entry.item))
+  const sections: string[] = []
+  if (shownStanding === undefined) {
+    if (feeling && feeling !== shown) {
+      sections.push(feeling)
+    } else {
+      moodEmitted = ''
+      standingEmitted = ''
+      emittedStandingItems = new Set()
+    }
+  } else {
+    const moodDelta = diffMoment(moodLine, shown ?? '')
+    moodEmitted = moodDelta.emitted
+    moodState = moodDelta.state
+    const standingDelta = diffStanding(currentStanding, shownStanding)
+    standingEmitted = standingDelta.emitted
+    standingState = standingDelta.state
+    emittedStandingItems = standingDelta.emittedItems
+    if (moodEmitted) sections.push(moodEmitted)
+    if (standingEmitted) sections.push(standingEmitted)
+  }
+  if (impressionText) sections.push(impressionText)
+  const memories = memoriesOf(answer, name, excludeSources)
   if (memories.length) {
     sections.push('想起来的事：\n' + memories.map((memory) => {
       const from = [when(memory.at, now), memory.who].filter(Boolean).join('，')
@@ -219,14 +567,22 @@ export function renderContext(answer: Answer, dimensions: Record<string, Dimensi
     }).join('\n'))
   }
   if (answer.omitted_ids?.length) {
-    sections.push(`（相关的${sections.length ? '还' : ''}有 ${answer.omitted_ids.length} 条没读到，${sections.length ? '这里不是全部' : '这次一条也没放进来'}；需要时用 kin_recall 说得更具体些再找。）`)
+    sections.push(`（${sections.length ? '还有' : '有'} ${answer.omitted_ids.length} 条相关记忆未展开，需要细节可用 kin_recall）`)
   }
-  const text = sections.length ? '（下面这些是你眼下的状态和想起来的事，自己心里有数就好，不必照着念出来。）\n' + sections.join('\n') : ''
-  const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => [
-    item.id ?? '', ...(item.source_ids ?? []), ...(item.record_ids ?? []),
-    ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
-  ]).filter(Boolean))]
-  return { text, feeling, moodLine, standingText, rests }
+  const text = sections.join('\n')
+  const rests = [...new Set(items.filter((item) => item.id !== 'affect').flatMap((item) => {
+    if (item.id === 'person-impressions') return emittedRestsByItem.get(item) ?? []
+    if (STANDING.has(item.id ?? '') && !emittedStandingItems.has(item)) return []
+    return [
+      STANDING.has(item.id ?? '') ? '' : (item.id ?? ''),
+      ...(item.source_ids ?? []), ...(item.record_ids ?? []),
+      ...[item.facts, ...(item.evidence ?? [])].flatMap((facts) => (facts?.sources ?? []).flatMap((source) => source.source_id ?? [])),
+    ]
+  }).filter((id) => Boolean(id) && !STANDING.has(id)))]
+  return {
+    text, feeling, moodLine, moodState, moodEmitted, standingText, standingState, standingEmitted,
+    impressionText, personImpressions, emittedImpressions, rests,
+  }
 }
 
 /**
@@ -255,7 +611,15 @@ function renderAffect(affect: Affect, dimensions: Record<string, Dimension>): st
 }
 
 function concernText(concern: unknown): string {
-  if (concern && typeof concern === 'object' && 'content' in concern) return String(concern.content ?? '')
+  if (concern && typeof concern === 'object' && 'content' in concern) {
+    const entry = concern as { content?: unknown; created_local_time?: unknown; created_at?: unknown }
+    const text = String(entry.content ?? '')
+    if (!text) return ''
+    const created = typeof entry.created_local_time === 'string' && entry.created_local_time
+      ? entry.created_local_time.slice(0, 10)
+      : typeof entry.created_at === 'string' && entry.created_at ? stamp(entry.created_at).slice(0, 10) : ''
+    return created ? `（${created} 记下）${text}` : text
+  }
   return textOf(concern)
 }
 

@@ -263,7 +263,7 @@ RESTING = {
 }
 # Everything a proposal may withdraw or restate when time, the owner or the dialogue moved.
 ANY_SECTION = ("values", "motivations", "wishes", "wish_updates", "understanding", "concerns", "rhythm", "sharing",
-               "habits", "session_advice", "plan_changes", "action_decisions", "procedure_candidates", "memory",
+               "habits", "session_advice", "plan_changes", "action_decisions", "procedure_candidates", "calendar_changes", "memory",
                # Empty in every request that does not offer them, so this is exactly what it was.
                "trait_observations", "trait_decisions", "self_hypothesis", "prediction_outcomes",
                "expression_intent", "next_move")
@@ -708,11 +708,20 @@ def _decide(jobs, provider, stored, old, new, flags, *, stale):
     written = _by_plan_id(jobs, manifests.write_set(stored.proposal), old)
     changes, reasons = [], []
     known = {(name, key) for name, objects in old.get("classes", {}).items() for key in objects}
+    from .appraisal import Appraisal
+    blank = Appraisal(reason="-").model_dump()
     for change in manifests.compare(old, new):
         touched = change["version"] and (change["class"], change["object"]) in written
-        if touched or (change["relevant"] and manifests.relevant(judgment, change["class"])):
+        if touched:
             changes.append(change)
-            reasons.append("write-set-touched" if touched else "read-set-changed")
+            reasons.append("write-set-touched")
+        elif change["relevant"] and manifests.relevant(judgment, change["class"]):
+            if (change["class"] in {"desires", "concerns"}
+                    and not _fragments(stored.proposal, change["class"], change["object"])
+                    and not _present(stored.proposal, RESTING[change["class"]], blank)):
+                continue
+            changes.append(change)
+            reasons.append("read-set-changed")
     # A source that moved counts when the proposal cites it, or when this judgment rests on what it was shown.
     stale = [ref for ref in stale if manifests.relevant(judgment, "sources")
              or _fragments(stored.proposal, "sources", ref["record_id"], {ref["source_id"]})]

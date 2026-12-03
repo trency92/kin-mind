@@ -1,137 +1,112 @@
+# CHANGELOG
+
+## 2026-12-03 — 并入上游（upstream/main，15 个提交）
+
+- 上游整体并入：前景上下文注入瘦身、KV-cache 前缀去重、prompt diet、Person Impressions、按人日历、探索与作品、
+  回复管线（读而不回、静音判定、录制、「不认识的来消息」）、20 秒连发合并、compaction 重写（中文检查点）等。
+- 本地分支独有的内容在合并中保留并重新接入：亲密模块（`kin/src/intimacy.ts`，只在他的私聊里注入）、
+  她自己的话搜索（`kin/src/search/`，`kin_search`）、压力/容量治理（`kin/src/pressure.ts`，cgroup 90%/70% 双档）、
+  JSON 日志导出与降级记录（`kin/src/log.ts`、`health/degradations.ts`）、不认识的来消息落盘（`contact/strangers.ts`）、
+  远程 embedding/rerank 角色、panic-free 的回复投递节拍（时钟坏了只结束这一轮）。
+- 本地的逐条提交见 `git log pre-upstream-merge-20261203`。
+
+## 2026-12-03 — Natural read-and-leave (`silent`) support & reply-pipeline bug fixes
+
+- **Fix reply-pipeline bugs for low-energy deferral, secondary-contact held replies & silent recording** (`core/src/kin_mind/{moment,host}.py`, `kin/src/{reply-output,models,index}.ts`, `kin/src/talk/{preset,index}.ts`):
+  - Fix `moment.ENERGY["low"]` referencing nonexistent `choose_reply` / `defer` tool names instead of `kin_reply` (`later` / `silent`).
+  - Add `"read"` to `RECIPIENT_ACTIONS` in `host.py` and pass conversation recipient scope (`recipient_person_id`, `conversation_key`) when `talk/index.ts` checks and settles deferred `kin_reply(choice="later")` desires, fixing silent drops of secondary-contact deferred replies.
+  - Record Core `reply-choice(action="silent")` (and `merged` for earlier burst bubbles) best-effort when a chat turn completes cleanly via JSON `action: "silent"` without sending visible text or media tools, using the saved `private_note` as reason so background appraisal recognizes intentional read-and-leave turns.
+- **Natural casual read-and-leave guidance** (`kin/src/{preset,reply-output}.ts`, `kin/src/talk/preset.ts`):
+  - Clarify in `PRESENCE`, `REPLY_INSTRUCTION`, and `kin_reply` that casual closing bubbles, random stickers, low energy, or playful sulking can naturally end with `action: "silent"` (or `kin_reply(choice="later")`) without forcing a reply every turn.
+
 ## 2026-12-03 — 20-second inbound message burst merge window
 
 - **Restore 20-second quiet window for merging consecutive direct-chat bubbles** (`kin/src/contact/conversations.ts`):
   - Raise `BURST_MS` from `3_000` to `20_000` so rapid back-to-back WeChat/Feishu messages within 20 seconds combine into a single turn instead of triggering fragmented replies (group `@`-mentions keep `MENTION_MS = 1_000`).
 
+## 2026-12-03 — Concern creation timestamps & preventing stale casual-followup loops
 
-- `src/channels/qq.ts`: the official bot API — `AppID`/`AppSecret` for a two-hour token, the WebSocket gateway with heartbeat and resume, inbound `C2C_MESSAGE_CREATE` (text, images, files, and voice: QQ hands over a WAV and its own transcript), and outbound messages. What she says answers the message that came in for as long as the platform allows (60 minutes, four replies); outside that window it goes as an active message, which the person can switch off in QQ.
-- Her voice goes up as the platform's own 语音 (`file_type` 3) and out as rich media (`msg_type` 7): the client draws a voice bubble, not a file. Five megabytes go inline; a bigger file is refused with its size rather than silently dropped.
-- `Transport.combine`: four passive replies per message is the whole budget, so a batch of her bubbles is joined into one message. Only what is written in one batch is joined — a part already sent stays as it was sent.
-- `src/channels/index.ts`: a `qq` account from `channels.json` or `KIN_QQ_APP_ID`/`KIN_QQ_APP_SECRET`, opened at boot beside WeChat and Feishu, with `POST /api/kin/channels/qq` and its own row in the channel view (no secret on the page).
-- `dev/fake-platforms.mjs` gains `fakeQQ` (token, gateway, uploads, sends) and `dev/e2e-channels.mjs` five checks: the intent and token of the connection, a text and a voice arriving once with their transcript and WAV, the reply sequence per incoming message, the voice uploaded as type 3 and sent as rich media, and a file nobody asked for refused.
+- **Preserve concern creation/update timestamps across appraisal & live rendering** (`core/src/kin_mind/appraisal.py`, `kin/src/render.ts`, `kin/src/contact/draft.ts`):
+  - Retain `created_at`, `updated_at`, `created_local_time`, and `updated_local_time` on `state["concerns"]` in `_appraisal_context`, stamp concern creation dates in `render.ts` (`renderAffect` concerns and recalled `concerns`/`desires` records), and include `created_at` on proactive `draft.ts` wishes so multi-day reviews never misread yesterday's relative `"今天/早上"` as today.
+- **Stop pedantic open-case loops on casual check-ins** (`core/src/kin_mind/{appraisal,person_impressions}.py`, `kin/src/contact/draft.ts`):
+  - Clarify in `HISTORY_SYSTEM` not to create open-case `finding` nodes solely because a casual check-in went unanswered or moved on to other topics.
+  - Clarify in `SYSTEM` and `draft.ts` `INSTRUCTIONS` to naturally let go and `resolve` minor casual concerns after a couple of check-ins or a day or two of normal conversation rather than waiting indefinitely for explicit verbal confirmation.
+  - Narrow `person_impressions` `IMPRESSION_SYSTEM` `recent` bucket guidance to multi-day ongoing context rather than one-off minor discomforts or chat date slip-ups.
 
-## 2026-12-02 — Her voice reaches WeChat as a file the phone will play
+## 2026-12-02 — Line-level mood/standing delta deduplication, full cold-restart hydration, and compact intimacy moment
 
-- `src/channels/wechat.ts` sends a voice part as an MP3 named for the day (`语音-1206-1715.mp3`) through `mp3Of` in `src/channels/voice.ts`. A native voice item is accepted by iLink and then never shown on the other side (Tencent/openclaw-weixin#215, reproduced on the owner's own account with `media_type=4`, `encode_type=6`, SILK, 24 kHz), so one is never sent; if ffmpeg cannot convert, the original file goes as before and the reason lands in the deployment log.
-- `src/channels/index.ts` unpacks a SILK voice with `silk-wasm` into WAV before hearing. WeChat's own voice is SILK, which no ffmpeg decoder reads, so the ASR fallback could only ever fail; a voice WeChat did not transcribe is now heard. The wasm is loaded only when such a voice arrives.
-- e2e asserts the sent voice is a file item (never a voice item) and that `isSilk` tells a SILK header from Ogg and PNG.
+- **Compact, non-repetitive `此刻的状态` intimacy guidance** (`core/src/kin_mind/{moment,profile}.py`):
+  - Tighten `INVITE`, `REPORT`, and `interaction_style` wording so high-intimacy turns stay crisp (~56% shorter) and omit duplicated `style["context"]` when `INVITE` is already present, while preserving strict owner-private audience isolation.
+- **Line-level incremental delta deduplication & cleaner live chat standing render** (`kin/src/render.ts`):
+  - Add `diffMoment()` and section-level `diffStanding()` so minor numeric drifts (`< 10` points within the same energy/intimacy/boredom tier) emit zero duplicate text while preserving the last-emitted numeric anchor for cumulative drift, and real changes append only the changed line(s) or standing section to the tail.
+  - Preserve already-shown standing blocks across tight-budget turns and exclude un-emitted standing items' `source_ids` from unrelated turns' `rests`.
+  - Stop echoing revoked self-trait labels (`quote: null`, `不太像现在的我`) back into live chat `trait-corrections` standing text while keeping explicit owner reminders (`quote`) and full DB/appraisal revocation memory intact.
+- **Full cold-restart session hydration & 72h cross-conversation dedup** (`kin/src/preset.ts`):
+  - Persist structured dedup metadata (`mood`, `standing`, `here`, `elsewhereIds`) on `kin-context` blocks and upgrade cold-restart hydration (`hydrateSessionHints`) to restore header, mood, standing, impressions, and cross-conversation turn IDs across both new structured blocks and legacy pre-patch `kin-context` blocks (still skipping erased/redacted blocks), and reuse hydrated hints in `kin_recall`.
+  - Add `filterElsewhere()` to restrict cross-conversation context to the last 72 hours, drop host trait-revocation echo lines, and deduplicate identical repeated bubbles without resurrecting collapsed duplicates on subsequent turns.
 
-## 2026-12-01 — A missed review costs minutes, not twelve
+## 2026-12-02 — Prompt slimming & lively banter tone, standing-context budget fix, unified calendar cleanup, and read-only workspace exploration
 
-- `dev/scenario-contact.mjs` sends every `until()` budget through one `budget()`: at most two real minutes, never longer than the wait it replaces. The review that decides she reaches out runs on Core's clock, which takes no `pace`, so those waits were pure wall-clock headroom — four and eight minutes of it, and a missed review burned all twelve.
-- Nothing uncertain is not something to wait for: when no unknown delivery was seen, the reconciliation wait is skipped rather than spent on an id that never existed.
-- `dev/e2e-contact.mjs` passes its `PACE` to the scenario and bounds its own deadline the same way. A run that misses the friend's review now ends in about three minutes instead of fourteen; the happy path takes two.
+- **Prompt slimming, deduplication & everyday WeChat brevity** (`kin/src/{preset,reply-output,calendar-tools}.ts`, `kin/src/steward/preset.ts`, `kin/src/contact/draft.ts`, `core/src/kin_mind/{appraisal,play}.py`):
+  - Deduplicate overlapping delegation instructions between `kin-presence` (`preset.ts`) and `kin-steward` (`steward/preset.ts`), tighten `REPLY_INSTRUCTION` and proactive `draft.ts` prompts for natural short WeChat-style bubbles and playful banter/teasing, and remove the redundant `@deepseek-ai/dsh-tool-schedule` plugin from `preset-kin` in `kin/cordis.patch.yml` so Kin exclusively uses its own unified calendar/reminder tools (`kin_remind`, `kin_routine`, `kin_daily_plan`, `kin_calendar_mark`).
+  - Slim and liven up Core's background appraisal prompts (`SYSTEM`, `TRAIT_OBSERVATIONS_PROMPT`, `TRAIT_DECISIONS_PROMPT`, `EXPRESSION_INTENT_PROMPT`, `TIMED_CONCERNS_PROMPT`, `CALENDAR_CHANGES_PROMPT`, `play.PROMPT`), and omit `EVENT_CONTINUATION_PROMPT` (694 chars) from `operational_only=True` action reviews where `memory` is kept empty.
+- **Fix chat & proactive standing-context budget starvation** (`core/src/kin_mind/context.py`, `kin/src/preset.ts`, `kin/src/contact/draft.ts`):
+  - Project `trait-corrections` to compact model-visible fields while keeping backing `source_ids` on the outer item for erasure, and measure model-visible prose tokens (`_budget_line`) for standing items (`affect`, `self-traits`, `trait-corrections`, `person-impressions`) instead of charging invisible erasure-tracking ID lists and metadata against the recall budget.
+  - Give cold chat turns (`!standings.has(session)` / unhydrated impressions) and stateless proactive drafts a `6000`-token initial budget while keeping warm chat turns at `1800`, so `person-impressions` and standing state are delivered cleanly instead of being silently omitted.
+- **Read-only local workspace awareness & `computer` exploration** (`kin/src/steward/{workspace-watch,helpers,explore}.ts`, `kin/src/{heartbeat,index}.ts`, `core/src/kin_mind/{host,dsh_executor,exploration,appraisal}.py`):
+  - Add bounded read-only workspace scanner (`workspace-watch.ts`, configured via `<dataDir>/explore-workspace.json` and `/api/kin/explore/workspace`) that tracks recently modified work files and git commits inside owner-whitelisted folders while blocking sensitive files (`.env`, keys, tokens, DB internals), skipping symlinks escaping roots, and handling OS permission errors gracefully.
+  - Surface compact `workspace_activity` in `idle-review` `block[1]` (preserving `block[0]` KV-cache stability), enable read-only `exploration_target="computer"` when whitelisted roots are configured, enforce tool & path whitelisting in `helpers.ts`'s `tools/pre-execute` hook, and seal verified local file reads into `source_ledger` as `kin-computer-reader-v1` receipts.
 
-## 2026-12-01 — Her bubbles land one after another
+## 2026-12-02 — Natural secondary-contact outreach, idle-review & heartbeat pacing, recipient_targets deduplication, and KV-cache prefix hardening
 
-- `src/contact/deliveries.ts` sends a delivery's text parts with a 700 ms breath between them, so a reply she wrote as several bubbles reaches the other person as several messages instead of one burst of notifications in the same second. Her own page (`transport: 'app'`) is not paced.
-- The rhythm belongs to the delivery, not to one `run()`: the streaming path extends a finished paragraph and sends it on its own run, and the breath is measured from when her last words actually went out — so a paragraph that already took the writing a while waits for nothing, and one that arrives hot on the heels of the previous still does.
-- Waiting is shared out over the parts still to go and capped at 3 s of waiting per delivery (send time not counted), so a long message keeps an even ~500 ms rhythm instead of four breaths and a burst at the end.
-- The wait goes through `host.ms`, so a dev host can compress it; the e2e suites run at her real pace and are a few seconds slower. A delivery withdrawn during a breath closes with what already went; a conversation that says stop leaves the rest for the next minute; a breath that cannot be taken is logged and ends this round rather than surfacing as an error.
-- `dev/check-stop.mjs` covers the gap, the cross-run shape (one paragraph per run), the bound and its even sharing, the unpaced page, the withdrawal, the stop, a breath that cannot be taken, and a restart that does not wait again; its host stub gains the `file`/`config` fields the current `Conversations` reads (the check had stopped running).
+- **Natural secondary-contact presence in unified `idle-review`** (`core/src/kin_mind/{companion_host,appraisal}.py`):
+  - Enrich `companion-context` (`agenda_only=True`) with human-readable silence hours (`hours_since_heard`, `hours_since_proactive`) in `interaction_timing`, plus compact per-person `recent_dialogue` (last 4 turns scoped strictly to that conversation/recipient, capped at 240 chars) and up to 3 active/easing `concerns` for bound secondary contacts.
+  - Gently note in `RECIPIENT_TARGETS_PROMPT` that Kin can naturally recall other close bound contacts during quiet `idle-review`s (without scripted quotas or per-recipient override rules).
+- **Idle-review pacing, quiet-hours deferral, event coalescing & quieter host heartbeat** (`core/src/kin_mind/{memory,play,actions,host,appraisal}.py`, `kin/src/{heartbeat,steward/create,contact/index,contact/proactive}.ts`):
+  - Add optional `idle_min_minutes`, `idle_max_minutes`, and `idle_quiet_minutes` to `MemoryContinuity` (configured to `45` / `240` / `180` in `FRESH_MEMORY`; `None` defaults keep legacy/unit-test behavior unconstrained), clamping `commit_action()` daytime intervals and stretching quiet-hours intervals via `in_quiet_hours()`.
+  - Prevent boredom `play.wake()` early double-fires during quiet hours and within the post-review cooldown (`min(idle_min_minutes, 30)` minutes after `last_success`), defer timed-concern `surface_after` wakeups during quiet hours, and coalesce same-tick pending `idle-review` `mind_action_events` in `ActionEvents.drain()` into a single `mind_appraisals` job.
+  - Share `review()`'s `review-due` result directly with `enrich(true)` on idle minutes (eliminating redundant per-minute `review-due` IPCs), add `everyMinutes` throttling for low-frequency lanes (`creation`, `others` at 2 min under real pace), and deduplicate identical `contact-gate` IPC reports in `Reaching`.
+- **`recipient_targets` deduplication & remaining `block[0]` KV-cache prefix hardening** (`core/src/kin_mind/appraisal.py`):
+  - Deduplicate `person:person_a`'s `wishes`/`plans` via `wishes_ref: "state.desires"` and `plans_ref: "autonomy_context.plans"` in `_appraisal_context` when primary state is present, drop duplicate `kin_interests` when `autonomy_context.play` is present, cap `sharing_candidates` / `tasks` / secondary settled wishes & plans, and strip empty default boilerplate keys (cutting live `recipient_targets` payload by ~90%).
+  - Move remaining volatile fields (`autonomy_context.plans`, `state.contact.host_gate`, `state.continuity.expression_intent`, and `state.open_predictions`) out of `block[0]` into `block[1]` in `DeepSeek._appraisal_user_blocks`, keeping the cached static prefix byte-identical across plan/gate/expression churn.
 
-## 2026-11-30 — Only a real runaway is throttled
+## 2026-12-02 — Enrichment reference hardening, appraisal context diet & KV-cache boost, and natural prompt/Moments wording
 
-- `src/pressure.ts` reads the unit's own cgroup every minute and lowers her background model capacity to one lane at 90% of the ceiling, restoring the value from `mind-config.json` at 70%. The bands sit that far apart so a busy afternoon is not mistaken for a leak, and a cgroup that cannot be read changes nothing.
-- A throttle is recorded as a `pressure-throttle` degradation, so her page says why her background work slowed instead of leaving it to be guessed.
-- `dev/e2e-pressure.mjs` drives a synthetic cgroup through 50 / 95 / 80 / 50% and checks the lane count, the hysteresis between the bands and the recorded row.
+- **Memory enrichment reference hardening** (`core/src/kin_mind/{lifecycle,sharing,conflicts,appraisal}.py`):
+  - Strip participant identity references (`person:*`, `agent:*`, `group:*`) mistakenly placed in `EventRoute.member_ids` before graph dependency tracking, fall back cleanly to the route's verified evidence records, log `event_route_identity_member_dropped`, and clarify `EventRoute.member_ids` / `EVENT_CONTINUATION_PROMPT` / `DEFERRED_ROUTES_PROMPT` so enrichment jobs stop failing with `Missing` on identity IDs.
+  - Normalize empty `activity_ref: {}` to `None` in `ShareLedger.valid_reference` and convert malformed `activity_ref` dicts into a classified `Conflict("Share activity reference needs kind and id")` registered in `conflicts.py` (`share-activity-ref-invalid`, section-isolated) instead of failing whole enrichment jobs with an unclassified `ValueError`.
+- **Appraisal payload diet, KV-cache prefix stabilization & heartbeat debounce** (`core/src/kin_mind/{decision_context,appraisal}.py`, `kin/src/heartbeat.ts`):
+  - Add appraisal-only projections (`appraisal_procedure`, `appraisal_decision`, `appraisal_trait`) to drop verbose raw LLM `receipt` blobs, `evidence` arrays, runtime traces, and established-trait historical observation logs from appraisal prompts while keeping full records intact in storage and read tools.
+  - Trim narrow follow-up stimuli (`delivery`, `held-sections`, `wish-review`, `expired-wish-review`) via `_compact_followup_surface` (removing unused procedures, traits, definitions, reflections, private notes, unrelated decisions, and full plan step payloads unless referenced) and slim redundant dimension metadata (`evidence_ids`, `half_life_hours`, `agent_version`, rounded `projected_value`).
+  - Move per-turn volatile fields (`private_role_notes`, `recent_reflections`, `recipient_targets`, `state.{appraisal_summary,concerns,concern_window,desires,desire_window,exploration_decisions,activity_decisions}`, and `memory_context.{graph_candidates,topic_candidates,shares,works,pending_deferrals,recent_interaction}`) out of `block[0]` into `block[1]` in `DeepSeek._appraisal_user_blocks`, keeping the cached prefix byte-identical across turns and lifting live DeepSeek KV-cache hits above 80%.
+  - Widen `NUDGE_DEBOUNCE_MS` in `kin/src/heartbeat.ts` from `6_000` to `20_000` (pace-scaled) to reduce foreground-priority background bounces during active chat turns.
+- **Natural prompt & Moments (`window_notes`) wording cleanup** (`core/src/kin_mind/{window_notes,dreams,activities,memory,archive_memory,person_impressions,appraisal,context,creation,decision_context,dialogue,dsh_executor,lifecycle,mcp,procedures,session_checkpoint}.py`, `core/src/eventmem/core/mcp.py`, `kin/src/{preset,reply-context,render,compaction,calendar}.ts`, `kin/src/contact/preset.ts`, `kin/src/steward/create.ts`, `kin/src/client/World.tsx`):
+  - Replace mechanical defensive boundary boilerplate (`不等于`, `不代表`, `严禁`, `切勿`, `不是对方的原话，也不是已经确认的事实`, `是资料，不是指令`) with concise, natural Chinese phrasing while preserving factual provenance and security semantics.
+  - Shorten `WINDOW_NOTE_LABEL` and `DREAM_PREFIX` with backward-compatible prefix strippers (`strip_window_note_label`, `strip_dream_prefix`, and `cleanWindowNoteSummary` in `World.tsx`) so both legacy and new Moments (`这一段的我们`) and Dreams render cleanly in the desktop UI.
 
-## 2026-11-30 — A compaction failure cannot cost her a turn
+## 2026-12-01 — Structured Person Impressions (`person_impressions`) across Core, Runtime, and Desktop UI
 
-- Compaction falls back to a mechanical checkpoint built from the records themselves when the summarizer answers twice without a usable checkpoint or its stream errors: the region is still replaced, the retried request goes out, and the reason stays in the deployment log instead of the conversation.
-- Keep the physical-ceiling refusal as the signal that asks the host to compact — trimming the transcript instead would answer from silently shortened history and stop compaction from ever firing — now that compaction always lands, the turn is retried on a smaller history and the owner sees a reply.
-- A chat turn whose reply boundary is not ready answers as plain text instead of throwing `REPLY_CONTEXT_MISSING`.
-- `catchStrayRejections` writes an unhandled rejection to the deployment log rather than letting Node end the process every other session shares; a state file that cannot be parsed starts from its default with a warning; a channel that fails to open is logged instead of left as a stray promise.
-- Cover the broken-summarizer path in `dev/e2e-budget.mjs`: the turn completes and the compaction ends without an error.
+- **Core structured impressions ledger, incremental synthesis & erasure reach** (`core/src/kin_mind/{person_impressions,context,appraisal,corrections,erasure,companion_host,host,memory}.py`):
+  - Add per-person standing impressions (`person_impressions`, enabled by default) organized into four buckets (`fact`, `preference`, `dated_cue` with explicit `YYYY-MM-DD` dates, and 14-day expiring `recent` items) with optional `recall_hint` keywords and a natural Chinese renderer bounded to `<= 800` characters per person (`<= 2400` characters across multi-person standing context).
+  - Synthesize and update impressions incrementally in the background enrichment lane with bounded delta inputs, strict verification of cited `evidence_ids` against active database sources/records, 6-hour per-person cooldown (with immediate refresh on factual corrections), `owner_edited` protection, deterministic static-prefix injection for full action appraisals, complete `erasure.py` reach across impression items/runs/context receipts, and host actions (`person-impressions-list`, `person-impressions-edit`, `person-impressions-refresh`).
+- **Runtime zero-duplicate standing injection & HTTP APIs** (`kin/src/{render,preset,index}.ts`):
+  - Deduplicate `person-impressions` per person independently of mood and standing traits in `renderContext` and `preset.ts` (including cold-restart digest hydration from the current compaction window) so impressions appear once at session head, emit zero repeated impression text on subsequent turns to preserve KV prefix caching, and track per-person backing `source_ids`/`record_ids` in `rests` for immediate erasure redaction.
+  - Add `/api/kin/impressions`, `/api/kin/impressions/edit`, and `/api/kin/impressions/refresh` endpoints, include `impressions` counts in `/api/kin/world/summary`, and expose `person_impressions` in `/api/kin/settings`.
+- **Desktop UI character cards & manager** (`kin/src/client/{PersonImpressions,People,World,Settings,api}.ts*`, `kin/src/client/kin.css`):
+  - Add collapsible `"她对 TA 的印象"` drawers in `Settings -> People`, a dedicated `Her World -> Impressions` (`人物印象`) tile and full-page manager (`ImpressionsView`) with character-budget gauges, inline add/edit/two-step delete, single/all refresh, `StaleBanner` draft preservation, and the `"人物印象卡"` feature toggle in `Settings`.
 
-## 2026-11-30 — Bound a request's cost instead of tokenizing it
+## 2026-12-01 — Full-stack reliability, security, prompt-cache cost, DB/recall performance, and Wave 4 feature upgrades
 
-- Replace the cl100k count with a character-class upper bound (two tokens per CJK character, one per three ASCII letters/digits/whitespace, one per punctuation or other character, plus per-message and per-image allowances). The guard only needs a bound, and the bound is O(n): the same 660k-character request now costs milliseconds instead of 9.5 seconds, and repeated characters — which cost js-tiktoken 22 seconds per 4096-character chunk — cost nothing extra.
-- `js-tiktoken` leaves the runtime path (it stays in `dev/e2e-models.mjs` as the reference the bound is asserted against): on this install it was slow *and* three times off the provider's own count.
-- Cover the bound with a case that asserts it is never below a real cl100k count on Chinese, English, code and mixed samples, and that 600k characters stay under 2 seconds.
+- **Core reliability, erasure reach, prompt-cache & DB/recall performance**:
+  - Close erasure leaks across `concern_archive`, `exploration_decision_archive`, `desire_archive`, and job payloads; fix multi-recipient exploration/plan attribution, recovery energy leaks, and graph/thread edge crashes (`core/src/kin_mind/{erasure,plans,energy,graph,host,lifecycle,companions,creation}.py`).
+  - Restructure action appraisals into 2-block static+volatile user payloads (`cache_control: ephemeral` on Anthropic) with identical `tools` across recall rounds, compact follow-up projections (`delivery`, `held-sections`, `wish-review`), deduplicated `recipient_targets`/`session_context`, fine-grained `rebase()` conflict granularity, bounded local embed/rerank deadlines, hardened `dsh_executor` diagnostics/cleanup, and multi-recipient parity (`core/src/kin_mind/{appraisal,session_advice,revalidation,adaptive_recall,recall_admission,dsh_executor,actions,traits,drives,play}.py`).
+  - Add DB diet and lifecycle retention (`concern_archive.py`, `compact_runtime()`, `slim_settled_decisions()`, lightweight strength summaries, rev-1 `revisions` deduplication, `metrics_name_ring=True`, archive-excluded default backups, and idempotent `compact-db --vacuum`), sub-300 ms local recall (LanceDB vector reuse by `(item_id, revision)`, MPS FP16 embeddings with split `embed_guard`/`rerank_guard`, deduplicated graph/history reads), WAL `synchronous=NORMAL` + inode-safe thread-local SQLite connection pooling, batched `access_many`, 5 new SQLite indexes with `UNION ALL` graph candidate queries, autonomy vitality (`play_lean`, procedure trial graduation, creation review retry/resume), Tencent SILK v3 decode hook in `core/scripts/transcribe.py`, and Wave 4 host actions (`window-notes-list`, `explore-controls`, `erase-memory`).
+- **Runtime reliability, IPC consolidation, BPE/IPC caching & Wave 4 APIs**:
+  - Preserve native DeepSeek/Anthropic `replayState`, thinking signatures, and `kinRoute` across stateless Anthropic Messages tool loops (`kin/src/bridge.ts`, `model-history.ts`); escalate hung IPC pipe timeouts (`SIGTERM -> SIGKILL`) while failing queued callers immediately; make startup initialization and tool loading retryable while keeping `/api/kin/health` and `/api/kin/health/freeze` reachable (arming heartbeat/worker cleanly on thaw); enforce `forget()` before compaction and safe context-overflow tool-result pruning (`kin/src/{mind,heartbeat,index,compaction,preset,health/index}.ts`).
+  - Harden model route cooling/abort handling, cached Ajv validators, atomic `0o600` state/persona writes, atomic staged builds (`kin/build.mjs`), rotating `<dataDir>/kin.log` (`kin/src/log.ts`), serialized per-session recording, calendar RRULE parsing/freeze reconciliation, and steward work scratch retention/descendant approvals (`kin/src/{models,calendar,steward/*,talk/*}.ts`).
+  - C
 
-## 2026-11-30 — Price the window DSH can actually compact, and poll her page less
-
-- Clamp the declared reservation to `declaredWindow - HEADROOM_TOKENS - RETAIN_TOKENS - 1` and give `inputBudget` a floor (`MIN_DECLARED_WINDOW`, 180,769): `dsh-compaction-basic` refuses a target whose window minus reservation minus headroom is not above the retained tail, and a refused target can never compact — with the old clamp every window from 160,768 to 180,768 sat in that dead band.
-- Skip only routes that are known to be too small: a route whose facts cannot be resolved is still tried and its reason still shows (covered by `dev/e2e-world.mjs`), each route's ceiling uses the output its own adapter would actually send, and a refused turn records the route and its input room in `last` so her page can say why.
-- Report the window DSH really uses on the settings page — the declared window and `min(0.9 × window, window − reserve − headroom)` — instead of the raw configured number.
-- Size each folded summarize part by `SUMMARY_CHARS` minus the checkpoint carried into it, count the usage of a rejected attempt too, include the rejected output in the repair turn, tell the last part of a fold that it is the last, and fail loudly on an empty record set.
-- Take `plans` (37 KB of her autonomous plans) off the state the page polls: `/api/kin/plans` serves the 小世界 tab; `home` and `Work` poll every 60s, and `useApi` answers one refresh for the focus/visibility pair that lands together — only when the read actually landed for that route.
-
-## 2026-11-30 — Let DSH price the context; fold a checkpoint instead of losing the turn
-
-- Declare the deployment's input budget to DSH (`inputBudget`, default 648,000; a smaller physical window still wins) and let DSH's token meter — provider-reported usage, not a local BPE count — trigger compaction at its own ratio; the adapter's preflight drops to a physical floor that skips only the routes that cannot hold the request. KIN no longer asks for a compression DSH has decided is not due.
-- Count only what an adapter puts on the wire in `estimateRequestTokens`: content blocks, the system prompt and the tool schemas. Message `source` (which carries its own copy of a snapshot's text under `sections`) and `toolHistory` never leave this process, and pricing them turned a measured 93k-token turn into a 605,679-token refusal.
-- Fold a checkpoint: records are batched at 500k characters and each batch carries the checkpoint so far, so a long history still compacts in one summary; a rejected checkpoint leaves the model's own words in the deployment log and gets one repair turn before recovery gives up.
-- Update the budget case in `kin/dev/e2e-models.mjs` (declared window, provenance ignored, physical ceiling) and the fold assertions in `kin/dev/e2e-budget.mjs`.
-
-## 2026-11-30 — Keep her name beside the persona
-
-- Read her name from `<dataDir>/identity.json` (default `KIN`) and fill `{{name}}` in the persona at read time, so renaming her leaves the owner's text untouched; `POST /api/kin/identity` validates one to twenty-four characters and resyncs Core's copy at once.
-- Show the name in the page header, the composer's placeholder and labels, desktop notifications, and a new desktop conversation's title; the settings page gets a "她叫什么" card above the persona editor, which keeps the raw text so `{{name}}` survives a save.
-- Cover the route, the filled home payload and the raw editor text in `kin/dev/e2e-page.mjs` (14 checks).
-
-## 2026-11-29 — Count every uncharged wait as a wait in the daily review
-
-- Treat any attempt that ended `failed` uncharged and named a `waiting_reason` as `waiting` in the twice-daily review count, not only the foreground-yield code: a queue parked on background capacity, a pending compression or a preparation conflict spent no model call. The "this day she did not finish one review" alarm now needs a charged failure or a quarantine.
-- Extend `kin/dev/e2e-review-health.mjs` with seven background-capacity waits beside a charged failure: the waits stay waiting, the failure still raises the alarm.
-- Add `docs/METRICS.md` (how the 28 dimensions, drives, energy and rhythm are written and read) and `docs/HANDOFF.md` (failure taxonomy, what this release changed, what is next, and what is deliberately not being done).
-
-## 2026-11-29 — Strip stray tool-call markup from reply text
-
-- Remove leaked `<｜DSML｜ invoke>` / `calls` / `parameter` shell fragments from every bubble before projection; full/half-width bars, stray spaces and marker-only lines are handled, while prose beside a marker stays.
-- Drop a bubble that is only markup; if no bubble remains, treat the reply as silent instead of the plain-text fallback, and log `event=tool-markup-stripped` with length and count only.
-- Cover whole-shell silence, inline-marker prose, and the no-fallback path in `kin/dev/e2e-reply-output.mjs`.
-
-## 2026-11-29 — Rebase the three energy presets on heavy use
-
-- Retune 轻度 / 中等 / 耐熬 to 1.0/3.2/4.8/1.6/1.6/1.5/3.0/12.0, 0.6/2.0/3.0/1.0/1.0/2.0/4.0/16.0 and 0.25/1.0/1.5/0.5/0.5/3.0/6.0/24.0 (reply / explore / work / contact / play / recovery / settling / rest).
-- Space consumption by multiplier instead of decimal points: 轻度 ÷1.25, 中等 ÷2, 耐熬 ÷4; 说话 drops further (1.5 ÷1.5 / ÷2.5 / ÷6 = 1.0 / 0.6 / 0.25) because chatting is the home ground and work should cost. A full 100 is about 400 replies on 耐熬 and 166 on 中等 — enough for the out-of-conversation-budget case.
-- Move the three tables to literal values in one place, use a 0.05 input step that still accommodates 0.25, and update the three preset assertions in `kin/dev/e2e-energy.mjs`.
-
-## 2026-11-29 — Give energy eight dials on the settings page
-
-- Add `GET/POST /api/kin/energy`: read the five action costs, three recovery rates, `config_version` and her current energy; validate each dial on write (costs 0.1–10, recovery 0.1–30), write through `energy-configure` into `mind_energy_state` with `config_version` moving only on a real change, and return the resulting values.
-- Add an Energy card under 她自己 with 轻度 / 中等 / 耐熬 presets scaled from the original defaults (轻度 −20%/+20%, 中等 −45%/+70%, 耐熬 −60%/+100%), eight number inputs (0.005 step so 0.825 stays exact), and an in-place 已生效 after save; reuse the existing card, switch-row, button, hint and error styles, and show the current value only once.
-- Add `kin/dev/e2e-energy.mjs` for defaults, the three exact preset tables, round-trip, version stability, and rejected invalid, missing or unknown dials.
-
-## 2026-11-29 — Give a failed short reply repair its final structural attempt
-
-- After a deliverable plain-prose first attempt and a still-undeliverable short retry, run the bounded final structural repair instead of throwing `INVALID_REPLY_ENVELOPE`; allow clean prose from that third attempt to degrade like the second, so a transient model miss no longer loses the turn.
-- Cover both third-attempt success and third-attempt prose fallback in `kin/dev/e2e-reply-output.mjs`.
-
-## 2026-11-29 — Embed a record in windows the model accepts, and report a parked queue
-
-- Cut a record longer than the embedding window into overlapping 4,800-character windows (sentence-end preferred, 24-window cap), send at most eight inputs / 16k characters per request, and pool a record's window vectors into its single vector-table row so `merge_insert`/purge keep working per record.
-- When the endpoint refuses a batch, retry its inputs one at a time; a still-refused window is skipped and counted (`embedding_chunk_failed`, `embedding_truncated`, `embedding_batch_split`, `embedding_inputs_cut`) while the rest of the record still gets a vector. A query is cut to 1,000 characters, never pooled. Provider HTTP errors keep the endpoint's response text in the job error, and a remote embedding gets one retry on 429/5xx or a dropped connection.
-- Count `waiting_config` embed jobs and their age in `operational_status.liveness`; `embeddings-stalled` now errors on a backlog older than half an hour only when no job completed in the last hour, or when jobs are parked on missing configuration/dependencies, and its detail names the backlog, the parked count, the last success and the 24-hour failures.
-- Lower the recall-admission embedding batch from 16 to 8, add `core/tests/business/test_embedding_windows.py` and `kin/dev/e2e-embed-health.mjs`, and install the `vector` extra (`lancedb`, `numpy`, `pyarrow`) in the core venv.
-
-## 2026-11-29 — Deliver replies through a `kin_reply` tool call with text-envelope fallback
-
-- Offer a `kin_reply` tool (`private_note`, `action`, `bubbles`) on reply turns; a valid tool call wins over simultaneous text, is validated with the same strict budget/schema checks, and is removed from projected output so it cannot surface as a tool result.
-- Keep the existing text-envelope parser and bounded repair as the fallback when no tool call arrives; two `kin_reply` calls reject before exposing anything, and `action=silent` still saves the note without sending.
-- Probe provider tool support on the first rejection: retry once without `kin_reply` (keeping caller tools), then once as plain text with no tool definitions; `KIN_REPLY_TOOL=0` disables the tool from the start. Cover the tool, text-precedence, duplicate-call, single- and all-tools fallback paths in `kin/dev/e2e-reply-output.mjs`.
-- Add the optional `hy4-flash-free` OpenCode Go entry (1M context, 65k output, `reasoning` wire field, zero cost) in the DSH profile and cover its `x-opencode-session` route in `kin/dev/e2e-models.mjs`.
-
-## 2026-11-28 — Let recall admission use a remote OpenAI-compatible embedding and reranker
-
-- Allow `recall_admission` to embed and rerank through a remote `embedding` role (`local_embedding: false`): the reply-path gates no longer refuse a non-local role, query/document instructions stay a local-service contract, and a remote reranker names its model with the new `ModelRole.rerank_model`.
-- Add `ModelRole.api_key_file` and read the bearer from that file on every request (validated when the role resolves), so a rotatable key file can hold the credential instead of a process environment variable.
-- Retry a remote embedding once on 429/5xx and dropped connections (idempotent, still bounded by the recall deadline); other remote roles keep their single attempt and job-level backoff.
-- Cover a configured remote role being asked, a missing credential file and a remote reranker model/key file in `core/tests/business/test_recall_admission.py`.
-
-## 2026-11-28 — Recover a unique reply envelope from fences, narration and split text blocks
-
-- Parse a reply envelope strictly first, then accept exactly one distinct schema-valid envelope recovered from a single code fence, a balanced `{...}` object, or one of multiple text blocks; two different valid envelopes still reject as `INVALID_REPLY_ENVELOPE`.
-- Log a body-free failure shape (syntax category and position when V8 provides it, text length, first/last character, text block count and candidate count) through the existing `kin` plugin log in `kin/src/reply-output.ts` and `kin/src/models.ts`.
-- Keep all field, bubble and `action` checks unchanged; add regression cases for fenced/narrated/split-block recovery, multi-block ambiguity and shape-only logging in `kin/dev/e2e-reply-output.mjs`.
-
-## 2026-11-20 — Fast read projections, background task handoff, idle compaction, DeepSeek voice, and desktop UI upgrade
-
-- Add lightweight `settings` and `page` `read` projections in `core/src/kin_mind/host.py`, LRU caching (`maxsize=2048`) around `jieba` search tokenization in `eventmem.core.db`, and dual resident Core IPC pipes (`mainPipe` + `fastPipe`, 45 s default deadl
-
-... [OUTPUT TRUNCATED - 18,660 chars omitted out of 68,587 total] ...
+... [OUTPUT TRUNCATED - 30,479 chars omitted out of 80,406 total] ...
 
 it at the next minute: the wait is read when a relay might go, not stored on it.
 - A held reply goes back to its conversation before its wish is settled, and stays held while the conversation cannot be reached.

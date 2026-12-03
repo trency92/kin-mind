@@ -11,8 +11,18 @@ export async function api<T>(route: string, body?: unknown): Promise<T> {
   return value as T
 }
 
-// In-memory SWR cache across tab switches so returning to a section renders immediately with zero flash.
+// In-memory bounded SWR cache across tab switches so returning to a section renders immediately with zero flash.
+const CACHE_MAX = 128
 const cache = new Map<string, unknown>()
+function setCache(key: string, value: unknown) {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, value)
+  while (cache.size > CACHE_MAX) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+}
 export function invalidateApi(prefix?: string) {
   if (!prefix) return cache.clear()
   for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key)
@@ -24,9 +34,8 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
   const [error, setError] = useState<string>()
   // Only the latest request lands: a slower earlier one (last month's page, an older poll) is dropped.
   const latest = useRef(0)
-  // Coming back to the tab fires focus and visibility together; one refresh answers for both.
-  const landed = useRef(0)
   useEffect(() => {
+    latest.current++
     setData(route ? (cache.get(route) as T | undefined) : undefined)
     setError(undefined)
   }, [route])
@@ -36,28 +45,28 @@ export function useApi<T>(route: string | undefined, everyMs?: number) {
     const asked = ++latest.current
     return api<T>(target)
       .then((value) => {
-        cache.set(target, value)
-        // Only a read that landed for this route (not a manual override, not a dropped stale one) resets the gap.
-        if (target === route && asked === latest.current) landed.current = Date.now()
-        if (route && target !== route) cache.set(route, value)
-        if (asked === latest.current) { setData(value); setError(undefined) }
+        setCache(target, value)
+        if (asked === latest.current) {
+          if (route && target !== route) setCache(route, value)
+          setData(value)
+          setError(undefined)
+        }
       })
-      .catch((reason: Error) => { if (asked === latest.current) setError(reason.message) })
+      .catch((reason: unknown) => {
+        if (asked === latest.current) setError(reason instanceof Error ? reason.message : String(reason))
+      })
   }, [route])
   useEffect(() => {
     if (!route) return
     void reload()
-    if (!everyMs) return
-    const refresh = () => {
-      if (document.hidden || !document.hasFocus()) return
-      // A focus plus a visibility event land together; a second read within this window walks the same answer.
-      if (Date.now() - landed.current < 3_000) return
-      void reload()
-    }
+    if (!everyMs) return () => { latest.current++ }
+    // Gate polling on visibility (!document.hidden), not focus, so side-by-side desktop usage stays live.
+    const refresh = () => { if (!document.hidden) void reload() }
     const timer = setInterval(refresh, everyMs)
     window.addEventListener('focus', refresh)
     document.addEventListener('visibilitychange', refresh)
     return () => {
+      latest.current++
       clearInterval(timer)
       window.removeEventListener('focus', refresh)
       document.removeEventListener('visibilitychange', refresh)
@@ -75,9 +84,13 @@ export interface Wish {
 export interface Concern { id: string; status?: string; kind?: string; content?: string; topic?: string; intensity?: number }
 export interface Plan { id: string; title?: string; goal?: string; status: string; updated_at?: string; steps?: { id: string; goal: string; state: string; not_before?: string | null; execution?: { host_gate?: { state: string; reason: string | null; max_per_day: number; sent_today: number } | null } }[] }
 
+export interface HomeDrives {
+  enabled?: boolean
+  mode?: string
+  boredom?: { value: number; threshold?: number; bored?: boolean; last_engaging_at?: string | null }
+}
+
 export interface Home {
-  /** Her name, from the owner's settings (`identity.json`), default KIN. */
-  name: string
   overview: { affect_layers?: { feeling?: string; undertone?: { text?: string } } }
   state: {
     dimensions: Record<string, Dimension>
@@ -90,10 +103,12 @@ export interface Home {
     /** Her latest review: what she made of things, in her words, and when. */
     appraisal_summary?: { at?: string; reason?: string } | null
   }
+  drives?: HomeDrives
   liveness: {
     last?: { contact_sent_at?: string | null; wish_created_at?: string | null; exploration_at?: string | null }
     contact_funnel?: { idle_decisions_24h?: Record<string, number> }
   }
+  plans: Plan[]
   /** Her background lanes' latest rounds (heartbeat.ts); a lane that never ran is absent. */
   heartbeat: Partial<Record<'review' | 'daily' | 'enrichment' | 'preparation', Beat>>
   /** When she means to think things over again, as she set it herself. */
@@ -101,8 +116,83 @@ export interface Home {
   chat: { sessionId: string } | null
 }
 
-/** The 小世界 tab's own read, kept off the state the page polls (`api/kin/plans`). */
-export interface Plans { plans: Plan[] }
+export interface WorldSummary {
+  diary?: { count: number; latest?: string }
+  dreams?: { count: number; latest?: string }
+  letters?: { pending: number; ready: number; opened: number }
+  wander?: { count: number; latest?: string }
+  creations?: { count: number; fresh: boolean }
+  windowNotes?: { count: number; enabled: boolean }
+  memes?: { count: number }
+  impressions?: { count: number; peopleCount: number; enabled: boolean }
+}
+
+export type ImpressionBucket = 'fact' | 'preference' | 'dated_cue' | 'recent'
+export interface ImpressionItem {
+  id: string
+  personId: string
+  bucket: ImpressionBucket
+  text: string
+  asOf?: string | null
+  expiresAt?: string | null
+  recallHint?: string | null
+  basis: string
+  updatedAt: string
+}
+export interface PersonImpressionCard {
+  personId: string
+  name: string
+  revision: number
+  refreshedAt: string | null
+  dirty: boolean
+  charCount: number
+  budget: number
+  rendered: string
+  items: ImpressionItem[]
+}
+export interface ImpressionsResponse {
+  enabled: boolean
+  budget: number
+  people: PersonImpressionCard[]
+}
+
+export interface MemeItem {
+  id: string
+  file: string
+  url: string
+  description: string
+  tags?: string[]
+  useCount: number
+  width?: number
+  height?: number
+  animated?: boolean
+  addedAt?: string
+}
+
+export interface WindowNote {
+  id: string
+  summary: string
+  created_at: string
+  conversation_id?: string
+  exchanges?: number
+}
+export interface WindowNotes { enabled: boolean; notes: WindowNote[] }
+
+export interface MemoryTopic {
+  id: string
+  title: string
+  count?: number
+  updated_at?: string
+  kind?: string
+}
+
+export interface ExploreControls {
+  paused: boolean
+  directions: string[]
+  frequency: string
+  minIntervalMinutes: number
+  interests: { tag: string; kind: string; strength: number }[]
+}
 
 export interface CreationArtifact { path: string; name: string; bytes: number }
 export interface CreationItem {
@@ -146,19 +236,22 @@ export interface DiaryEntry {
   replies: { source_id: string; at: string; text: string }[]
 }
 export interface Diary { entries: DiaryEntry[]; replies: 'enabled' | 'disabled'; cursor: number | null; total: number }
-/** Diary pages stay visible on a later failure. A request owns the cursor until it settles. */
+/** Diary pages stay visible on a later failure and share the SWR cache with Collection. */
 export function useDiary() {
-  const [data, setData] = useState<Diary>()
+  const cached = cache.get('api/kin/diary') as Diary | undefined
+  const [data, setData] = useState<Diary | undefined>(() => cached)
   const [error, setError] = useState<string>()
   const [loading, setLoading] = useState(false)
-  const current = useRef<Diary>()
+  const current = useRef<Diary | undefined>(cached)
   const pages = useRef(1)
-  const busy = useRef(false)
+  const moreBusy = useRef(false)
+  const lastOp = useRef<'reload' | 'more'>('reload')
   const generation = useRef(0)
   const read = useCallback(async (more = false) => {
-    if (busy.current || (more && current.current?.cursor == null)) return
-    busy.current = true
-    setLoading(true)
+    if (more && (moreBusy.current || current.current?.cursor == null)) return
+    lastOp.current = more ? 'more' : 'reload'
+    if (more) moreBusy.current = true
+    if (more || !current.current) setLoading(true)
     const version = ++generation.current
     try {
       let next: Diary
@@ -179,20 +272,27 @@ export function useDiary() {
       if (version !== generation.current) return
       if (more) pages.current++
       current.current = next
+      setCache('api/kin/diary', next)
       setData(next)
       setError(undefined)
     } catch (reason) {
-      if (version === generation.current) setError((reason as Error).message)
+      if (version === generation.current) setError(reason instanceof Error ? reason.message : String(reason))
     } finally {
-      if (version === generation.current) { busy.current = false; setLoading(false) }
+      if (more) moreBusy.current = false
+      if (version === generation.current) setLoading(false)
     }
   }, [])
   useEffect(() => {
-    busy.current = false
+    moreBusy.current = false
     void read()
-    return () => { generation.current++; busy.current = false }
+    return () => { generation.current++; moreBusy.current = false }
   }, [read])
-  return { data, error, loading, reload: () => { void read() }, more: () => { void read(true) } }
+  return {
+    data, error, loading,
+    reload: () => { invalidateApi('api/kin/diary'); void read(false) },
+    more: () => { void read(true) },
+    retry: () => { void read(lastOp.current === 'more') },
+  }
 }
 
 export interface Dreams { generation_enabled: boolean; dreams: { source_id: string; at: string; text: string }[] }
@@ -206,12 +306,19 @@ export interface Explore {
   explorations: { source_id: string; at: string; text?: string; title?: string; state?: string }[]
   findings: { id?: string; result?: { summary?: string } | null }[]
   plans: Plan[]
+  controls?: ExploreControls
 }
 /** One memory of hers as the page lists it; `who` is who said it to whom ("小美私下跟她说"). */
-export interface Memory { id: string | null; text: string; at: string | null; who: string; basis: string | null }
-
-/** One of her own lines from the session log, as `/api/kin/search` finds it (src/search/index.ts). */
-export interface SearchHit { session: string; seq: number; at: string; role: 'user' | 'assistant'; text: string }
+export interface Memory {
+  id: string | null
+  text: string
+  at: string | null
+  who: string
+  basis: string | null
+  kind?: string
+  quiet?: boolean
+  memorable?: boolean
+}
 
 export interface Route { provider: string; model: string; effort?: string; toolInputLimit?: number; longInputWaitMs?: number }
 /** One of KIN's two model lanes: chat (her replies) and task (everything she does). */
@@ -223,9 +330,7 @@ export interface LaneState {
 }
 export interface Settings {
   persona: string
-  /** Her name, set by the owner; the persona's `{{name}}` is filled with it. */
-  name: string
-  features: Record<Feature, boolean>
+  features: Partial<Record<Feature, boolean>>
   models: {
     budget?: { inputWindow: number; compactAt: number; idleCompactAt?: number; outputBudget: number; headroom: number }
     lanes: { chat: LaneState; task: LaneState }
@@ -233,23 +338,7 @@ export interface Settings {
   }
   dataDir: string
 }
-export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission'
-
-/** What he is warmed to and what she will not cross, as src/intimacy.ts keeps it. */
-export interface Intimacy {
-  scopes: ('app' | 'wechat')[]
-  /** His own line about her body, if he wrote one. */
-  note: string
-  parts: Record<string, { v: number; at: string }>
-  acts: Record<string, { v: number; at: string }>
-  /** The night's force and tone, one each; empty means she reads it off his words. */
-  force: string
-  tone: string
-  soft: string[]
-  hard: string[]
-  pacing: string
-  aftercare: string
-}
+export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission' | 'person_impressions'
 
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')

@@ -7,19 +7,15 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
-import { noteDegradation } from '../health/degradations.js'
-import { appendLog, fileLogExporter, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
-import { QQ, type QQAccount } from './qq.js'
-import { quoteFinder } from './quoted.js'
-import { markUsed, stickers } from './stickers.js'
+import { deleteSticker, listStickers, markUsed, prepareStickerForSend, saveSticker, stickers, stickersAsync, updateSticker, uploadSticker } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
-import { hearDeepSeek, isSilk, resolveFfmpeg, silkToWav, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
+import { decodeSilkToWav, hearDeepSeek, isSilkV3, resolveFfmpeg, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
 import { WeChat, type WeChatAccount } from './wechat.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -31,44 +27,38 @@ declare module '@deepseek-ai/cordis' {
 interface Accounts {
   wechat?: WeChatAccount
   feishu?: FeishuAccount
-  qq?: QQAccount
   voice?: VoiceConfig
-  hearing?: { python: string; model?: string }
+  hearing?: { python: string; model?: string; ffmpeg?: string }
 }
 
-type Id = 'wechat' | 'feishu' | 'qq'
+type Id = 'wechat' | 'feishu'
 
 const address = (value: unknown): value is string => typeof value === 'string' && /^https?:\/\/\S+$/.test(value.trim())
 
 export function channels(host: Host) {
-  // This deployment's DSH has no logger exporter, so the plugin's log only lives in memory and dies with the
-  // process; route it into one file before anything of hers starts, and keep one line per start.
-  fileLogExporter(host.ctx, host.config.dataDir)
   const accounts = host.load<Accounts>('channels.json', {})
-  // QQ's AppID and secret may come from the deployment (KIN_QQ_APP_ID / KIN_QQ_APP_SECRET) instead of her page:
-  // a bot's secret is not something to retype, and the file that holds it is already owner-only.
-  const qqAccount = (): QQAccount | undefined => {
-    if (accounts.qq?.appId && accounts.qq?.appSecret) return accounts.qq
-    const appId = process.env.KIN_QQ_APP_ID?.trim()
-    const appSecret = process.env.KIN_QQ_APP_SECRET?.trim()
-    return appId && appSecret ? { appId, appSecret } : undefined
-  }
-  appendLog(logFile(host.config.dataDir), 'start', {
-    pid: process.pid,
-    channels: [...(['wechat', 'feishu'] as const).filter((id) => accounts[id]), ...(qqAccount() ? ['qq'] : [])],
-  })
   const save = () => {
     const file = host.file('channels.json')
-    // Through a temporary file: this is the only copy of the Feishu secret and the WeChat login, and a
-    // write cut short (a crash, a full disk) would otherwise leave a file that keeps the plugin from starting.
-    const tmp = `${file}.tmp.${process.pid}`
+    const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
     writeFileSync(tmp, JSON.stringify(accounts, null, 2) + '\n', { mode: 0o600 })
+    chmodSync(tmp, 0o600)
     renameSync(tmp, file)
-    chmodSync(file, 0o600)
   }
 
   const running = new Map<Id, Transport>()
   const listeners = new Set<(message: Inbound) => void>()
+  const connectedListeners = new Set<(id: string) => void>()
+  const removedListeners = new Set<(id: string) => void>()
+  const notifyConnected = (id: Id) => {
+    for (const listener of connectedListeners) {
+      try { listener(id) } catch (error) { host.log(`a channel reconnect listener failed on ${id}: ${(error as Error).message}`) }
+    }
+  }
+  const notifyRemoved = (id: Id) => {
+    for (const listener of removedListeners) {
+      try { listener(id) } catch (error) { host.log(`a channel removal listener failed on ${id}: ${(error as Error).message}`) }
+    }
+  }
   // What arrives before anyone listens waits for the first listener rather than being lost.
   const early: Inbound[] = []
   const arrive = (message: Inbound) => {
@@ -86,37 +76,33 @@ export function channels(host: Host) {
     await running.get(id)?.close()
     running.delete(id)
     const dir = host.file(join('channels', id))
-    const qq = id === 'qq' ? qqAccount() : undefined
     const transport = id === 'wechat'
-      ? accounts.wechat && new WeChat(accounts.wechat, dir, save, host.log, quoteFinder({ root: host.mind.root, dataDir: host.config.dataDir }))
-      : id === 'qq'
-        ? qq && new QQ(qq, dir, host.log)
-        : accounts.feishu && new Feishu(accounts.feishu, dir, host.log)
+      ? accounts.wechat && new WeChat(accounts.wechat, dir, save, host.log, () => notifyConnected('wechat'), () => ffmpegPath())
+      : accounts.feishu && new Feishu(accounts.feishu, dir, host.log, () => notifyConnected('feishu'))
     if (!transport) return
     running.set(id, transport)
-    // A channel that cannot start is the owner's business, not a line in a log: without it she looks fine and simply
-    // never answers on that side.
-    await transport.start(arrive).catch((error: Error) => {
-      host.log(`${id} did not start: ${error.message}`)
-      noteDegradation(host.config.dataDir, 'channel-down', `${id}: ${error.message}`)
-    })
+    await transport.start(arrive).catch((error: Error) => host.log(`${id} did not start: ${error.message}`))
   }
-  void open('wechat').catch((error: Error) => {
-    host.log(`wechat did not open: ${error.message}`)
-    noteDegradation(host.config.dataDir, 'channel-down', `wechat: ${error.message}`)
-  })
-  void open('feishu').catch((error: Error) => {
-    host.log(`feishu did not open: ${error.message}`)
-    noteDegradation(host.config.dataDir, 'channel-down', `feishu: ${error.message}`)
-  })
-  void open('qq').catch((error: Error) => {
-    host.log(`qq did not open: ${error.message}`)
-    noteDegradation(host.config.dataDir, 'channel-down', `qq: ${error.message}`)
-  })
+  void open('wechat')
+  void open('feishu')
 
   const voiceDir = host.file('voice')
   let voice: Voice | undefined
-  const ffmpegPath = () => resolveFfmpeg(accounts.voice?.ffmpeg, [join(host.config.coreSource, '../../runtime/ffmpeg')])
+  const ffmpegPath = () => resolveFfmpeg(accounts.voice?.ffmpeg || accounts.hearing?.ffmpeg, [join(host.config.coreSource, '../../runtime/ffmpeg')])
+  const localVoiceReady = () => Boolean(
+    accounts.voice?.python?.trim() && accounts.voice?.model?.trim()
+    && (accounts.voice?.ffmpeg?.trim() || existsSync(ffmpegPath())),
+  )
+  const localVoice = () => {
+    if (!accounts.voice?.python?.trim() || !accounts.voice?.model?.trim()) throw new Error('她的本地声音还没设好')
+    const ffmpeg = accounts.voice.ffmpeg?.trim() || ffmpegPath()
+    if (!accounts.voice.ffmpeg?.trim() && !existsSync(ffmpeg)) throw new Error('她的本地声音还没设好（缺少 ffmpeg）')
+    voice ??= new Voice({ ...accounts.voice, ffmpeg }, voiceDir, join(host.config.coreSource, '../scripts/local_speech.py'))
+    return voice
+  }
+  const jsonError = (error: string, status: number) => new Response(JSON.stringify({ error }), {
+    status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
   const deepseekKey = async (): Promise<string | undefined> => {
     const credentials = (host.ctx as { get?: (name: string) => any }).get?.('credentials')
     const resolved = await credentials?.resolve?.(credentialRef('DEEPSEEK_API_KEY')).catch(() => undefined)
@@ -149,63 +135,72 @@ export function channels(host: Host) {
       for (const message of early.splice(0)) arrive(message)
       return () => void listeners.delete(listener)
     },
+    onConnected(listener) {
+      connectedListeners.add(listener)
+      return () => void connectedListeners.delete(listener)
+    },
+    onRemoved(listener) {
+      removedListeners.add(listener)
+      return () => void removedListeners.delete(listener)
+    },
     async hear(file) {
-      // WeChat records SILK, which ffmpeg cannot read: it is unpacked once here, so both providers hear the same WAV.
-      let heard = file
-      let unpacked: string | undefined
-      try {
-        const bytes = readFileSync(file)
-        if (isSilk(bytes)) {
-          const wav = host.file(join('hearing', `${randomUUID()}.wav`))
-          mkdirSync(dirname(wav), { recursive: true, mode: 0o700 })
-          writeFileSync(wav, await silkToWav(bytes), { mode: 0o600 })
-          heard = unpacked = wav
+      if (accounts.voice?.provider !== 'local') {
+        const key = await deepseekKey()
+        if (key) {
+          return hearDeepSeek(file, {
+            apiKey: key, ffmpeg: ffmpegPath(), python: accounts.hearing?.python || host.config.python,
+            workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
+          })
         }
-      } catch (error) {
-        // A voice nobody can unpack still goes to the model as a file; saying nothing is worse than saying that.
-        host.log(`a silk voice was not unpacked: ${(error as Error).message}`)
       }
+      if (!accounts.hearing) return undefined
+      let input = file
+      let tmpWav: string | undefined
       try {
-        if (accounts.voice?.provider !== 'local') {
-          const key = await deepseekKey()
-          if (key) {
-            return hearDeepSeek(heard, {
-              apiKey: key, ffmpeg: ffmpegPath(), workDir: host.file('hearing'),
-              baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
-            })
-          }
+        if (existsSync(file) && isSilkV3(readFileSync(file).subarray(0, 16))) {
+          const dir = host.file('hearing')
+          mkdirSync(dir, { recursive: true, mode: 0o700 })
+          tmpWav = join(dir, `silk-${process.pid}-${randomUUID().slice(0, 8)}.wav`)
+          await decodeSilkToWav(file, tmpWav, { python: accounts.hearing.python || host.config.python, ffmpeg: ffmpegPath() })
+          input = tmpWav
         }
-        if (!accounts.hearing) return undefined
         const { stdout } = await promisify(execFile)(accounts.hearing.python,
-          [join(host.config.coreSource, '../scripts/transcribe.py'), heard], {
+          [join(host.config.coreSource, '../scripts/transcribe.py'), input], {
             timeout: 180_000,
             env: { ...process.env, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
               ...(accounts.hearing.model ? { KIN_ASR_MODEL: accounts.hearing.model } : {}) },
           })
-        const line = stdout.split('\n').find((line) => line.startsWith(heard + '\t'))
+        const line = stdout.split('\n').find((line) => line.startsWith(input + '\t'))
         const [_, duration, ...words] = line?.split('\t') ?? []
         if (!line || duration === 'ERR') throw new Error('本地语音转写失败')
         return words.join('\t').trim() || undefined
       } finally {
-        if (unpacked) rmSync(unpacked, { force: true })
+        if (tmpWav) rmSync(tmpWav, { force: true })
       }
     },
     async speak(text, id, style) {
       const key = accounts.voice?.provider !== 'local' ? await deepseekKey() : undefined
       if (key) {
-        return speakDeepSeek(text, id, voiceDir, {
-          apiKey: key, voiceId: accounts.voice?.voiceId || 'stella', ffmpeg: ffmpegPath(),
-          baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
-        })
+        try {
+          return await speakDeepSeek(text, id, voiceDir, {
+            apiKey: key, voiceId: accounts.voice?.voiceId || 'stella', ffmpeg: ffmpegPath(),
+            baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
+          })
+        } catch (error) {
+          if (!localVoiceReady()) throw error
+          host.log(`speak: deepseek failed, falling back to local voice: ${(error as Error).message}`)
+        }
       }
-      if (!accounts.voice?.python || !accounts.voice?.model || !accounts.voice?.ffmpeg) {
+      if (!localVoiceReady()) {
         throw new Error('她的声音还没设好')
       }
-      voice ??= new Voice(accounts.voice, voiceDir, join(host.config.coreSource, '../scripts/local_speech.py'))
-      return voice.speak(text, id, style)
+      return localVoice().speak(text, id, style)
     },
     stickers: (words) => stickers(host.file('memes'), words),
+    stickersAsync: (words) => stickersAsync(host.file('memes'), words),
+    prepareSticker: (file) => prepareStickerForSend(host.file('memes'), file, ffmpegPath()),
     usedSticker: (id) => markUsed(host.file('memes'), id),
+    saveSticker: (input) => saveSticker(host.file('memes'), input),
   } satisfies Transports
   host.ctx.provide('kinTransports', transports)
 
@@ -214,15 +209,16 @@ export function channels(host: Host) {
     GET: async () => {
       const key = await deepseekKey()
       const provider = key && accounts.voice?.provider !== 'local' ? 'deepseek' : accounts.hearing ? 'local' : null
-      return { hearing: Boolean(provider), provider }
+      const speaking = Boolean((key && accounts.voice?.provider !== 'local') || localVoiceReady())
+      return { hearing: Boolean(provider), provider, speaking }
     },
     POST: async (request) => {
       const bytes = Buffer.from(await request.arrayBuffer())
       const key = accounts.voice?.provider !== 'local' ? await deepseekKey() : undefined
       if (key) {
         const text = await hearDeepSeek(bytes, {
-          apiKey: key, ffmpeg: ffmpegPath(), workDir: host.file('hearing'),
-          baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
+          apiKey: key, ffmpeg: ffmpegPath(), python: accounts.hearing?.python || host.config.python,
+          workDir: host.file('hearing'), baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
         }).catch((error: Error) => {
           host.log(`a dictation was not heard (deepseek): ${error.message}`)
           throw new Error('语音识别出错了，再试一次吧')
@@ -234,12 +230,16 @@ export function channels(host: Host) {
       const file = join(dir, randomUUID())
       writeFileSync(file, bytes, { mode: 0o600 })
       try {
-        // Ogg Opus, WAV and FLAC are read as they are; what else a browser records (WebM, MP4) goes through her voice's ffmpeg first.
+        // Ogg Opus, WAV and FLAC are read as they are; SILK v3 goes through pilk/ffmpeg; browser WebM/MP4 goes through ffmpeg.
         let heard = file
-        if (!['OggS', 'RIFF', 'fLaC'].includes(bytes.toString('latin1', 0, 4))) {
-          if (!accounts.voice?.ffmpeg) throw new Error('录下的声音得先用 ffmpeg 转一下，可还没设 ffmpeg（在设置的「她的声音」里填）')
+        if (isSilkV3(bytes)) {
           heard = file + '.wav'
-          await promisify(execFile)(accounts.voice.ffmpeg, ['-nostdin', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', heard], { timeout: 60_000 })
+          await decodeSilkToWav(file, heard, { python: accounts.hearing?.python || host.config.python, ffmpeg: ffmpegPath() })
+        } else if (!['OggS', 'RIFF', 'fLaC'].includes(bytes.toString('latin1', 0, 4))) {
+          const ffmpeg = ffmpegPath()
+          if (!accounts.voice?.ffmpeg?.trim() && !accounts.hearing?.ffmpeg?.trim() && !existsSync(ffmpeg)) throw new Error('录下的声音得先用 ffmpeg 转一下，可还没设 ffmpeg（在设置的「她的声音」里填）')
+          heard = file + '.wav'
+          await promisify(execFile)(ffmpeg, ['-nostdin', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', heard], { timeout: 60_000 })
             .catch((error: Error) => {
               host.log(`a dictation was not converted: ${error.message}`)
               throw new Error('ffmpeg 没能把这段录音转过来')
@@ -257,32 +257,114 @@ export function channels(host: Host) {
     },
   })
 
-  // Direct WAV synthesis for the browser's voice preview and live voice companion mode.
+  // Direct speech synthesis for the browser's voice preview and live voice companion mode.
   host.route('/api/kin/speak', {
     POST: async (request) => {
-      const { text, voiceId } = await host.body<{ text: string; voiceId?: string }>(request)
-      const key = await deepseekKey()
-      if (!key) throw new Error('需要先在 DSH 里配置 DEEPSEEK_API_KEY')
-      const wav = await synthesizeDeepSeekWav(text ?? '', {
-        apiKey: key, voiceId: voiceId || accounts.voice?.voiceId || 'stella',
-        baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
-      })
-      return new Response(new Uint8Array(wav), { headers: { 'content-type': 'audio/wav', 'cache-control': 'no-store' } })
+      let payload: Partial<{ text: string; voiceId?: string; style?: string }>
+      try {
+        payload = await host.body<{ text: string; voiceId?: string; style?: string }>(request)
+      } catch {
+        return jsonError('请求体格式不对', 400)
+      }
+      const clean = typeof payload.text === 'string' ? payload.text.trim() : ''
+      if (!clean) return jsonError('没有可以朗读的内容', 400)
+      const speakLocal = async () => {
+        const file = await localVoice().speak(clean, `speak:${randomUUID()}`, payload.style)
+        try {
+          const ogg = readFileSync(file)
+          return new Response(new Uint8Array(ogg), { headers: { 'content-type': 'audio/ogg', 'cache-control': 'no-store' } })
+        } finally {
+          rmSync(file, { force: true })
+        }
+      }
+      const preferLocal = accounts.voice?.provider === 'local'
+      const hasLocal = localVoiceReady()
+      const key = preferLocal ? undefined : await deepseekKey()
+      if (preferLocal) {
+        if (!hasLocal) return jsonError('本地语音还没配置完整（需要 Python、模型和 ffmpeg）', 503)
+        try {
+          return await speakLocal()
+        } catch (error) {
+          return jsonError((error as Error).message || '本地语音合成失败', 503)
+        }
+      }
+      if (key) {
+        try {
+          const wav = await synthesizeDeepSeekWav(clean, {
+            apiKey: key, voiceId: payload.voiceId || accounts.voice?.voiceId || 'stella',
+            baseUrl: process.env.KIN_DEEPSEEK_AUDIO_BASE_URL,
+          })
+          return new Response(new Uint8Array(wav), { headers: { 'content-type': 'audio/wav', 'cache-control': 'no-store' } })
+        } catch (error) {
+          if (hasLocal) {
+            host.log(`speak: deepseek failed, falling back to local voice: ${(error as Error).message}`)
+            try {
+              return await speakLocal()
+            } catch (localError) {
+              return jsonError((localError as Error).message || '语音合成失败', 503)
+            }
+          }
+          return jsonError((error as Error).message || '语音合成失败', 503)
+        }
+      }
+      if (hasLocal) {
+        try {
+          return await speakLocal()
+        } catch (error) {
+          return jsonError((error as Error).message || '本地语音合成失败', 503)
+        }
+      }
+      return jsonError('还没有可用的语音服务：请配置 DEEPSEEK_API_KEY 或本机语音模型', 503)
+    },
+  })
+
+  // Meme library manager API for World.tsx.
+  host.route('/api/kin/memes', {
+    GET: async () => ({ items: listStickers(host.file('memes')) }),
+    POST: async (request) => {
+      let body: { action?: string; id?: string; description?: string; tags?: string[]; dataUrl?: string; filename?: string }
+      try {
+        body = await host.body(request)
+      } catch {
+        return jsonError('请求体格式不对', 400)
+      }
+      const memesDir = host.file('memes')
+      try {
+        if (body.action === 'update') {
+          const item = updateSticker(memesDir, { id: body.id ?? '', description: body.description ?? '', tags: body.tags })
+          return { ok: true, item }
+        }
+        if (body.action === 'delete') {
+          const removed = deleteSticker(memesDir, body.id ?? '')
+          return { ok: true, id: removed.id }
+        }
+        if (body.action === 'upload') {
+          const uploaded = uploadSticker(memesDir, {
+            dataUrl: body.dataUrl ?? '', filename: body.filename, description: body.description ?? '', tags: body.tags,
+          })
+          return { ok: true, item: uploaded.item, existed: uploaded.existed }
+        }
+        return jsonError('不支持的表情包操作', 400)
+      } catch (error) {
+        const status = (error as { status?: number }).status ?? 400
+        return jsonError((error as Error).message || '表情包操作失败', status)
+      }
     },
   })
 
   // Her page: each account's status, never its secret.
   const view = async () => {
     const status = (id: Id) => running.get(id)?.status() ?? { state: 'stopped' as const }
-    const { wechat, feishu, voice: speech } = accounts
-    const qq = qqAccount()
+    const { wechat, feishu, voice: speech, hearing } = accounts
     const hasKey = Boolean(await deepseekKey())
     const effectiveVoice = speech ?? (hasKey ? { provider: 'deepseek' as const, voiceId: 'stella', ffmpeg: ffmpegPath() } : null)
     return {
       wechat: wechat ? { baseUrl: wechat.baseUrl, cdnBaseUrl: wechat.cdnBaseUrl, userId: wechat.userId ?? null, status: status('wechat') } : null,
       feishu: feishu ? { appId: feishu.appId, domain: feishu.domain, status: status('feishu') } : null,
-      qq: qq ? { appId: qq.appId, status: status('qq') } : null,
       voice: effectiveVoice,
+      hearing: hearing
+        ? { python: hearing.python, ...(hearing.model ? { model: hearing.model } : {}), ...(hearing.ffmpeg ? { ffmpeg: hearing.ffmpeg } : {}) }
+        : null,
       hasDeepSeekKey: hasKey,
     }
   }
@@ -317,28 +399,35 @@ export function channels(host: Host) {
       return view()
     },
   })
-  host.route('/api/kin/channels/qq', {
-    POST: async (request) => {
-      const { appId, appSecret } = await host.body<QQAccount>(request)
-      // A secret left empty keeps the one already saved (or the deployment's).
-      const secret = appSecret?.trim() || accounts.qq?.appSecret || process.env.KIN_QQ_APP_SECRET?.trim()
-      if (!appId?.trim() || !secret) throw new Error('AppID 和 AppSecret 都要填')
-      accounts.qq = { appId: appId.trim(), appSecret: secret }
-      save()
-      await open('qq')
-      return view()
-    },
-  })
   host.route('/api/kin/channels/voice', {
     POST: async (request) => {
-      const { provider, voiceId, python, model, ffmpeg, voice: speaker, clear } = await host.body<VoiceConfig & { clear?: boolean }>(request)
+      const { provider, voiceId, python, model, ffmpeg, voice: speaker, referenceAudio, referenceText, clear } = await host.body<VoiceConfig & { clear?: boolean }>(request)
+      const applyOptional = (next: VoiceConfig) => {
+        if (speaker !== undefined) {
+          if (speaker.trim()) next.voice = speaker.trim()
+          else delete next.voice
+        }
+        if (referenceAudio !== undefined) {
+          if (referenceAudio.trim()) next.referenceAudio = referenceAudio.trim()
+          else delete next.referenceAudio
+        }
+        if (referenceText !== undefined) {
+          if (referenceText.trim()) next.referenceText = referenceText.trim()
+          else delete next.referenceText
+        }
+      }
       voice?.close()
       voice = undefined
       if (clear) {
         delete accounts.voice
       } else if (provider === 'local') {
-        if (!python?.trim() || !model?.trim() || !ffmpeg?.trim()) throw new Error('切回本地语音时，Python、模型和 ffmpeg 三个路径都要填')
-        accounts.voice = { ...accounts.voice, provider: 'local', python: python.trim(), model: model.trim(), ffmpeg: ffmpeg.trim(), ...(speaker?.trim() ? { voice: speaker.trim() } : {}) }
+        const py = python !== undefined ? python.trim() : accounts.voice?.python?.trim()
+        const mdl = model !== undefined ? model.trim() : accounts.voice?.model?.trim()
+        const ff = ffmpeg !== undefined ? ffmpeg.trim() : accounts.voice?.ffmpeg?.trim()
+        if (!py || !mdl || !ff) throw new Error('切回本地语音时，Python、模型和 ffmpeg 三个路径都要填')
+        const next: VoiceConfig = { ...accounts.voice, provider: 'local', python: py, model: mdl, ffmpeg: ff }
+        applyOptional(next)
+        accounts.voice = next
       } else if (provider === 'deepseek' || voiceId !== undefined) {
         accounts.voice = {
           ...accounts.voice,
@@ -346,10 +435,36 @@ export function channels(host: Host) {
           voiceId: voiceId?.trim() || accounts.voice?.voiceId || 'stella',
           ...(ffmpeg?.trim() ? { ffmpeg: ffmpeg.trim() } : {}),
         }
-      } else if (python?.trim() || model?.trim() || ffmpeg?.trim()) {
-        if (!python?.trim() || !model?.trim() || !ffmpeg?.trim()) throw new Error('Python、模型和 ffmpeg 三个路径都要填')
-        accounts.voice = { ...accounts.voice, provider: 'local', python: python.trim(), model: model.trim(), ffmpeg: ffmpeg.trim(), ...(speaker?.trim() ? { voice: speaker.trim() } : {}) }
+      } else if (python?.trim() || model?.trim() || ffmpeg?.trim() || referenceAudio !== undefined || referenceText !== undefined) {
+        const py = python !== undefined ? python.trim() : accounts.voice?.python?.trim()
+        const mdl = model !== undefined ? model.trim() : accounts.voice?.model?.trim()
+        const ff = ffmpeg !== undefined ? ffmpeg.trim() : accounts.voice?.ffmpeg?.trim()
+        if (!py || !mdl || !ff) throw new Error('Python、模型和 ffmpeg 三个路径都要填')
+        const next: VoiceConfig = { ...accounts.voice, provider: 'local', python: py, model: mdl, ffmpeg: ff }
+        applyOptional(next)
+        accounts.voice = next
       } else delete accounts.voice
+      save()
+      return view()
+    },
+  })
+  host.route('/api/kin/channels/hearing', {
+    POST: async (request) => {
+      let body: { python?: string; model?: string; ffmpeg?: string; clear?: boolean }
+      try {
+        body = await host.body(request)
+      } catch {
+        return jsonError('请求体格式不对', 400)
+      }
+      if (body.clear || (body.python !== undefined && !body.python.trim() && !body.model?.trim() && !body.ffmpeg?.trim())) {
+        delete accounts.hearing
+      } else {
+        const py = body.python !== undefined ? body.python.trim() : accounts.hearing?.python?.trim()
+        if (!py) return jsonError('本地语音识别需要填写 Python 路径', 400)
+        const mdl = body.model !== undefined ? body.model.trim() : accounts.hearing?.model?.trim()
+        const ff = body.ffmpeg !== undefined ? body.ffmpeg.trim() : accounts.hearing?.ffmpeg?.trim()
+        accounts.hearing = { python: py, ...(mdl ? { model: mdl } : {}), ...(ff ? { ffmpeg: ff } : {}) }
+      }
       save()
       return view()
     },
@@ -357,11 +472,12 @@ export function channels(host: Host) {
   host.route('/api/kin/channels/remove', {
     POST: async (request) => {
       const { id } = await host.body<{ id: Id }>(request)
-      if (id !== 'wechat' && id !== 'feishu' && id !== 'qq') throw new Error('没有这个渠道')
+      if (id !== 'wechat' && id !== 'feishu') throw new Error('没有这个渠道')
       await running.get(id)?.close()
       running.delete(id)
       delete accounts[id]
       save()
+      notifyRemoved(id)
       return view()
     },
   })

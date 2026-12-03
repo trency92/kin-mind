@@ -1,8 +1,9 @@
-/** Her tools over her calendar besides reading it (the preset's half of calendar.ts, mounted from preset.ts): marking a stretch of days, and routines of her own. */
+/** Her tools over her calendar besides reading it (the preset's half of calendar.ts, mounted from preset.ts): reminders, daily plans, marking a stretch of days, and routines of her own. */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { daysOf, repeatOf } from './calendar.js'
 import { stamp } from './render.js'
+import type {} from './index.js'
 
 export const name = 'kin-calendar-tools'
 export const inject = ['kinCalendar', 'tools']
@@ -14,9 +15,112 @@ export function apply(ctx: Context) {
   const { kinCalendar } = ctx
 
   ctx.tools.register(defineTool({
+    name: 'kin_remind',
+    description: '定一条一次性定时提醒（带提前提醒、对象隔离和日程编号）。'
+      + 'add 定一条，list 看看还没到点的提醒和编号，remove 按编号取消。'
+      + '工具分工：一次性定时提醒用 kin_remind；单日可勾选打算用 kin_daily_plan；每天/每周重复习惯用 kin_routine；多天或整日备忘用 kin_calendar_mark。'
+      + '提醒对象（recipient）不填时默认按当前对话的对象（在小光对话里就是小光，在自己对话里就是自己）；给别人或自己定提醒时务必写清 recipient。',
+    parameters: {
+      action: { type: 'string', enum: ['add', 'list', 'remove'], required: true },
+      at: { type: 'string', description: 'add：什么时候提醒，本地时间 YYYY-MM-DD HH:MM 或 ISO-8601 时间' },
+      text: { type: 'string', description: 'add：要提醒什么，用你自己的话写一句' },
+      recipient: { type: 'string', description: 'add：可选，提醒谁；own/自己 表示提醒你自己，owner/小光 表示小光，也可填联系人/群名字或编号（如 person:person_a）' },
+      remind_before_minutes: { type: 'integer', description: 'add：可选，提前多少分钟提醒（0-1440）' },
+      id: { type: 'string', description: 'remove：那条提醒的编号' },
+    },
+    output: answer,
+    async execute({ action, at, text, recipient, remind_before_minutes, id }, exec) {
+      if (action === 'list') {
+        const now = Date.now()
+        const upcoming = kinCalendar.reminders().filter((item) => Date.parse(item.at) >= now)
+        if (!upcoming.length) return '眼下没有还没到点的提醒。'
+        return '还没到点的提醒：\n' + upcoming.map((item) => {
+          const who = item.recipient && item.recipient !== 'own' ? `（给 ${kinCalendar.recipientLabel(item.recipient)}）` : '（给自己）'
+          const lead = item.remindBeforeMinutes ? `，提前 ${item.remindBeforeMinutes} 分钟提醒` : ''
+          return `- ${item.id}：${stamp(item.at)}${who}「${item.text}」${lead}`
+        }).join('\n')
+      }
+      if (action === 'remove') {
+        if (!id?.trim()) throw new Error('写上要取消的提醒编号')
+        return await kinCalendar.unremind(id.trim()) ? '取消了。' : '没有这个编号的提醒。'
+      }
+      if (!at?.trim() || !text?.trim()) throw new Error('写上要提醒什么和具体时间')
+      let defaultRecipient = 'own'
+      const sessionId = exec.agent?.session.id
+      const kin = ctx.get('kin')
+      if (!recipient?.trim() && sessionId && kin) {
+        const scope = kin.scopeOf(sessionId)
+        defaultRecipient = scope.channel === 'own' ? 'own' : scope.recipient_person_id
+      }
+      const added = await kinCalendar.remind({
+        at: at.trim(),
+        text: text.trim(),
+        recipient: recipient?.trim() || defaultRecipient,
+        remindBeforeMinutes: remind_before_minutes,
+        by: 'kin',
+      })
+      const who = added.recipient && added.recipient !== 'own' ? `（给 ${kinCalendar.recipientLabel(added.recipient)}）` : '（给自己）'
+      const lead = added.remindBeforeMinutes ? `（提前 ${added.remindBeforeMinutes} 分钟提醒）` : ''
+      return `定好了（编号 ${added.id}）：${stamp(added.at)}${who}「${added.text}」${lead}。`
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'kin_daily_plan',
+    description: '管理你某一天（默认今天）的可勾选「今日打算」：具体要做的小安排或待办，可不填时间（全天）或填几点（HH:MM）并设提前提醒。'
+      + '到点会在你自己的对话里提醒你，做完后可勾选完成（done）。'
+      + '工具分工：单日可勾选打算用 kin_daily_plan；一次性定时提醒用 kin_remind；每天/每周重复习惯用 kin_routine；多天或整日备忘（出差、考试周）用 kin_calendar_mark。'
+      + '如果这件事是给某个具体人的（比如小光或联系人），填 recipient 标明对象，以免和自己的事混淆。',
+    parameters: {
+      action: { type: 'string', enum: ['add', 'list', 'done', 'undone', 'remove'], required: true },
+      day: { type: 'string', description: 'add/list：哪一天，YYYY-MM-DD；不填默认今天' },
+      text: { type: 'string', description: 'add：打算做什么，用你自己的话写一句' },
+      time: { type: 'string', description: 'add：可选，几点做，24 小时制 HH:MM；填了会到点提醒' },
+      remind_before_minutes: { type: 'integer', description: 'add：可选，配合 time 使用，提前多少分钟提醒（0-1440）' },
+      recipient: { type: 'string', description: 'add：可选，给谁的；不填或 own/自己 表示你自己，也可填小光、联系人/群名字或编号（如 person:person_a）' },
+      id: { type: 'string', description: 'done/undone/remove：那条今日打算的编号' },
+    },
+    output: answer,
+    async execute({ action, day, text, time, remind_before_minutes, recipient, id }) {
+      if (action === 'list') {
+        const items = kinCalendar.daily(day)
+        if (!items.length) return day ? `${day} 还没有记今日打算。` : '今天还没有记今日打算。'
+        return `${items[0]!.day} 的今日打算：\n` + items.map((item) => {
+          const who = item.recipient && item.recipient !== 'own' ? `（给 ${kinCalendar.recipientLabel(item.recipient)}）` : ''
+          const lead = item.remindBeforeMinutes ? `，提前 ${item.remindBeforeMinutes} 分钟提醒` : ''
+          return `- [${item.done ? '✓' : ' '}] ${item.id}：${item.time ?? '全天'}「${item.text}」${who}${lead}`
+        }).join('\n')
+      }
+      if (action === 'add') {
+        if (!text?.trim()) throw new Error('写一句打算做什么')
+        const added = await kinCalendar.addDaily({
+          day,
+          text,
+          time,
+          remindBeforeMinutes: remind_before_minutes,
+          recipient,
+          by: 'kin',
+        })
+        const who = added.recipient && added.recipient !== 'own' ? `（给 ${kinCalendar.recipientLabel(added.recipient)}）` : ''
+        const when = added.time ? `${added.day} ${added.time}` : `${added.day} 全天`
+        const lead = added.remindBeforeMinutes ? `（提前 ${added.remindBeforeMinutes} 分钟提醒）` : ''
+        return `记下了（编号 ${added.id}）：${when}${who}「${added.text}」${lead}。`
+      }
+      if (!id) throw new Error('写上那条今日打算的编号')
+      if (action === 'remove') return await kinCalendar.removeDaily(id) ? '去掉了。' : '没有这个编号的今日打算。'
+      const updated = await kinCalendar.toggleDaily(id, action === 'done')
+      if (!updated) return '没有这个编号的今日打算。'
+      return action === 'done'
+        ? `勾选完成了（${updated.id}）：「${updated.text}」。`
+        : `改回未完成了（${updated.id}）：「${updated.text}」。`
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'kin_calendar_mark',
-    description: '在你的日程上记下一段日子，或某一天的事：有人跟你说起一段要过的日子（出差、考试周、放假、出去玩），或哪天有件事，你觉得值得放在心上就记。'
+    description: '在你的日程上记下一段日子或整日备忘（出差、考试周、放假、出去玩等）。'
       + '记下的会铺在日程上那几天，你和小光都看得见；正过着的那段，每次说话时你都会知道。'
+      + '单日可勾选打算用 kin_daily_plan，重复习惯用 kin_routine，定时提醒用 kin_remind。'
       + '记：写 text 和 from（只有一天就不填 to）。去掉：remove 填它的编号。什么都不填：看看还记着哪些，连同编号。',
     parameters: {
       text: { type: 'string', description: '这段日子是什么，用你自己的话写一句，比如「小光去杭州出差」' },
@@ -43,7 +147,7 @@ export function apply(ctx: Context) {
     name: 'kin_routine',
     description: '给你自己定一件按时重复的事：每天，或每周哪几天的某个时间，你想做的（写点东西、出门看看、想想某个人……）。'
       + '到时候会在你自己的对话里叫你一声，那一轮是你自己的，说的话不会发给任何人，除非你自己去说。'
-      + 'add 定一件，list 看看定了哪些，remove 去掉一件。提醒别人的事用 schedule_create。',
+      + 'add 定一件，list 看看定了哪些，remove 去掉一件。单日可勾选的打算用 kin_daily_plan，多天备忘用 kin_calendar_mark，一次性定时提醒用 kin_remind。',
     parameters: {
       action: { type: 'string', enum: ['add', 'list', 'remove'], required: true },
       what: { type: 'string', description: 'add：到时候想做的事，用你自己的话写' },

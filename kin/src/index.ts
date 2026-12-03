@@ -2,35 +2,37 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, extname, join, resolve, sep } from 'node:path'
+import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
 import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
 import { contact } from './contact/index.js'
-import { callOf, EMPTY, OWNER, rosterOf, type People } from './contact/people.js'
+import { callOf, EMPTY, nameOf as personNameOf, OWNER, rosterOf, type People } from './contact/people.js'
 import { health } from './health/index.js'
 import { Heartbeat } from './heartbeat.js'
-import { Mind } from './mind.js'
-import { catchStrayRejections } from './log.js'
-import { pressureGovernor } from './pressure.js'
-import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, MIN_DECLARED_WINDOW, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
+import { ACTS, ACTS_LIVE, ACTS_SHOWN, blockFor, FORCES, loadIntimacy, PARTS, saveIntimacy, observe as noteIntimacy, skillsOf, TONES, values as intimacyValues, write as writeIntimacy, type Intimacy } from './intimacy.js'
+import { catchStrayRejections, createRotatingLog, fileLogExporter } from './log.js'
+import { Mind, MindError } from './mind.js'
+import { CONTEXT_WINDOW, IDLE_COMPACT_TOKENS, PRESSURE_RATIO, HEADROOM_TOKENS, OUTPUT_BUDGET } from './model-budget.js'
 import { KinModel, LANES, PROVIDER, type Lane, type Route } from './models.js'
 import { KIN, memoriesOf, RECALL, type Dimension } from './render.js'
 import type { ReplyTarget } from './reply-output.js'
 import { DEFAULT_PERSONA, personaText } from './persona.js'
 import { steward } from './steward/index.js'
+import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, rootStatus, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './steward/workspace-watch.js'
 import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
+import { pressureGovernor } from './pressure.js'
 import { SearchIndex } from './search/index.js'
 import { backfill } from './search/backfill.js'
-import { ACTS, ACTS_LIVE, ACTS_SHOWN, blockFor, FORCES, loadIntimacy, PARTS, saveIntimacy, observe as noteIntimacy, skillsOf, TONES, values as intimacyValues, write as writeIntimacy, type Intimacy } from './intimacy.js'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -42,16 +44,16 @@ declare module '@deepseek-ai/cordis' {
 export interface Kin {
   readonly replyTargets: Map<string, ReplyTarget>
   readonly mind: Mind
-  /** Her data directory: where the paths that degrade leave a row the health watch reads. */
+  /** Her data directory: where the page numbers a subsystem writes (compaction sizing) live. */
   readonly dataDir: string
   /** Her own words, searchable: a cache over the session logs, rebuildable at any time. */
   readonly search: SearchIndex
+  /** Her persona and who she knows, as her models read it. */
+  persona(): string
   /** What he is warmed to and what she will not cross, when this conversation may see it. */
   intimacy(channel: string, recipient: string): string | undefined
   /** His words move the numbers: a place or an act he names rises, everything else keeps fading. */
   observe(said: string): void
-  /** Her persona and who she knows, as her models read it. */
-  persona(): string
   /** What she calls whoever an id in her memories names (contact/people.ts `callOf`); herself is 你. */
   nameOf(id: string): string
   dimensions(): Record<string, Dimension>
@@ -59,7 +61,7 @@ export interface Kin {
   channelOf(sessionId: string): string
   /**
    * Whose conversation a session is, as Core takes it with each call (`recipient_person_id`, `conversation_key`):
-   * its channel, its person or group, and its key. A session KIN never opened keeps a scope of its own.
+   * its channel, its person or group, and its key. Sessions KIN did not open are the owner's desktop chats.
    */
   scopeOf(sessionId: string): Scope
   /** First session log position not yet written to memory. */
@@ -77,8 +79,17 @@ export interface Kin {
   readonly erased: ReadonlyMap<string, number>
   /** Core says these are deleted: kept with the moment it was learned, across restarts. */
   forgot(ids: readonly string[]): void
+  /** Source and memory ids this session's context blocks rest on (also keeps `summaries` indexed). */
+  restsOf(session: Session): ReadonlySet<string>
+  /** Ask Core which of this session's resting memories/sources were deleted and record them in `erased`. */
+  forget(session: Session): Promise<void>
   /** What each summary of a conversation rests on and when its writing began (models.ts `summaries`). */
   readonly summaries: Map<string, { at: number; rests: Set<string> }>
+  readonly lastSources: Map<string, string>
+  /** Whether a completed chat step saved a non-empty private_note (`undefined` on cold/restarted sessions -> fail-closed). */
+  readonly stepNotes?: ReadonlyMap<string, boolean>
+  /** Latest private_note text from an accepted silent step per session, cleared after the turn settles. */
+  readonly lastSilentNote?: Map<string, string>
 }
 
 /**
@@ -90,14 +101,14 @@ export interface Host {
   readonly config: Config
   readonly mind: Mind
   readonly heartbeat: Heartbeat
-  /** Her own words, searchable: a cache over the session logs, rebuildable at any time. */
-  readonly search: SearchIndex
   /** Her two model lanes; `last` says how each lane's latest call went. */
   readonly model: KinModel
   /** The loopback relay Core reaches the plugin through; `serve` adds a route beside its model calls. */
   readonly bridge: Bridge
   /** Settles once her mind is up; routes already wait for it. */
   readonly ready: Promise<void>
+  /** Her own words, searchable: a cache over the session logs, rebuildable at any time. */
+  readonly search: SearchIndex
   /** Whether one of her conversations is in the middle of a reply. */
   replying(): boolean
   /** Where the time of her replies goes, for her health page. */
@@ -116,7 +127,7 @@ export interface Host {
   savePersona(text: string): Promise<void>
   /** The people and groups the owner set up (contact/): her persona names them, Core's copy included. */
   introduce(people: People): void
-  route(path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>): void
+  route(path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean }): void
   body<T>(request: Request): Promise<Partial<T>>
   /** A path in her data directory. */
   file(name: string): string
@@ -154,8 +165,6 @@ export interface Config {
   python: string
   coreSource: string
   tokenizerCache?: string
-  /** The input window declared to DSH; DSH compacts at `PRESSURE_RATIO` of its own measurement of it. */
-  inputBudget: number
   /** Dev only: every wait of the host's and Core's foreground lease pass this many times as long (1 in use). */
   pace: number
 }
@@ -168,7 +177,6 @@ export const Config: z<Config> = z.object({
   python: z.string().default(repo('core/.venv/bin/python')).description('装好 kin-mind 的 Python 3.13'),
   coreSource: z.string().default(repo('core/src')).description('KIN 心智源码目录（core/src）'),
   tokenizerCache: z.string().description('tiktoken 的 cl100k_base 缓存目录；不填则按字节估算 token'),
-  inputBudget: z.number().min(MIN_DECLARED_WINDOW).default(CONTEXT_WINDOW).description('声明给 DSH 的输入窗口；DSH 按自己测到的用量在 90% 处压缩，KIN 只保留物理上限'),
   pace: z.number().default(1).description('开发用：宿主的各种等待按这个倍数过（1 为正常）'),
 })
 
@@ -176,102 +184,117 @@ export const name = 'kin'
 export const inject = ['connection', 'llm', 'workspaceRegistry']
 
 /** The inner-life switches the settings page offers; each is a Core memory setting. */
-const FEATURES = ['dreams', 'diary_replies', 'sealed_entries', 'anniversaries', 'window_notes', 'recall_admission'] as const
+const FEATURES = ['dreams', 'diary_replies', 'sealed_entries', 'anniversaries', 'window_notes', 'recall_admission', 'person_impressions'] as const
+/** Diagnostic and emergency-control routes that must stay reachable even when startup fails. */
+const READY_EXEMPT_ROUTES = new Set(['/api/kin/health', '/api/kin/health/freeze'])
 
-/** The eight energy dials the settings page offers: what five kinds of action cost, and how fast she comes back. */
-const ENERGY_COSTS = ['reply', 'explore', 'work', 'contact', 'play'] as const
-const ENERGY_RECOVERY = ['recovery_per_hour', 'settling_recovery_per_hour', 'rest_recovery_per_hour'] as const
-type EnergyCost = (typeof ENERGY_COSTS)[number]
-type EnergyRecovery = (typeof ENERGY_RECOVERY)[number]
-
-interface EnergyContext {
-  enabled?: boolean
-  value?: number
-  tier?: 'low' | 'normal' | 'high'
-  config_version?: number
-  costs?: Partial<Record<EnergyCost, number>>
-  recovery_per_hour?: number
-  settling_recovery_per_hour?: number
-  rest_recovery_per_hour?: number
+/** Parse a JSON state file defensively: back up non-empty corrupt content and return `empty` instead of crashing boot. */
+export function loadJsonFile<T>(path: string, empty: T, onError?: (message: string) => void): T {
+  if (!existsSync(path)) return empty
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch (error) {
+    onError?.(`failed to read ${path}: ${(error as Error).message}`)
+    return empty
+  }
+  try {
+    return JSON.parse(raw) as T
+  } catch (error) {
+    let backupNote = ''
+    if (raw.trim().length > 0) {
+      const base = `${path}.corrupt.${Date.now()}`
+      const backup = existsSync(base) ? `${base}.${randomUUID().slice(0, 6)}` : base
+      try {
+        writeFileSync(backup, raw)
+        backupNote = ` (backed up to ${backup})`
+      } catch (backupError) {
+        backupNote = ` (backup failed: ${(backupError as Error).message})`
+      }
+    }
+    onError?.(`corrupt JSON in ${path}: ${(error as Error).message}${backupNote}; using fallback default`)
+    return empty
+  }
 }
 
-/** The page only needs the dials and her current reading, not Core's whole projection. */
-export function energyOf(context: EnergyContext) {
-  return {
-    enabled: context.enabled === true,
-    value: context.value ?? 0,
-    tier: context.tier ?? 'normal',
-    config_version: context.config_version ?? 0,
-    costs: Object.fromEntries(ENERGY_COSTS.map((key) => [key, context.costs?.[key] ?? 0])) as Record<EnergyCost, number>,
-    recovery_per_hour: context.recovery_per_hour ?? 0,
-    settling_recovery_per_hour: context.settling_recovery_per_hour ?? 0,
-    rest_recovery_per_hour: context.rest_recovery_per_hour ?? 0,
+/** Single-flight initialization that clears its cached promise on failure so the next caller retries cleanly. */
+export function createRetryable(init: () => Promise<void>, onError?: (error: Error) => void): () => Promise<void> {
+  let current: Promise<void> | undefined
+  let done = false
+  return () => {
+    if (done) return Promise.resolve()
+    if (!current) {
+      current = init().then(
+        () => { done = true },
+        (error: unknown) => {
+          current = undefined
+          onError?.(error instanceof Error ? error : new Error(String(error)))
+          throw error
+        },
+      )
+    }
+    return current
   }
+}
+
+/** Client-side input or request error that should be returned as HTTP 400 rather than 500. */
+export class BadRequestError extends Error {
+  readonly status = 400
+  constructor(message: string) {
+    super(message)
+    this.name = 'BadRequestError'
+  }
+}
+
+/** Write UTF-8 text atomically via a unique temp file + rename. */
+function writeAtomic(target: string, content: string, mode?: number) {
+  const tmp = `${target}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`
+  writeFileSync(tmp, content, mode !== undefined ? { mode } : undefined)
+  if (mode !== undefined) {
+    try { chmodSync(tmp, mode) } catch {}
+  }
+  renameSync(tmp, target)
 }
 
 export function apply(ctx: Context, config: Config) {
-  const log = (message: string) => ctx.logger('kin').info(message)
-  mkdirSync(config.dataDir, { recursive: true })
+  mkdirSync(config.dataDir, { recursive: true, mode: 0o700 })
+  try { chmodSync(config.dataDir, 0o700) } catch {}
+  const file = (name: string) => join(config.dataDir, name)
+  const fileLog = createRotatingLog(file('kin.log'))
   // One promised step nobody awaited must not stop the harness that shares this process with every other session.
   catchStrayRejections(ctx, config.dataDir)
+  // The deployment's own JSON log (`/var/log/kin.log`): the plugin logger keeps nothing across a restart, and a
+  // failure that only lived in the in-memory buffer was unreadable exactly when it mattered.
+  fileLogExporter(ctx, config.dataDir)
+  const log = (message: string) => {
+    ctx.logger('kin').info(message)
+    fileLog.write('INFO', message)
+  }
+  const logWarn = (message: string) => {
+    ctx.logger('kin').warn(message)
+    fileLog.write('WARN', message)
+  }
+  const logError = (message: string) => {
+    ctx.logger('kin').error(message)
+    fileLog.write('ERROR', message)
+  }
   const mind = new Mind({ ...config, log })
   ctx.effect(() => () => mind.close(), 'kin mind process')
 
-  const file = (name: string) => join(config.dataDir, name)
-  // A state file that cannot be read is one lost file, not a page that will not open: keep the default and say so.
-  /**
-   * A file the way a power cut should find it: either the old one or the new one, never half of each. The rename is
-   * atomic, and both the file and its directory are flushed, so the name cannot survive without the bytes.
-   */
-  const atomicWrite = (target: string, text: string) => {
-    mkdirSync(dirname(target), { recursive: true })
-    const tmp = `${target}.tmp.${process.pid}`
-    const handle = openSync(tmp, 'w')
-    try { writeSync(handle, text); fsyncSync(handle) } finally { closeSync(handle) }
-    renameSync(tmp, target)
-    try {
-      const folder = openSync(dirname(target), 'r')
-      try { fsyncSync(folder) } finally { closeSync(folder) }
-    } catch { /* some filesystems refuse a directory handle; the rename is still atomic */ }
+  const load = <T>(name: string, empty: T): T => loadJsonFile(file(name), empty, logError)
+  const save = (name: string, value: unknown) => {
+    writeAtomic(file(name), JSON.stringify(value, null, 2) + '\n')
   }
-  const load = <T>(name: string, empty: T): T => {
-    if (!existsSync(file(name))) return empty
-    try {
-      return JSON.parse(readFileSync(file(name), 'utf8')) as T
-    } catch (error) {
-      try {
-        ctx.logger('kin').warn('state file %s could not be read (%s); starting from the default', name, (error as Error).message)
-        // Keep what could not be read: it is the only copy of what she knew, and a fresh save must not write over it.
-        renameSync(file(name), `${file(name)}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`)
-      } catch { /* a logger without exporters, or a read-only folder, must not stop the boot */ }
-      return empty
-    }
-  }
-  const save = (name: string, value: unknown) => atomicWrite(file(name), JSON.stringify(value, null, 2) + '\n')
 
-  if (!existsSync(file('persona.md'))) writeFileSync(file('persona.md'), DEFAULT_PERSONA)
+  if (!existsSync(file('persona.md'))) writeAtomic(file('persona.md'), DEFAULT_PERSONA)
   let persona = readFileSync(file('persona.md'), 'utf8')
-  // Her name is the owner's: `identity.json`, not the source. The persona writes `{{name}}` and the
-  // host fills it at read time, so renaming her does not require editing the file.
-  let identity = load<{ name?: string }>('identity.json', {})
-  const nameOf = () => (typeof identity.name === 'string' ? identity.name.trim() : '') || 'KIN'
-  const withName = (text: string) => personaText(text).replaceAll('{{name}}', nameOf())
   const sessions = load<Record<string, Conversation>>('sessions.json', {})
   const recorded = load<Record<string, number>>('recorded.json', {})
   const routes = load<Record<Lane, Route[]>>('models.json', { chat: [], task: [] })
-  // Her own words, searchable. A cache over the session logs — the logs stay the source of truth, so this can be
-  // rebuilt at any time — which is what lets compaction drop detail from the surface without losing it.
-  const search = new SearchIndex(config.dataDir)
-  ctx.effect(() => () => search.close(), 'kin search index')
-  if (!search.backfilled) {
-    void backfill(search, undefined, (message) => ctx.logger('kin').warn('%s', message))
-      .then((count) => { search.markBackfilled(); log(`search index backfilled with ${count} messages`) })
-      .catch((error: Error) => log('search backfill failed: ' + error.message))
-  }
 
   // KIN's conversations ask for `kin/chat` (preset.ts) and her helpers for `kin/task` (cordis.patch.yml);
   // this is where each walks its own route list.
-  const model = new KinModel(ctx, (lane) => routes[lane] ?? [], undefined, config.inputBudget)
+  const model = new KinModel(ctx, (lane) => routes[lane] ?? [])
   // Deletions learned in an earlier run still hold: when each was learned says which summaries were written before it.
   for (const [id, at] of Object.entries(load<Record<string, number>>('erased.json', {}))) model.erased.set(id, at)
   ctx.llm.registerAdapter([PROVIDER], model)
@@ -281,25 +304,51 @@ export function apply(ctx: Context, config: Config) {
   ctx.effect(() => () => bridge.close(), 'kin model bridge')
   const replying = new Set<string>()
   const timeline = new Timeline()
+  // Her own words, searchable. A cache over the session logs — the logs stay the source of truth, so this can be
+  // rebuilt at any time — which is what lets compaction drop detail from the surface without losing it.
+  const search = new SearchIndex(config.dataDir)
+  ctx.effect(() => () => search.close(), 'kin search index')
+  if (!search.backfilled) {
+    void backfill(search, undefined, (message) => ctx.logger('kin').warn('%s', message))
+      .then((count) => { search.markBackfilled(); log(`search index backfilled with ${count} messages`) })
+      .catch((error: Error) => log('search backfill failed: ' + error.message))
+  }
   let seen = 0
   const heartbeat = new Heartbeat(mind, () => replying.size > 0, log, config.pace,
-    async () => ctx.get('kinContact')?.reviewTargets() ?? {})
+    async () => ctx.get('kinContact')?.reviewTargets() ?? {},
+    async (eventId, changes) => { await ctx.get('kinCalendar')?.applyChanges(eventId, changes) },
+    () => {
+      const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      const activity = scanWorkspaceActivity(watchCfg)
+      return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
+    })
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
 
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids
   // her memories carry (who said it, in whose conversation) as the people they are.
   let people: People = EMPTY
-  const knowing = () => withName(persona) + '\n\n' + rosterOf(people)
+  const knowing = () => personaText(persona) + '\n\n' + rosterOf(people)
 
   // Core's reviews, diary pages and dreams are written in her voice: Core reads the persona from its own store.
+  // Serialized and deduplicated by content digest so boot + `introduce()` never race or double-sync.
+  let syncedPersonaDigest: string | undefined
+  let syncingPersona: Promise<void> = Promise.resolve()
   const syncPersona = async () => {
-    const path = join(mind.root, 'persona-policy.json')
-    const policy = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
-    writeFileSync(path, JSON.stringify({ ...policy, scope: mind.scope,
-      version: 'dsh-' + createHash('sha256').update(knowing()).digest('hex').slice(0, 12),
-      core: knowing(), voice: '', maintenance: '', requires_owner_confirmation: false,
-    }, null, 2) + '\n')
-    await mind.call('persona-save', { text: knowing() })
+    const run = syncingPersona.then(async () => {
+      const text = knowing()
+      const digest = createHash('sha256').update(text).digest('hex').slice(0, 12)
+      if (syncedPersonaDigest === digest) return
+      const path = join(mind.root, 'persona-policy.json')
+      const policy = loadJsonFile<Record<string, unknown>>(path, {}, logError)
+      writeAtomic(path, JSON.stringify({ ...policy, scope: mind.scope,
+        version: 'dsh-' + digest,
+        core: text, voice: '', maintenance: '', requires_owner_confirmation: false,
+      }, null, 2) + '\n')
+      await mind.call('persona-save', { text })
+      syncedPersonaDigest = digest
+    })
+    syncingPersona = run.catch(() => {})
+    return run
   }
 
   // Each conversation has a long-lived DSH session in her KIN workspace.
@@ -356,40 +405,23 @@ export function apply(ctx: Context, config: Config) {
   }
 
   let dimensions: Record<string, Dimension> = {}
-  const awaken = () => mind.gateInit(async () => {
-    writeModelFile(mind.modelFile, await bridge.url, bridge.key)
-    // A fresh mind's first memory is its own awakening, so it is true when recalled.
-    await mind.call('ensure-initialized', { text: '我在这台电脑上醒来了。从今天起，我住在这里。' })
-  })
-  const ready = (async () => {
-    // Waking is retried: one provider that is not reachable at boot used to reject this gate for the
-    // life of the process, and every route — her page included — waited on it until a restart.
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await awaken()
-        break
-      } catch (error) {
-        if (attempt >= 3) {
-          log(`mind did not wake after ${attempt} tries: ${(error as Error).message}`)
-          break
-        }
-        log(`mind did not wake (try ${attempt}): ${(error as Error).message}; trying again`)
-        await new Promise((settle) => setTimeout(settle, attempt * 2_000))
-      }
+  let mindInitialized = false
+  const ensureReady = createRetryable(async () => {
+    if (!mindInitialized) {
+      await mind.gateInit(async () => {
+        writeModelFile(mind.modelFile, await bridge.url, bridge.key)
+        // A fresh mind's first memory is its own awakening, so it is true when recalled.
+        await mind.call('ensure-initialized', { text: '我在这台电脑上醒来了。从今天起，我住在这里。' })
+      })
+      mindInitialized = true
     }
-    // Past the model config the rest only makes her richer, so none of it may shut her page.
-    await syncPersona().catch((error: Error) => ctx.logger('kin').warn('persona sync failed: %s', error.message))
+    await syncPersona()
     // DSH compacts KIN's conversations itself and the preset tells Core when it does, so Core need
     // not ration recall over a conversation's whole life (its 12K-token cap would end recall for good).
     await mind.call('configure-memory', { native_window_context: true })
-      .catch((error: Error) => ctx.logger('kin').warn('memory config failed: %s', error.message))
     // Restore the addresses of established chats before her first contact round; no old message is replayed.
-    try {
-      for (const [key, entry] of Object.entries(load<Record<string, Omit<Conversation, 'sessionId'> & { title: string }>>('conversation-import.json', {}))) {
-        if (!sessions[key]) await conversation(key, entry)
-      }
-    } catch (error) {
-      ctx.logger('kin').warn('conversation import failed: %s', (error as Error).message)
+    for (const [key, entry] of Object.entries(load<Record<string, Omit<Conversation, 'sessionId'> & { title: string }>>('conversation-import.json', {}))) {
+      if (!sessions[key]) await conversation(key, entry)
     }
     // What a previous run left half done is settled before her state is read and her minute starts.
     const loadDimensions = async () => {
@@ -397,20 +429,65 @@ export function apply(ctx: Context, config: Config) {
       dimensions = Object.fromEntries(Object.entries(state.dimensions as Record<string, Dimension>)
         .map(([key, value]) => [key, { label: value.label, baseline: value.baseline }]))
     }
-    // Her first state is read now rather than after recovery: a recovery pass takes seconds and used to
-    // hold every route — her chat included — behind it after each restart. The minute starts when it is done.
-    await loadDimensions().catch((error: Error) => ctx.logger('kin').warn('state read failed: %s', error.message))
-    void heartbeat.start(loadDimensions).catch((error: Error) => ctx.logger('kin').warn('heartbeat did not start: %s', error.message))
+    let loadedDimensions = false
+    await heartbeat.start(async () => { await loadDimensions(); loadedDimensions = true })
+      .catch((error: Error) => logWarn('heartbeat did not start: ' + error.message))
+    if (!loadedDimensions) await loadDimensions()
     void getCatalog().catch(() => {})
-  })()
-  ready.catch((error) => ctx.logger('kin').warn('mind is not ready: %s', error.message))
+  }, (error) => logWarn('mind is not ready: ' + error.message))
+  void ensureReady().catch(() => {})
+
+  // What each session's context blocks rest on (memories and their sources), scanned incrementally from
+  // the session log. Deletion reaches these blocks and checkpoints too: Core is asked before turns and
+  // before idle/manual/overflow compaction so erased memories are redacted before reaching any model.
+  const scanned = new Map<string, { seq: number; ids: Set<string> }>()
+  const rest = (ids: Set<string>, session: Session, event: SessionEvent | undefined) => {
+    if (event?.type === 'user/message' && event.data.source.kind === 'kin-context') {
+      for (const id of event.data.source.rests ?? []) ids.add(id)
+    } else if (event?.type === 'compaction/start') {
+      model.summaries.set(event.data.compactionId, { at: new Date(event.time).getTime(), rests: new Set() })
+    } else if (event?.type === 'compaction/summary') {
+      const summary = model.summaries.get(event.data.compactionId)
+      for (const seq of summary ? event.data.shadowedSeqs : []) {
+        const replaced = session.eventAt(seq)
+        const source = replaced?.type === 'user/message' ? replaced.data.source : undefined
+        const from = source?.kind === 'kin-context' ? source.rests : source?.kind === 'compact-checkpoint' ? model.summaries.get(source.compactionId)?.rests : undefined
+        for (const id of from ?? []) summary!.rests.add(id)
+      }
+    }
+  }
+  const restsOf = (session: Session): ReadonlySet<string> => {
+    let entry = scanned.get(session.id)
+    const end = Number(session.seq)
+    if (!entry || end < entry.seq) scanned.set(session.id, entry = { seq: 0, ids: new Set() })
+    for (let seq = entry.seq; seq < end; seq++) rest(entry.ids, session, session.eventAt(SessionSeq(seq)))
+    entry.seq = end
+    return entry.ids
+  }
+  const forgot = (ids: readonly string[]) => {
+    if (!ids.length) return
+    const at = Date.now()
+    for (const id of ids) model.erased.set(id, at)
+    save('erased.json', Object.fromEntries(model.erased))
+  }
+  const forget = async (session: Session) => {
+    const ids = [...restsOf(session)].filter((id) => !model.erased.has(id))
+    if (!ids.length) return
+    const { deleted } = await mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: ids })
+    if (deleted.length) {
+      forgot(deleted)
+      // Ensure a compaction started immediately afterwards gets compaction/start.time > erasedAt
+      // so the freshly built redacted checkpoint is not treated as stale.
+      const at = Math.max(...deleted.map((id) => model.erased.get(id) ?? 0))
+      if (Date.now() <= at) await new Promise((resolve) => setTimeout(resolve, Math.max(2, at - Date.now() + 2)))
+    }
+  }
 
   ctx.provide('kin', {
     mind,
     search,
     dataDir: config.dataDir,
     persona: knowing,
-    nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
     intimacy: (channel, recipient) => blockFor(loadIntimacy(config.dataDir), { channel, recipient }, OWNER),
     observe(said) {
       // A number that did not move must never cost a turn: any failure here leaves the file as it was.
@@ -420,21 +497,16 @@ export function apply(ctx: Context, config: Config) {
         if (JSON.stringify(after) !== JSON.stringify(before)) writeIntimacy(config.dataDir, after)
       } catch { /* the numbers can be rebuilt from the conversation; the turn cannot */ }
     },
+    nameOf: (id) => (id === KIN ? '你' : callOf(people, id)),
     dimensions: () => dimensions,
     channelOf: (sessionId) => Object.values(sessions).find((entry) => entry.sessionId === sessionId)?.channel ?? 'app',
     scopeOf(sessionId) {
-      const found = Object.entries(sessions).find(([, entry]) => entry.sessionId === sessionId)
-      if (found) {
-        const [key, entry] = found
-        return { channel: entry.channel, recipient_person_id: entry.recipient ?? OWNER, conversation_key: key }
-      }
-      // A session KIN never opened (a plugin's review run, a chat started in the harness UI) is not one of her known
-      // conversations: it keeps its own scope, so what it says is remembered without being read back as a talk with
-      // the owner. Nothing disappears, and nothing is attributed to the wrong conversation.
-      return { channel: 'app', recipient_person_id: OWNER, conversation_key: 'session:' + (sessionId || 'unknown') }
+      const [key, entry] = Object.entries(sessions).find(([, entry]) => entry.sessionId === sessionId) ?? ['app', { channel: 'app' }]
+      return { channel: entry.channel, recipient_person_id: entry.recipient ?? OWNER, conversation_key: key }
     },
     recorded: (sessionId) => recorded[sessionId] ?? 0,
     markRecorded(sessionId, seq) {
+      if (seq <= (recorded[sessionId] ?? 0)) return
       recorded[sessionId] = seq
       save('recorded.json', recorded)
     },
@@ -446,62 +518,68 @@ export function apply(ctx: Context, config: Config) {
     timeline,
     seen: () => seen,
     erased: model.erased,
-    forgot(ids) {
-      if (!ids.length) return
-      for (const id of ids) model.erased.set(id, Date.now())
-      save('erased.json', Object.fromEntries(model.erased))
-    },
+    forgot,
+    restsOf,
+    forget,
     summaries: model.summaries,
     replyTargets: model.replyTargets,
+    lastSources: model.lastSources,
+    stepNotes: model.stepNotes,
+    lastSilentNote: model.lastSilentNote,
   } satisfies Kin)
 
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
     status, headers: { 'content-type': 'application/json; charset=utf-8' },
   })
-  const route = (path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>) =>
+  const route = (path: string, handlers: Partial<Record<'GET' | 'POST', Handler>>, options?: { allowBeforeReady?: boolean }) =>
     ctx.effect(() => ctx.connection.fetch.register({
       path, methods: Object.keys(handlers) as ('GET' | 'POST')[], requestBody: 'buffered',
       async fetch(request) {
         try {
-          await ready
+          if (!options?.allowBeforeReady && !READY_EXEMPT_ROUTES.has(path)) await ensureReady()
           const answer = await handlers[request.method as 'GET' | 'POST']!(request)
           return answer instanceof Response ? answer : json(answer)
         } catch (error) {
-          return json({ error: (error as Error).message }, 500)
+          const status = typeof (error as { status?: unknown })?.status === 'number'
+            ? (error as { status: number }).status
+            : 500
+          return json({ error: (error as Error).message }, status)
         }
       },
     }), 'kin route ' + path)
-  const body = async <T>(request: Request) => (await request.json()) as Partial<T>
+  const body = async <T>(request: Request) => {
+    let parsed: unknown
+    try {
+      parsed = await request.json()
+    } catch {
+      throw new BadRequestError('请求体不是合法的 JSON')
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new BadRequestError('请求体需要是一个 JSON 对象')
+    }
+    return parsed as Partial<T>
+  }
 
   // 此刻: how she is, what is on her mind, what she wants, and the conversation with her.
   route('/api/kin/home', {
     GET: async () => {
       // Her page asks only while it is open and in front (client/api.ts), so asking is the owner being there.
       seen = Date.now()
-      const [overview, read, liveness] = await Promise.all([
-        mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page' }), mind.call('liveness-facts'),
+      const [overview, read, liveness, plans] = await Promise.all([
+        mind.call('state-overview', { query: '' }), mind.call('read', { projection: 'page' }), mind.call('liveness-facts'), mind.call('autonomous-plans', { status: 'active' }),
       ])
       return {
-        overview, state: read.state, drives: read.drives, liveness, name: nameOf(),
+        overview, state: read.state, drives: read.drives, liveness, plans: plans.plans,
         // When she means to think things over again: her own choice in her last review.
         heartbeat: heartbeat.beats, nextReview: read.memory?.review ?? null, chat: sessions['app'] ?? null,
       }
     },
   })
 
-  // Her plans are the 小世界 tab's own read: tens of kilobytes the chat column never shows, so they stay out
-  // of the state the page polls every minute.
-  route('/api/kin/plans', {
-    GET: async () => {
-      const plans = await mind.call<{ plans: unknown[] }>('autonomous-plans', { status: 'active' })
-      return { plans: plans.plans }
-    },
-  })
-
   // The desktop conversation with KIN, talked to in KIN's own chat box (decoupled from slow home state reads).
   route('/api/kin/chat', {
-    GET: () => (sessions['app'] ? Promise.resolve(sessions['app']) : conversation('app', { channel: 'app', title: `和 ${nameOf()} 的聊天` })),
-    POST: () => conversation('app', { channel: 'app', title: `和 ${nameOf()} 的聊天` }),
+    GET: () => (sessions['app'] ? Promise.resolve(sessions['app']) : conversation('app', { channel: 'app', title: '和 KIN 的聊天' })),
+    POST: () => conversation('app', { channel: 'app', title: '和 KIN 的聊天' }),
   })
 
   // Her inner world. Diary replies and sealed letters are the owner's own words, kept as such.
@@ -530,19 +608,642 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/letters/read', {
     POST: async (request) => {
       const { id } = await body<{ id: string }>(request)
-      if (!id) throw new Error('没说要拆哪一封')
+      if (!id) throw new BadRequestError('没说要拆哪一封')
       return mind.call('letter-read', { id })
+    },
+  })
+  const isUnknownAction = (error: unknown) => {
+    const msg = error instanceof Error ? error.message : String(error)
+    const detail = (error as { detail?: { error?: string; code?: string } })?.detail
+    return /unknown host action/i.test(msg) || detail?.error === 'ValueError'
+  }
+  const countMemes = () => {
+    const raw = loadJsonFile<unknown>(join(config.dataDir, 'memes', 'index.json'), null)
+    if (Array.isArray(raw)) return raw.length
+    if (raw && typeof raw === 'object') {
+      const items = (raw as { items?: unknown }).items
+      if (Array.isArray(items)) return items.length
+      if (items && typeof items === 'object') {
+        return Object.values(items as Record<string, { state?: string }>).filter((m) => !m?.state || m.state === 'active').length
+      }
+    }
+    return 0
+  }
+  const normalizeWindowNotes = (raw: unknown, fallbackEnabled = false) => {
+    const rec = (raw && typeof raw === 'object' ? raw : {}) as {
+      enabled?: boolean
+      notes?: Record<string, unknown>[]
+      items?: Record<string, unknown>[]
+      total?: number
+    }
+    const list = Array.isArray(rec.notes) ? rec.notes : Array.isArray(rec.items) ? rec.items : []
+    const notes = list.map((item) => ({
+      id: String(item.id ?? item.source_id ?? ''),
+      summary: String(item.summary ?? item.text ?? ''),
+      created_at: String(item.created_at ?? item.at ?? ''),
+      ...(item.conversation_id ? { conversation_id: String(item.conversation_id) } : {}),
+      ...(typeof item.exchanges === 'number' ? { exchanges: item.exchanges } : {}),
+    })).filter((n) => n.id || n.summary)
+    return {
+      enabled: typeof rec.enabled === 'boolean' ? rec.enabled : fallbackEnabled,
+      notes,
+      total: typeof rec.total === 'number' ? rec.total : notes.length,
+    }
+  }
+  const fetchWindowNotes = async (limit = 30) => {
+    try {
+      const answer = await mind.call('window-notes-list', { limit })
+      return normalizeWindowNotes(answer)
+    } catch (error) {
+      if (!isUnknownAction(error)) throw error
+      const settingsRead = await mind.call('read', { projection: 'settings' }).catch(() => ({}))
+      const enabled = (settingsRead as { memory?: { settings?: { window_notes?: boolean } } })?.memory?.settings?.window_notes === true
+      return { enabled, notes: [], total: 0 }
+    }
+  }
+  const normalizeExploreControls = (rawControls: unknown, readState: unknown) => {
+    const ctrl = (rawControls && typeof rawControls === 'object' ? rawControls : {}) as Record<string, unknown>
+    const habits = ((readState as { conversation_habits?: { preferences?: Record<string, unknown> } } | undefined)
+      ?.conversation_habits?.preferences ?? {}) as Record<string, unknown>
+    const rawDirections = ctrl.directions ?? habits.exploration_directions
+    const directions = Array.isArray(rawDirections)
+      ? rawDirections.map((v) => String(v ?? '').trim()).filter(Boolean)
+      : []
+    const rawInterests = Array.isArray(ctrl.interests) ? ctrl.interests : []
+    const interests = rawInterests.flatMap((entry) => {
+      if (!entry || typeof entry !== 'object') return []
+      const e = entry as Record<string, unknown>
+      const tag = String(e.tag ?? e.topic ?? e.name ?? '').trim()
+      if (!tag) return []
+      return [{
+        tag,
+        kind: String(e.kind ?? 'interest'),
+        strength: typeof e.strength === 'number' && Number.isFinite(e.strength) ? e.strength : 0.5,
+      }]
+    })
+    return {
+      paused: typeof ctrl.paused === 'boolean' ? ctrl.paused : habits.exploration_paused === true,
+      directions,
+      frequency: typeof ctrl.frequency === 'string' && ctrl.frequency.trim()
+        ? ctrl.frequency
+        : typeof habits.exploration_frequency === 'string' && habits.exploration_frequency.trim()
+          ? habits.exploration_frequency
+          : 'normal',
+      minIntervalMinutes: typeof ctrl.minIntervalMinutes === 'number' && Number.isFinite(ctrl.minIntervalMinutes)
+        ? ctrl.minIntervalMinutes
+        : typeof ctrl.min_interval_minutes === 'number' && Number.isFinite(ctrl.min_interval_minutes)
+          ? ctrl.min_interval_minutes
+          : typeof habits.exploration_min_interval_minutes === 'number' && Number.isFinite(habits.exploration_min_interval_minutes)
+            ? habits.exploration_min_interval_minutes
+            : 0,
+      interests,
+    }
+  }
+  const parseChatToolJson = (answer: { content?: { type?: string; text?: string }[] } | undefined): unknown => {
+    const text = answer?.content?.find((b) => b.type === 'text' && b.text)?.text
+    if (!text) return null
+    try { return JSON.parse(text) } catch { return null }
+  }
+
+  const IMPRESSION_BUCKETS = new Set(['fact', 'preference', 'dated_cue', 'recent'])
+  const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+  const isValidIsoDate = (value: string) => {
+    if (!ISO_DATE_RE.test(value)) return false
+    const [year, month, day] = value.split('-').map(Number)
+    const date = new Date(Date.UTC(year!, month! - 1, day!))
+    return date.getUTCFullYear() === year && date.getUTCMonth() === month! - 1 && date.getUTCDate() === day
+  }
+  const impressionPeopleArg = () => people.people.map((person) => ({ id: person.id, name: personNameOf(person) }))
+  const normalizeImpressionItem = (raw: unknown, fallbackPersonId: string) => {
+    const item = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const rawBucket = typeof item.bucket === 'string' ? item.bucket : ''
+    const bucket = IMPRESSION_BUCKETS.has(rawBucket) ? rawBucket as 'fact' | 'preference' | 'dated_cue' | 'recent' : 'fact'
+    const asOf = typeof item.as_of === 'string' && item.as_of.trim()
+      ? item.as_of.trim()
+      : typeof item.asOf === 'string' && item.asOf.trim()
+        ? item.asOf.trim()
+        : null
+    const expiresAt = typeof item.expires_at === 'string' && item.expires_at.trim()
+      ? item.expires_at.trim()
+      : typeof item.expiresAt === 'string' && item.expiresAt.trim()
+        ? item.expiresAt.trim()
+        : null
+    const recallHint = typeof item.recall_hint === 'string' && item.recall_hint.trim()
+      ? item.recall_hint.trim()
+      : typeof item.recallHint === 'string' && item.recallHint.trim()
+        ? item.recallHint.trim()
+        : null
+    return {
+      id: String(item.id ?? ''),
+      personId: String(item.person_id ?? item.personId ?? fallbackPersonId),
+      bucket,
+      text: typeof item.text === 'string' ? item.text : '',
+      asOf,
+      expiresAt,
+      recallHint,
+      basis: typeof item.basis === 'string' && item.basis ? item.basis : 'observed',
+      updatedAt: typeof item.updated_at === 'string'
+        ? item.updated_at
+        : typeof item.updatedAt === 'string'
+          ? item.updatedAt
+          : '',
+    }
+  }
+  const normalizePersonImpression = (raw: unknown, fallbackBudget = 800, fallbackPersonId = '') => {
+    const entry = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const personId = String(entry.person_id ?? entry.personId ?? fallbackPersonId)
+    const rendered = typeof entry.rendered === 'string' ? entry.rendered : ''
+    const rawItems = Array.isArray(entry.items) ? entry.items : []
+    return {
+      personId,
+      name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : callOf(people, personId),
+      revision: typeof entry.revision === 'number' && Number.isFinite(entry.revision) ? entry.revision : 0,
+      refreshedAt: typeof entry.refreshed_at === 'string'
+        ? entry.refreshed_at
+        : typeof entry.refreshedAt === 'string'
+          ? entry.refreshedAt
+          : null,
+      dirty: Boolean(entry.dirty),
+      charCount: typeof entry.char_count === 'number' && Number.isFinite(entry.char_count)
+        ? entry.char_count
+        : typeof entry.charCount === 'number' && Number.isFinite(entry.charCount)
+          ? entry.charCount
+          : rendered.length,
+      budget: typeof entry.budget === 'number' && Number.isFinite(entry.budget) ? entry.budget : fallbackBudget,
+      rendered,
+      items: rawItems.map((item) => normalizeImpressionItem(item, personId)),
+    }
+  }
+  const normalizeImpressionsResponse = (raw: unknown) => {
+    const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const budget = typeof rec.budget === 'number' && Number.isFinite(rec.budget) ? rec.budget : 800
+    const rawPeople = Array.isArray(rec.people) ? rec.people : []
+    return {
+      enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+      budget,
+      people: rawPeople.map((entry) => normalizePersonImpression(entry, budget)),
+    }
+  }
+  const fetchImpressions = async () => {
+    try {
+      const raw = await mind.call('person-impressions-list', { people: impressionPeopleArg() })
+      if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { people?: unknown }).people)) return null
+      return normalizeImpressionsResponse(raw)
+    } catch (error) {
+      if (isUnknownAction(error)) return null
+      throw error
+    }
+  }
+
+  route('/api/kin/world/summary', {
+    GET: async () => {
+      const [diaryRes, dreamsRes, lettersRes, wanderRes, creationsRes, windowNotesRes, impressionsRes] = await Promise.allSettled([
+        mind.call('diary', { limit: 1, cursor: 0 }),
+        mind.call('dreams', { limit: 1, cursor: 0 }),
+        mind.call('letters'),
+        mind.call('explorations', { limit: 1, cursor: 0 }),
+        mind.call('creations', { limit: 24 }),
+        fetchWindowNotes(1),
+        fetchImpressions().catch(() => null),
+      ])
+      const summary: Record<string, unknown> = {
+        memes: { count: countMemes() },
+      }
+      if (diaryRes.status === 'fulfilled' && diaryRes.value) {
+        const d = diaryRes.value as { entries?: { at?: string }[]; total?: number }
+        const entries = Array.isArray(d.entries) ? d.entries : []
+        summary.diary = {
+          count: typeof d.total === 'number' ? d.total : entries.length,
+          ...(entries[0]?.at ? { latest: entries[0].at } : {}),
+        }
+      }
+      if (dreamsRes.status === 'fulfilled' && dreamsRes.value) {
+        const d = dreamsRes.value as { dreams?: { at?: string }[]; total?: number }
+        const dreams = Array.isArray(d.dreams) ? d.dreams : []
+        summary.dreams = {
+          count: typeof d.total === 'number' ? d.total : dreams.length,
+          ...(dreams[0]?.at ? { latest: dreams[0].at } : {}),
+        }
+      }
+      if (lettersRes.status === 'fulfilled' && lettersRes.value) {
+        const items = Array.isArray((lettersRes.value as { items?: unknown[] }).items)
+          ? (lettersRes.value as { items: { state?: string; unlock_at?: string }[] }).items
+          : []
+        const now = Date.now()
+        let pending = 0, ready = 0, opened = 0
+        for (const item of items) {
+          if (item.state === 'opened') opened++
+          else if (item.unlock_at && Date.parse(item.unlock_at) <= now) ready++
+          else pending++
+        }
+        summary.letters = { pending, ready, opened }
+      }
+      if (wanderRes.status === 'fulfilled' && wanderRes.value) {
+        const w = wanderRes.value as { activities?: { at?: string }[]; total?: number }
+        const activities = Array.isArray(w.activities) ? w.activities : []
+        summary.wander = {
+          count: typeof w.total === 'number' ? w.total : activities.length,
+          ...(activities[0]?.at ? { latest: activities[0].at } : {}),
+        }
+      }
+      if (creationsRes.status === 'fulfilled' && creationsRes.value) {
+        const list = Array.isArray((creationsRes.value as { creations?: unknown[] }).creations)
+          ? (creationsRes.value as { creations: { finished_at?: string }[] }).creations
+          : []
+        const now = Date.now()
+        const fresh = list.some((c) => {
+          const ts = Date.parse(c.finished_at ?? '')
+          return Number.isFinite(ts) && now - ts < 72 * 3_600_000
+        })
+        summary.creations = { count: list.length, fresh }
+      }
+      if (windowNotesRes.status === 'fulfilled' && windowNotesRes.value) {
+        summary.windowNotes = { count: windowNotesRes.value.total, enabled: windowNotesRes.value.enabled }
+      }
+      if (impressionsRes.status === 'fulfilled' && impressionsRes.value) {
+        const imp = impressionsRes.value
+        const count = imp.people.reduce((sum, person) => sum + person.items.length, 0)
+        const peopleCount = imp.people.filter((person) => person.items.length > 0 || person.rendered.trim().length > 0).length
+        summary.impressions = { count, peopleCount, enabled: imp.enabled }
+      }
+      return summary
+    },
+  })
+  route('/api/kin/impressions', {
+    GET: async () => {
+      const result = await fetchImpressions()
+      return result ?? { enabled: false, budget: 800, people: [] }
+    },
+  })
+  route('/api/kin/impressions/edit', {
+    POST: async (request) => {
+      const payload = await body<{
+        action?: 'upsert' | 'delete'
+        personId?: string
+        id?: string
+        bucket?: 'fact' | 'preference' | 'dated_cue' | 'recent'
+        text?: string
+        asOf?: string | null
+        expiresAt?: string | null
+        recallHint?: string | null
+      }>(request)
+      const action = payload.action
+      if (action !== 'upsert' && action !== 'delete') {
+        throw new BadRequestError('不支持的印象操作')
+      }
+      const personId = typeof payload.personId === 'string' ? payload.personId.trim() : ''
+      if (!personId || personId.length > 80) {
+        throw new BadRequestError('缺少有效的联系人编号')
+      }
+      const runEdit = (args: Record<string, unknown>) => mind.call('person-impressions-edit', args).catch((error: unknown) => {
+        if (error instanceof MindError && error.detail.error === 'ValueError' && !/unknown host action/i.test(error.message)) {
+          throw new BadRequestError(error.detail.code || error.message)
+        }
+        throw error
+      })
+      if (action === 'delete') {
+        const cleanId = typeof payload.id === 'string' ? payload.id.trim() : ''
+        if (!cleanId) throw new BadRequestError('缺少要删除的印象编号')
+        const answer = await runEdit({
+          action: 'delete',
+          person_id: personId,
+          id: cleanId,
+          name: callOf(people, personId),
+        })
+        const rawPerson = answer && typeof answer === 'object' && 'person' in answer && (answer as { person?: unknown }).person
+          ? (answer as { person: unknown }).person
+          : answer
+        return { ok: true, person: normalizePersonImpression(rawPerson, 800, personId) }
+      }
+      const bucket = typeof payload.bucket === 'string' ? payload.bucket : ''
+      if (!IMPRESSION_BUCKETS.has(bucket)) {
+        throw new BadRequestError('印象分类必须是 fact、preference、dated_cue 或 recent')
+      }
+      if (typeof payload.text !== 'string') {
+        throw new BadRequestError('印象内容不能为空')
+      }
+      const cleanText = payload.text.trim()
+      if (!cleanText || cleanText.length > 300) {
+        throw new BadRequestError('印象内容不能为空且不超过 300 字')
+      }
+      let cleanId: string | undefined
+      if (payload.id !== undefined && payload.id !== null) {
+        if (typeof payload.id !== 'string') throw new BadRequestError('印象编号格式不对')
+        cleanId = payload.id.trim() || undefined
+      }
+      let cleanAsOf: string | null | undefined
+      if (payload.asOf !== undefined) {
+        if (payload.asOf === null) cleanAsOf = null
+        else if (typeof payload.asOf !== 'string') throw new BadRequestError('日期格式需为 YYYY-MM-DD')
+        else {
+          const trimmed = payload.asOf.trim()
+          if (trimmed && !isValidIsoDate(trimmed)) throw new BadRequestError('日期格式需为 YYYY-MM-DD')
+          cleanAsOf = trimmed || null
+        }
+      }
+      let cleanExpiresAt: string | null | undefined
+      if (payload.expiresAt !== undefined) {
+        if (payload.expiresAt === null) cleanExpiresAt = null
+        else if (typeof payload.expiresAt !== 'string') throw new BadRequestError('过期日期格式需为 YYYY-MM-DD')
+        else {
+          const trimmed = payload.expiresAt.trim()
+          if (trimmed && !isValidIsoDate(trimmed)) throw new BadRequestError('过期日期格式需为 YYYY-MM-DD')
+          cleanExpiresAt = trimmed || null
+        }
+      }
+      let cleanRecallHint: string | null | undefined
+      if (payload.recallHint !== undefined) {
+        if (payload.recallHint === null) cleanRecallHint = null
+        else if (typeof payload.recallHint !== 'string') throw new BadRequestError('检索线索格式不对')
+        else {
+          const trimmed = payload.recallHint.trim()
+          if (trimmed.length > 80) throw new BadRequestError('检索线索不能超过 80 字')
+          cleanRecallHint = trimmed || null
+        }
+      }
+      const answer = await runEdit({
+        action: 'upsert',
+        person_id: personId,
+        name: callOf(people, personId),
+        bucket,
+        text: cleanText,
+        ...(cleanId ? { id: cleanId } : {}),
+        ...(cleanAsOf !== undefined ? { as_of: cleanAsOf } : {}),
+        ...(cleanExpiresAt !== undefined ? { expires_at: cleanExpiresAt } : {}),
+        ...(cleanRecallHint !== undefined ? { recall_hint: cleanRecallHint } : {}),
+      })
+      const rawPerson = answer && typeof answer === 'object' && 'person' in answer && (answer as { person?: unknown }).person
+        ? (answer as { person: unknown }).person
+        : answer
+      return { ok: true, person: normalizePersonImpression(rawPerson, 800, personId) }
+    },
+  })
+  route('/api/kin/impressions/refresh', {
+    POST: async (request) => {
+      const raw = await request.text()
+      let payload: Partial<{ personId?: string }> = {}
+      if (raw.trim()) {
+        let parsed: unknown
+        try { parsed = JSON.parse(raw) } catch { throw new BadRequestError('请求体不是合法的 JSON') }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new BadRequestError('请求体需要是一个 JSON 对象')
+        }
+        payload = parsed as Partial<{ personId?: string }>
+      }
+      let personId: string | undefined
+      if (payload.personId !== undefined && payload.personId !== null && payload.personId !== '') {
+        if (typeof payload.personId !== 'string' || !payload.personId.trim() || payload.personId.trim().length > 80) {
+          throw new BadRequestError('联系人编号格式不对')
+        }
+        personId = payload.personId.trim()
+      }
+      const answer = await mind.run<{ refreshed?: unknown; skipped?: unknown }>('person-impressions-refresh', {
+        ...(personId ? { person_id: personId } : {}),
+        people: impressionPeopleArg(),
+        force: true,
+      })
+      const refreshed = Array.isArray(answer?.refreshed) ? answer.refreshed.map(String) : []
+      const skipped = Array.isArray(answer?.skipped) ? answer.skipped.map(String) : []
+      return { ok: true, refreshed, skipped }
+    },
+  })
+  route('/api/kin/window-notes', {
+    GET: async () => {
+      const { enabled, notes } = await fetchWindowNotes(30)
+      return { enabled, notes }
+    },
+  })
+  route('/api/kin/memories/topics', {
+    GET: async () => {
+      const scope = { recipient_person_id: OWNER, conversation_key: 'app' }
+      const answer = await mind.call<{ isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
+        name: 'browse_topics', arguments: {}, ...scope,
+      })
+      if (answer?.isError) return { topics: [] }
+      const parsed = parseChatToolJson(answer)
+      const rawItems = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray((parsed as { items?: unknown[] } | null)?.items)
+          ? (parsed as { items: Record<string, unknown>[] }).items
+          : Array.isArray((parsed as { topics?: unknown[] } | null)?.topics)
+            ? (parsed as { topics: Record<string, unknown>[] }).topics
+            : []
+      const topics = rawItems.flatMap((entry) => {
+        if (!entry || typeof entry !== 'object') return []
+        const e = entry as Record<string, unknown>
+        const id = String(e.id ?? '').trim()
+        const title = String(e.title ?? e.name ?? e.topic ?? id).trim()
+        if (!id && !title) return []
+        const count = typeof e.member_count === 'number' ? e.member_count
+          : Array.isArray(e.members) ? e.members.length
+            : typeof e.count === 'number' ? e.count : undefined
+        const updated_at = typeof e.updated_at === 'string' ? e.updated_at
+          : typeof e.created_at === 'string' ? e.created_at : undefined
+        const kind = typeof e.kind === 'string' ? e.kind : undefined
+        return [{
+          id: id || title,
+          title,
+          ...(count !== undefined ? { count } : {}),
+          ...(updated_at ? { updated_at } : {}),
+          ...(kind ? { kind } : {}),
+        }]
+      })
+      return { topics }
+    },
+  })
+  route('/api/kin/memories/action', {
+    POST: async (request) => {
+      const { action, id, kind, reason } = await body<{
+        action: 'quiet' | 'unquiet' | 'memorable' | 'delete'
+        id: string
+        kind?: string
+        reason?: string
+      }>(request)
+      const cleanId = typeof id === 'string' ? id.trim() : ''
+      if (!cleanId) throw new BadRequestError('缺少记忆编号')
+      if (!action || !['quiet', 'unquiet', 'memorable', 'delete'].includes(action)) {
+        throw new BadRequestError('不支持的记忆操作')
+      }
+      const note = typeof reason === 'string' ? reason.trim().slice(0, 600) : ''
+      const scope = { channel: 'app', recipient_person_id: OWNER, conversation_key: 'app' }
+      if (action === 'quiet' || action === 'unquiet') {
+        // Pre-validate item existence before ingesting so invalid IDs never leave orphan memories.
+        if (cleanId.startsWith('graph_')) {
+          await mind.call('graph-detail', { identifier: cleanId })
+        } else {
+          const probe = await mind.call<{ isError?: boolean; content?: { text?: string }[] }>('chat-tool', {
+            name: 'read_memory', arguments: { record_id: cleanId, length: 1 }, ...scope,
+          })
+          if (probe?.isError) throw new BadRequestError(probe.content?.[0]?.text ?? '没找到这条记忆')
+        }
+        if (action === 'quiet') {
+          await mind.call('configure-memory', { recall_quiet_marks: true }).catch(() => {})
+        }
+        const quiet = action === 'quiet'
+        const ownerReason = note || (quiet ? '这条旧事以后不用主动提起' : '这条旧事以后可以正常提起')
+        const { source_id } = await mind.call<{ source_id: string }>('ingest', {
+          id: `memory-quiet:${randomUUID()}`,
+          text: `${ownerReason}（${cleanId}）`,
+          at: new Date().toISOString(),
+          session: sessions['app']?.sessionId,
+          speaker_person_id: OWNER,
+          ...scope,
+        })
+        const answer = await mind.call<{ isError?: boolean; content?: { text?: string }[] }>('chat-tool', {
+          name: 'set_memory_quiet',
+          arguments: {
+            request: {
+              command_id: 'quiet:' + randomUUID(),
+              item_id: cleanId,
+              quiet,
+              evidence_ids: [source_id],
+              reason: ownerReason,
+            },
+          },
+          ...scope,
+        })
+        if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '操作失败')
+        return { ok: true, action, id: cleanId, quiet }
+      }
+      if (action === 'memorable') {
+        const answer = await mind.call<{ isError?: boolean; content?: { text?: string }[] }>('chat-tool', {
+          name: 'mark_memorable',
+          arguments: {
+            evidence_ids: [cleanId],
+            reason: note || '小光想把这条记在心上',
+          },
+          ...scope,
+        })
+        if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '标记失败')
+        return { ok: true, action, id: cleanId }
+      }
+      // action === 'delete': delete in Core (reaching all derived layers) and immediately mark erased in host sessions.
+      let erasedResult: { source_ids?: string[] } | undefined
+      try {
+        erasedResult = await mind.call('erase-memory', {
+          id: cleanId,
+          ...(typeof kind === 'string' && kind.trim() ? { kind: kind.trim() } : {}),
+          ...(note ? { reason: note } : {}),
+        })
+      } catch (error) {
+        if (!isUnknownAction(error)) throw error
+        const answer = await mind.call<{ isError?: boolean; content?: { type?: string; text?: string }[] }>('chat-tool', {
+          name: 'delete_memory',
+          arguments: { object_id: cleanId },
+          ...scope,
+        })
+        if (answer?.isError) throw new BadRequestError(answer.content?.[0]?.text ?? '删除失败')
+        const parsed = parseChatToolJson(answer)
+        if (parsed && typeof parsed === 'object') erasedResult = parsed as { source_ids?: string[] }
+      }
+      const erasedIds = [
+        cleanId,
+        ...(Array.isArray(erasedResult?.source_ids) ? erasedResult!.source_ids.filter((v): v is string => typeof v === 'string' && Boolean(v)) : []),
+      ]
+      forgot(erasedIds)
+      heartbeat.nudge()
+      return { ok: true, action: 'delete', id: cleanId, deleted: true }
     },
   })
   route('/api/kin/explore', {
     GET: async () => {
-      const [read, plans, explorations] = await Promise.all([
-        mind.call('read', { projection: 'page', include_cadence: true, include_findings: true }), mind.call('autonomous-plans', { status: 'active' }), mind.call('explorations', { limit: 20 }),
+      const [read, plans, explorations, rawControls] = await Promise.all([
+        mind.call('read', { projection: 'page', include_cadence: true, include_findings: true }),
+        mind.call('autonomous-plans', { status: 'active' }),
+        mind.call('explorations', { limit: 20 }),
+        mind.call('explore-controls', { action: 'read' }).catch(() => null),
       ])
       return {
         wishes: (read.state.desires as { kind?: string }[]).filter((wish) => wish.kind === 'explore'),
         explorations: explorations.activities, findings: read.findings, cadence: read.exploration_cadence, plans: plans.plans,
+        controls: normalizeExploreControls(rawControls, read.state),
       }
+    },
+  })
+  route('/api/kin/explore/workspace', {
+    GET: async () => {
+      const watchCfg = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      const activity = scanWorkspaceActivity(watchCfg)
+      return {
+        ...watchCfg,
+        rootStatus: watchCfg.roots.map(rootStatus),
+        activity,
+      }
+    },
+    POST: async (request) => {
+      const current = normalizeWorkspaceConfig(load<WorkspaceWatchConfig>(WORKSPACE_WATCH_FILE, DEFAULT_WORKSPACE_WATCH))
+      const patch = await body<Partial<WorkspaceWatchConfig>>(request)
+      const next = normalizeWorkspaceConfig({
+        enabled: patch.enabled ?? current.enabled,
+        roots: patch.roots ?? current.roots,
+        windowHours: patch.windowHours ?? current.windowHours,
+      })
+      save(WORKSPACE_WATCH_FILE, next)
+      return {
+        ...next,
+        rootStatus: next.roots.map(rootStatus),
+        activity: scanWorkspaceActivity(next),
+      }
+    },
+  })
+  route('/api/kin/explore/controls', {
+    POST: async (request) => {
+      const payload = await body<{
+        paused?: boolean
+        directions?: string[]
+        frequency?: string
+        minIntervalMinutes?: number
+      }>(request)
+      const preferences: Record<string, unknown> = {}
+      const notes: string[] = []
+      if (payload.paused !== undefined) {
+        if (typeof payload.paused !== 'boolean') throw new BadRequestError('paused 需要是布尔值')
+        preferences.exploration_paused = payload.paused
+        notes.push(payload.paused ? '这阵子先暂停出门探索' : '可以恢复出门探索')
+      }
+      if (payload.directions !== undefined) {
+        if (!Array.isArray(payload.directions) || payload.directions.length > 12 || payload.directions.some((d) => typeof d !== 'string' || d.length > 400)) {
+          throw new BadRequestError('探索方向最多 12 条短词')
+        }
+        const cleaned = [...new Set(payload.directions.map((d) => d.trim()).filter(Boolean))]
+        preferences.exploration_directions = cleaned
+        notes.push(cleaned.length ? `探索方向：${cleaned.join('、')}` : '清空自定义探索方向')
+      }
+      if (payload.frequency !== undefined) {
+        if (typeof payload.frequency !== 'string' || !payload.frequency.trim() || payload.frequency.length > 1200) {
+          throw new BadRequestError('探索节奏格式不对')
+        }
+        preferences.exploration_frequency = payload.frequency.trim()
+        notes.push(`探索节奏：${payload.frequency.trim()}`)
+      }
+      if (payload.minIntervalMinutes !== undefined) {
+        if (typeof payload.minIntervalMinutes !== 'number' || !Number.isInteger(payload.minIntervalMinutes) || payload.minIntervalMinutes < 0 || payload.minIntervalMinutes > 10080) {
+          throw new BadRequestError('最小间隔需为 0 到 10080 之间的整数分钟')
+        }
+        preferences.exploration_min_interval_minutes = payload.minIntervalMinutes
+        notes.push(`两次探索至少间隔 ${payload.minIntervalMinutes} 分钟`)
+      }
+      if (!Object.keys(preferences).length) throw new BadRequestError('没有要更新的探索设置')
+      let rawControls: unknown = null
+      try {
+        rawControls = await mind.call('explore-controls', {
+          action: 'update',
+          ...(payload.paused !== undefined ? { paused: payload.paused } : {}),
+          ...(preferences.exploration_directions !== undefined ? { directions: preferences.exploration_directions } : {}),
+          ...(preferences.exploration_frequency !== undefined ? { frequency: preferences.exploration_frequency } : {}),
+          ...(preferences.exploration_min_interval_minutes !== undefined ? { minIntervalMinutes: preferences.exploration_min_interval_minutes } : {}),
+        })
+      } catch (error) {
+        if (!isUnknownAction(error)) throw error
+        await mind.call('owner-habit', {
+          command_id: 'explore-controls:' + randomUUID(),
+          text: notes.join('；'),
+          preferences,
+        })
+      }
+      heartbeat.nudge()
+      const read = await mind.call('read', { projection: 'page' }).catch(() => ({ state: {} }))
+      return { saved: true, controls: normalizeExploreControls(rawControls, read.state) }
     },
   })
   route('/api/kin/traits', { GET: () => mind.call('traits', { limit: 60 }) })
@@ -552,15 +1253,22 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/traits/revoke', {
     POST: async (request) => {
       const { id, revision, text, reason } = await body<{ id: string; revision?: number; text?: string; reason?: string }>(request)
-      if (!id) throw new Error('没说要改哪一条')
+      if (typeof id !== 'string' || !id.trim()) throw new BadRequestError('没说要改哪一条')
       const note = reason?.trim() || '我觉得这条不太像现在的我'
+      // Pre-validate trait existence & revision before ingesting so failed revocations never leave orphan memories.
+      const existing = await mind.call<{ trait?: { id: string; status: string; revision: number } }>('traits', { identifier: id.trim() })
+      if (!existing?.trait) throw new BadRequestError('没找到这条性格记录')
+      if (existing.trait.status === 'revoked') return { trait: existing.trait, state: 'already-revoked' }
+      if (typeof revision === 'number' && existing.trait.revision !== revision) {
+        throw Object.assign(new Error('这条性格记录刚更新过，请刷新后再试'), { status: 409 })
+      }
       const scope = { channel: 'app', recipient_person_id: OWNER, conversation_key: 'app' }
       const { source_id } = await mind.call('ingest', {
         id: 'trait-revoke:' + randomUUID(), text: `关于你记的自己「${(text ?? '').slice(0, 80)}」：${note}`, at: new Date().toISOString(),
         session: sessions['app']?.sessionId, speaker_person_id: OWNER, ...scope,
       })
       const answer = await mind.call('trait-revoke', {
-        trait_id: id, ...(typeof revision === 'number' ? { expected_revision: revision } : {}), source_id, reason: note,
+        trait_id: id.trim(), ...(typeof revision === 'number' ? { expected_revision: revision } : {}), source_id, reason: note,
       })
       heartbeat.nudge()
       return answer
@@ -619,13 +1327,25 @@ export function apply(ctx: Context, config: Config) {
   route('/api/kin/correct', {
     POST: async (request) => {
       const { id, text, memory } = await body<{ id: string; text: string; memory: string }>(request)
-      if (!id || !text?.trim()) throw new Error('写一句哪里记错了')
+      const trimmed = typeof text === 'string' ? text.trim() : ''
+      if (typeof id !== 'string' || !trimmed) throw new BadRequestError('写一句哪里记错了')
+      if (!/^(?:mem_|graph_)/.test(id)) throw new BadRequestError('记忆编号格式不对')
+      if (trimmed.length > 2000) throw new BadRequestError('更正内容不能超过 2000 字')
       const scope = { channel: 'app', recipient_person_id: OWNER, conversation_key: 'app' }
+      // Pre-validate that the target memory/graph node exists before ingesting so invalid targets never leave orphan records.
+      if (id.startsWith('graph_')) {
+        await mind.call('graph-detail', { identifier: id })
+      } else {
+        const probe = await mind.call<{ isError?: boolean; content?: { text?: string }[] }>('chat-tool', {
+          name: 'read_memory', arguments: { record_id: id, length: 1 }, ...scope,
+        })
+        if (probe?.isError) throw new BadRequestError(probe.content?.[0]?.text ?? '没找到这条记忆')
+      }
       const { source_id } = await mind.call('ingest', {
-        id: 'correction:' + randomUUID(), text: `更正你记的「${(memory ?? '').slice(0, 80)}」：${text.trim()}`, at: new Date().toISOString(),
+        id: 'correction:' + randomUUID(), text: `更正你记的「${(memory ?? '').slice(0, 80)}」：${trimmed}`, at: new Date().toISOString(),
         session: sessions['app']?.sessionId, speaker_person_id: OWNER, ...scope,
       })
-      const answer = await mind.call('chat-tool', { name: 'correct_memory', arguments: { memory_id: id, correction: text.trim(), evidence_id: source_id }, ...scope })
+      const answer = await mind.call('chat-tool', { name: 'correct_memory', arguments: { memory_id: id, correction: trimmed, evidence_id: source_id }, ...scope })
       if (answer.isError) throw new Error(answer.content?.[0]?.text ?? '没改成')
       heartbeat.nudge()
       return { corrected: true }
@@ -633,28 +1353,6 @@ export function apply(ctx: Context, config: Config) {
   })
 
   // Settings live on KIN's own page: who she is, which models she speaks with, which inner-life parts are on.
-  // The owner's own words on intimacy: saved here, and shown only in the two private places he named.
-  route('/api/kin/intimacy', {
-    GET: async () => {
-      const intimacy = loadIntimacy(config.dataDir)
-      return { intimacy, values: intimacyValues(intimacy), skills: skillsOf(intimacy), acts: ACTS, actsVisible: ACTS_SHOWN, parts: PARTS, forces: FORCES, tones: TONES }
-    },
-    POST: async (request) => {
-      const next = await body<Intimacy>(request)
-      const saved = saveIntimacy(config.dataDir, next ?? {})
-      return { saved: true, intimacy: saved }
-    },
-  })
-  // What she actually said, from the raw log: a search reaches what compaction has since shadowed.
-  route('/api/kin/search', {
-    GET: async (request) => {
-      const url = new URL(request.url)
-      const query = url.searchParams.get('q') ?? ''
-      const session = url.searchParams.get('session') ?? undefined
-      const limit = Number(url.searchParams.get('limit') ?? 20)
-      return { query, count: search.size(session), hits: search.search(query, { session, limit }) }
-    },
-  })
   route('/api/kin/settings', {
     GET: async (request) => {
       const refresh = new URL(request.url).searchParams.get('refresh') === '1'
@@ -663,19 +1361,19 @@ export function apply(ctx: Context, config: Config) {
         getCatalog(refresh),
       ])
       const settings = (read.memory?.settings ?? {}) as Record<string, unknown>
-      // What DSH actually prices: the window this adapter declares (route capacity narrowed to the budget) and
-      // the point it compacts at — its own ratio, or what is left once the reservation and headroom are paid.
-      const declared = await model.resolveModel(PROVIDER, 'chat').catch(() => undefined)
-      const window = declared?.context?.contextWindow ?? config.inputBudget
-      const reserve = declared?.defaultMaxTokens ?? OUTPUT_BUDGET
       return {
-        // Raw, placeholder and all: the editor saves what it shows, and `{{name}}` must survive a save.
         persona: personaText(persona),
-        name: nameOf(),
-        features: Object.fromEntries(FEATURES.map((key) => [key, key === 'recall_admission' ? settings[key] === 'on' : settings[key] === true])),
+        features: Object.fromEntries(FEATURES.map((key) => [
+          key,
+          key === 'recall_admission'
+            ? settings[key] === 'on'
+            : key === 'person_impressions'
+              ? settings[key] !== false
+              : settings[key] === true,
+        ])),
         models: {
           budget: {
-            inputWindow: window, compactAt: Math.max(0, Math.min(Math.floor(window * PRESSURE_RATIO), window - reserve - HEADROOM_TOKENS)),
+            inputWindow: CONTEXT_WINDOW, compactAt: Math.floor(CONTEXT_WINDOW * PRESSURE_RATIO),
             idleCompactAt: IDLE_COMPACT_TOKENS,
             outputBudget: OUTPUT_BUDGET, headroom: HEADROOM_TOKENS,
           },
@@ -691,26 +1389,13 @@ export function apply(ctx: Context, config: Config) {
   // Persona edits apply from KIN's next reply: the prompt variable reads this value at render.
   const savePersona = async (text: string) => {
     persona = text.trim() + '\n'
-    atomicWrite(file('persona.md'), persona)
+    writeAtomic(file('persona.md'), persona)
     await syncPersona()
   }
-  // Her name, kept beside the persona rather than inside it: renaming her rewrites one line of the
-  // known roster, not the owner's text. Applies from her next reply.
-  route('/api/kin/identity', {
-    POST: async (request) => {
-      const { name } = await body<{ name: string }>(request)
-      const wanted = typeof name === 'string' ? name.trim() : ''
-      if (!wanted || wanted.length > 24 || /[\r\n]/.test(wanted)) throw new Error('名字要在一到二十四个字之间')
-      identity = { name: wanted }
-      save('identity.json', identity)
-      await syncPersona()
-      return { name: nameOf() }
-    },
-  })
   route('/api/kin/persona', {
     POST: async (request) => {
       const { text } = await body<{ text: string }>(request)
-      if (typeof text !== 'string' || !text.trim()) throw new Error('人设不能为空')
+      if (typeof text !== 'string' || !text.trim()) throw new BadRequestError('人设不能为空')
       await savePersona(text)
       return { saved: true }
     },
@@ -736,38 +1421,6 @@ export function apply(ctx: Context, config: Config) {
       return { saved: true }
     },
   })
-  // 精力: the same eight dials Core reads from mind_energy_state before every reply, so saving here needs no restart.
-  route('/api/kin/energy', {
-    GET: async () => {
-      const answer = await mind.call('energy-read')
-      return { energy: energyOf(answer.energy_context) }
-    },
-    POST: async (request) => {
-      const input = await body<{ costs?: Record<string, unknown> } & Partial<Record<EnergyRecovery, unknown>>>(request)
-      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('精力设置有认不出的项')
-      const extra = Object.keys(input).filter((key) => key !== 'costs' && !(ENERGY_RECOVERY as readonly string[]).includes(key))
-      if (extra.length) throw new Error('精力设置有认不出的项')
-      if (!input.costs || typeof input.costs !== 'object' || Array.isArray(input.costs)) throw new Error('精力消耗要按类别填')
-      const unknown = Object.keys(input.costs).filter((key) => !(ENERGY_COSTS as readonly string[]).includes(key))
-      if (unknown.length) throw new Error('精力消耗里有不认识的类别')
-      const costs = {} as Record<EnergyCost, number>
-      for (const key of ENERGY_COSTS) {
-        const value = input.costs[key]
-        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('精力消耗要填数字')
-        if (value < 0.1 || value > 10) throw new Error('精力消耗要在 0.1 到 10 之间')
-        costs[key] = value
-      }
-      const recovery = {} as Record<EnergyRecovery, number>
-      for (const key of ENERGY_RECOVERY) {
-        const value = input[key]
-        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('精力恢复要填数字')
-        if (value < 0.1 || value > 30) throw new Error('精力恢复要在 0.1 到 30 之间')
-        recovery[key] = value
-      }
-      const answer = await mind.call('energy-configure', { costs, ...recovery })
-      return { saved: true, energy: energyOf(answer.energy_context) }
-    },
-  })
   route('/api/kin/models', {
     POST: async (request) => {
       const { lane, routes: next } = await body<{ lane: Lane; routes: Route[] }>(request)
@@ -775,15 +1428,39 @@ export function apply(ctx: Context, config: Config) {
         && r.provider !== PROVIDER && (r.effort === undefined || typeof r.effort === 'string')
         && (r.toolInputLimit === undefined || (Number.isSafeInteger(r.toolInputLimit) && r.toolInputLimit > 8192))
         && (r.longInputWaitMs === undefined || (Number.isSafeInteger(r.longInputWaitMs) && r.longInputWaitMs >= 60000 && r.longInputWaitMs <= 300000)))
-      if (!lane || !LANES.includes(lane) || !valid) throw new Error('模型路线格式不对')
+      if (!lane || !LANES.includes(lane) || !valid) throw new BadRequestError('模型路线格式不对')
       routes[lane] = next.map(({ provider, model, effort, toolInputLimit, longInputWaitMs }) => ({ provider, model, ...(effort ? { effort } : {}), ...(toolInputLimit ? { toolInputLimit } : {}), ...(longInputWaitMs ? { longInputWaitMs } : {}) }))
       save('models.json', routes)
+      model.clearCooling()
       return { saved: true }
     },
   })
 
+  // The owner's own words on intimacy: saved here, and shown only in the two private places he named.
+  route('/api/kin/intimacy', {
+    GET: async () => {
+      const intimacy = loadIntimacy(config.dataDir)
+      return { intimacy, values: intimacyValues(intimacy), skills: skillsOf(intimacy), acts: ACTS, actsVisible: ACTS_SHOWN, parts: PARTS, forces: FORCES, tones: TONES }
+    },
+    POST: async (request) => {
+      const next = await body<Intimacy>(request)
+      const saved = saveIntimacy(config.dataDir, next ?? {})
+      return { saved: true, intimacy: saved }
+    },
+  })
+  // What she actually said, from the raw log: a search reaches what compaction has since shadowed.
+  route('/api/kin/search', {
+    GET: async (request) => {
+      const url = new URL(request.url)
+      const query = url.searchParams.get('q') ?? ''
+      const session = url.searchParams.get('session') ?? undefined
+      const limit = Number(url.searchParams.get('limit') ?? 20)
+      return { query, count: search.size(session), hits: search.search(query, { session, limit }) }
+    },
+  })
+
   const host: Host = {
-    ctx, config, mind, heartbeat, model, bridge, ready, search, replying: () => replying.size > 0, timeline, conversation, conversations: () => sessions,
+    ctx, config, mind, heartbeat, model, bridge, get ready() { return ensureReady() }, replying: () => replying.size > 0, timeline, search, conversation, conversations: () => sessions,
     leave(key) {
       if (!sessions[key]?.address) return
       const { address: _left, ...kept } = sessions[key]
@@ -793,12 +1470,11 @@ export function apply(ctx: Context, config: Config) {
     persona: () => personaText(persona), savePersona, route, body, file, load, save, log, ms: (duration) => duration * config.pace,
     introduce(next) {
       people = next
-      void ready.then(syncPersona).catch((error: Error) => log('persona sync failed: ' + error.message))
+      void ensureReady().then(syncPersona).catch((error: Error) => log('persona sync failed: ' + error.message))
     },
   }
   for (const module of MODULES) module(host)
-  // Too little memory is not her problem to guess at: while the unit is near its ceiling her background lane is
-  // lowered to one, and only then. Nothing else about her changes.
+  // The one lever that relieves the unit's memory ceiling without touching her: her background model lane.
   pressureGovernor(host)
 
   log(`KIN is home at ${config.dataDir}`)

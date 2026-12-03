@@ -122,15 +122,15 @@ class TraitConsolidationPlan(Model):
     fade_ids: list[str] = Field(default_factory=list, max_length=200)
 
 
-CONSOLIDATE_SYSTEM = """你是 Kin，正在按固定周期整理和精简「她眼中的自己」特征台账，好让小光和你在日常相处里看到的画像清爽、贴切、不重复。
-下面按分类（category）给你当前还在生效的特征条目（每条有 id、status、text、support_strength、distinct_episodes 等信息）。
+CONSOLIDATE_SYSTEM = """你是 Kin，正在按周期梳理「她眼中的自己」里的性格和偏好，把说重了、意思重叠的条目合到一起，好让小光和你在日常相处里看到的画像清爽自然、不重复。
+下面按分类（category）给你当前还在生效的条目（每条有 id、status、text、support_strength、distinct_episodes 等信息）。
 
-请对需要精简的分类做合并与压缩：
-1. 把同一个 category 下意思相近、反复表达同一特点的条目归并成 1 到 3 个合并组（groups），每个合并组的 text 写成一句简练生动的中文自然句子（不超过 60 字）；
-2. 每组合并必须挑选同 category 里原本就有的一个 id 作为 keep_id（有 established 优先选 established），在 text 里写出精简后的句子，把同 category 下被并入的其他冗余条目 id 放进 absorb_ids；
-3. 如果某条是过时的一次性小感想、零散琐碎或已经没有保留必要，把它的 id 放进 fade_ids（不要把你和小光真正独特的品味或风格误删）；
+请对确实重复或过多的分类做整理：
+1. 只把同一个 category 下意思相近、反复说到同一特点的条目合进 1 到 3 组（groups），不要为了凑数把毫不相干的偏好硬塞进同一句；每组合并后的 text 用平时跟熟人聊自己脾气和口味那样的自然中文口语来写（不超过 90 字），保留具体的细节和人味，不要硬压成四字并列、公文总结腔或行为规矩；
+2. 每组合并必须挑选同 category 里原本就有的一个 id 作为 keep_id（有 established 优先选 established），在 text 里写出整理好的自然句子，把同 category 下被并入的冗余条目 id 放进 absorb_ids；
+3. 如果某条只是过时的一次性小感想、零散琐碎或已经不像现在的你，把它的 id 放进 fade_ids（不要把你和小光真正独特的品味、默契或生活乐趣误删）；
 4. 目标是让全部分类的活跃条目总数收拢到大约 15 条以内；
-5. 严格只使用输入里给出的 id 和 category，只保留真实独特的个性、偏好与习惯，绝不虚构事实，也不写自我检讨或自我审查规矩。
+5. 严格只使用输入里给出的 id 和 category，只保留真实独特的个性、偏好与习惯，绝不虚构事实，也不写自我检讨、自我审查或执行清单。
 
 整理完成后调用 submit_trait_consolidation 提交结果。"""
 
@@ -148,8 +148,10 @@ def canonical(category):
     return CATEGORY_ALIASES.get((category or "").strip(), (category or "").strip())
 
 
-def local_day(at):
-    return timestamp(at).astimezone(ZoneInfo("Asia/Singapore")).date().isoformat()
+def local_day(at, *, mind=None, conn=None, zone=None):
+    from .dialogue import configured_zoneinfo
+    tz = ZoneInfo(zone) if isinstance(zone, str) else (zone or configured_zoneinfo(mind, conn=conn))
+    return timestamp(at).astimezone(tz).date().isoformat()
 
 
 def support_strength(observations, at):
@@ -914,6 +916,26 @@ class Traits:
                     keep["receipt"] = receipt
                     keep["command_id"] = f"trait-consolidate:{keep['id']}:{keep['revision']}"
                     self._save(conn, keep, keep["command_id"], at)
+                    for ab in absorbs:
+                        obs_rows = conn.execute(
+                            "SELECT seq, episode_key, polarity, data FROM mind_trait_observations WHERE scope=? AND trait_id=?",
+                            (self.scope, ab["id"]),
+                        ).fetchall()
+                        for obs_row in obs_rows:
+                            existing = conn.execute(
+                                "SELECT seq FROM mind_trait_observations WHERE trait_id=? AND episode_key=? AND polarity=?",
+                                (keep["id"], obs_row["episode_key"], obs_row["polarity"]),
+                            ).fetchone()
+                            if existing:
+                                conn.execute("DELETE FROM mind_trait_observations WHERE seq=?", (obs_row["seq"],))
+                            else:
+                                obs_data = json.loads(obs_row["data"])
+                                if obs_data.get("trait_id") == ab["id"]:
+                                    obs_data["trait_id"] = keep["id"]
+                                conn.execute(
+                                    "UPDATE mind_trait_observations SET trait_id=?, data=? WHERE seq=?",
+                                    (keep["id"], dumps(obs_data), obs_row["seq"]),
+                                )
                     self._recount(conn, keep["id"], at)
                     touched.add(keep["id"])
                     merged += 1

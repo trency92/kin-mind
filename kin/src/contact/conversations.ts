@@ -18,16 +18,17 @@ import type { ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionSeq } from '@deepseek-ai/dsh-session'
-import { open, readFile } from 'node:fs/promises'
-import { imageType } from '../channels/store.js'
-import { extname } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
+import { open, readFile, stat } from 'node:fs/promises'
+import { convertHeicToJpg, imageType, isHeic } from '../channels/store.js'
+import { keepVoiceFile } from '../channels/voice.js'
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { logFile } from '../log.js'
+import { Strangers } from './strangers.js'
 import type { Address, Inbound, Part, Transport } from '../channels/transport.js'
 import type { Conversation, Host } from '../index.js'
-import { logFile } from '../log.js'
 import { PART_WORDS, type Deliveries, type Delivery } from './deliveries.js'
 import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
-import { noteDegradation } from '../health/degradations.js'
-import { Strangers } from './strangers.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -39,6 +40,7 @@ declare module '@deepseek-ai/dsh-llm' {
     'kin-said': {
       readonly kind: 'kin-said'; readonly id: string; readonly text: string
       readonly media?: { readonly kind: 'image' | 'voice'; readonly file: string }
+      readonly attachment?: { readonly kind: 'file' | 'video'; readonly file: string; readonly name: string }
     }
   }
 }
@@ -52,6 +54,10 @@ const KEEP_ARRIVAL_MS = 24 * 3_600_000
 const STOP = /^(停止任务|取消当前任务|\/停)$/
 /** How much of a group's talk waits for her next @ or chime. */
 const BACKLOG = 40
+/** Maximum number of images attached to one flushed turn (burst images get priority over backlog images). */
+const MAX_IMAGES = 8
+/** Per-image size cap before reading into memory for attachment storage. */
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 /** One heard message, as she will read it and as Core keeps it, and the pictures that came with it. */
 interface Heard {
@@ -102,6 +108,9 @@ export class Conversations {
   private closed = false
   /** A burst her session took whose keeping there has not held yet. */
   private readonly handed = new Map<string, { burst: Heard[]; backlog: Heard[] }>()
+  /** Per-chat flush serialization so overlapping arrivals cannot double-steer or clobber `handed`. */
+  private readonly flushing = new Map<string, Promise<void>>()
+  private readonly flushAgain = new Set<string>()
   /** Messages from someone the directory does not know, kept rather than dropped in silence. */
   private readonly dropped: Strangers
 
@@ -147,10 +156,30 @@ export class Conversations {
     this.save()
   }
 
+  /** Drops pending timers, bursts, and backlogs for a retired conversation. */
+  drop(key: string) {
+    clearTimeout(this.timers.get(key))
+    this.timers.delete(key)
+    this.flushAgain.delete(key)
+    this.handed.delete(key)
+    const had = Boolean(this.inbox.bursts[key]?.length || this.inbox.backlogs[key]?.length)
+    delete this.inbox.bursts[key]
+    delete this.inbox.backlogs[key]
+    if (had) this.save()
+  }
+
+  /** Removes strangers who have now been placed in `directory`. */
+  pruneStrangers(directory: People) {
+    const before = this.inbox.strangers.length
+    this.inbox.strangers = this.inbox.strangers.filter((stranger) => !placeOf(directory, { ...stranger, id: '' }))
+    if (this.inbox.strangers.length !== before) this.save()
+  }
+
   close() {
     this.closed = true
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
+    this.flushAgain.clear()
     clearTimeout(this.retaking)
   }
 
@@ -166,24 +195,13 @@ export class Conversations {
       this.save()
     }
     const arrived = Date.now()
-    let gaveUp = false
     const taken: Promise<void> = (this.arrivals.get(key) ?? Promise.resolve()).then(() => this.take(message, arrived))
       .then(() => true, (error: Error) => {
-        gaveUp = true
         this.host.log(`contact: an arrival on ${message.transport} was not taken in: ${error.message}`)
         return Date.now() - Date.parse(message.at) > KEEP_ARRIVAL_MS
       })
       .then((settled) => {
         if (settled) {
-          // A day of retries did not get this in: it leaves her inbox now, and the owner is told rather than left
-          // with a conversation that simply never happened.
-          if (gaveUp) {
-            try {
-              void noteDegradation(this.host.config.dataDir, 'inbox-dropped',
-                `${message.transport} · ${message.senderName ?? message.sender}：${(message.text ?? '').slice(0, 60)}`)
-            } catch { /* the record must not stop the drop */ }
-            this.host.log(`contact: gave up on an arrival after a day of retries: ${(message.text ?? '').slice(0, 80)}`)
-          }
           this.inbox.arriving = this.inbox.arriving.filter((kept) => !same(kept))
           this.save()
         } else if (!this.closed) {
@@ -202,14 +220,12 @@ export class Conversations {
     if (this.inbox.seen.includes(mark)) return
     const place = placeOf(this.directory(), message)
     if (!place) {
-      // She does not answer someone the directory does not know (deliberate), but the message is kept in full
-      // detail in her data directory and counted on her page and in health, so nothing vanishes in silence.
       const { text: _text, files: _files, id: _id, ...who } = message
+      // Every drop is one JSON line of its own — who, where, when, how much — so nothing vanishes in silence.
       const dropped = this.dropped.keep(message)
       const entry = { ...who, length: dropped.length }
-      this.inbox.strangers = [entry, ...this.inbox.strangers.filter((s) => s.transport !== who.transport || s.sender !== who.sender || s.chat !== who.chat)].slice(0, 8)
-      // Taken in, though not answered: the same platform message arriving again (a replay after a restart) is
-      // not counted twice.
+      this.inbox.strangers = [entry, ...this.inbox.strangers.filter((s) => s.transport !== entry.transport || s.sender !== entry.sender || s.chat !== entry.chat)].slice(0, 8)
+      // Marked as taken in like any other: a retake must not write a second line for one drop.
       this.inbox.seen = [...this.inbox.seen, mark].slice(-500)
       return this.save()
     }
@@ -238,6 +254,21 @@ export class Conversations {
       recipient_person_id: recipient.id, conversation_key: key, conversation_kind: group ? 'group' : 'p2p',
       ...(speaker ? { speaker_person_id: speaker.id } : {}),
     })
+    for (const [idx, file] of (message.files ?? []).entries()) {
+      if (file.kind === 'voice') continue
+      let regular = false
+      try { regular = existsSync(file.path) && statSync(file.path).isFile() } catch {}
+      if (!regular) continue
+      await this.host.mind.call('runtime-event', {
+        id: `${mark}:file:${idx}`, kind: 'artifact-observed', at: message.at, session: conversation.sessionId,
+        channel: message.transport, conversation_key: key, conversation_kind: group ? 'group' : 'p2p',
+        recipient_person_id: recipient.id, ...(speaker ? { speaker_person_id: speaker.id, actor: speaker.id } : {}),
+        input_source_ids: [remembered.source_id],
+        artifact: { path: file.path, ...(file.name ? { name: file.name } : {}) },
+        text: `${speaker ? nameOf(speaker) : message.senderName || '对方'}发来${PART_WORDS[file.kind]}${file.name ? '（' + file.name + '）' : ''}：${file.path}${message.text?.trim() ? ' — ' + message.text.trim() : ''}`,
+        no_appraisal: true,
+      }).catch((error: Error) => this.host.log(`contact: file observation not recorded: ${error.message}`))
+    }
     this.inbox.seen = [...this.inbox.seen, mark].slice(-500)
     this.heard(recipient.id, message.at, key)
     const images = (message.files ?? []).flatMap((file) => (file.kind === 'image' ? [file.preview ?? file.path] : []))
@@ -270,15 +301,47 @@ export class Conversations {
   }
 
   /** A burst into its session as one message, with the group's talk since she last spoke there. */
-  private async flush(key: string): Promise<void> {
+  private flush(key: string): Promise<void> {
+    if (this.closed) return Promise.resolve()
+    const active = this.flushing.get(key)
+    if (active) {
+      this.flushAgain.add(key)
+      return active.catch(() => {})
+    }
+    let run!: Promise<void>
+    run = (async () => {
+      try {
+        while (!this.closed) {
+          this.flushAgain.delete(key)
+          const more = await this.flushOnce(key)
+          if (!more && !this.flushAgain.has(key)) break
+          if (this.timers.has(key)) break
+        }
+      } catch (error) {
+        this.flushAgain.delete(key)
+        throw error
+      } finally {
+        if (this.flushing.get(key) === run) this.flushing.delete(key)
+      }
+    })()
+    this.flushing.set(key, run)
+    return run
+  }
+
+  private async flushOnce(key: string): Promise<boolean> {
     const conversation = this.host.conversations()[key]
     const handed = this.handed.get(key)
     const { burst, backlog } = handed ?? { burst: [...(this.inbox.bursts[key] ?? [])], backlog: [...this.backlog(key)] }
-    if (!burst.length || !conversation) return
+    if (!burst.length || !conversation) return false
     const agent = await this.agentOf(conversation.sessionId)
     if (!handed) {
       const text = [...(backlog.length ? ['（群里之前的话）', ...backlog.map((heard) => heard.text), ''] : []), ...burst.map((heard) => heard.text)].join('\n')
-      const images = await this.picturesOf(burst.flatMap((heard) => heard.images ?? []))
+      const burstImages = burst.flatMap((heard) => heard.images ?? [])
+      const backlogImages = backlog.flatMap((heard) => heard.images ?? [])
+      const selectedBurst = burstImages.slice(-MAX_IMAGES)
+      const backlogBudget = Math.max(0, MAX_IMAGES - selectedBurst.length)
+      const selectedBacklog = backlogBudget > 0 ? backlogImages.slice(-backlogBudget) : []
+      const images = await this.picturesOf([...selectedBacklog, ...selectedBurst])
       this.host.timeline.begin(conversation.sessionId, key, burst[0]!.arrived)
       // Idle, this starts her turn; in the middle of one, she reads it at her next step.
       agent.steer(createUserMessage({
@@ -298,23 +361,48 @@ export class Conversations {
     this.inbox.backlogs[key] = this.backlog(key).filter((heard) => !backlog.includes(heard))
     this.save()
     // A second try was the quiet of whatever arrived since: that goes now.
-    if (handed) return this.flush(key)
+    return Boolean(handed && (this.inbox.bursts[key]?.length ?? 0) > 0)
   }
 
-  /** Pictures as DSH keeps them, for her to look at; their path lines stay in the words either way. */
+  /** Pictures as DSH keeps them, for her to look at; HEIC/HEIF photos are converted to JPEG first; path lines stay in words either way. */
   private async picturesOf(paths: string[]): Promise<ContentBlock[]> {
     const store = this.host.ctx.get('attachments')
-    const pictures = paths.flatMap((path) => (IMAGE_TYPES[extname(path).toLowerCase()] ? [path] : []))
+    const pictures = paths.filter((path) => Boolean(IMAGE_TYPES[extname(path).toLowerCase()]) || isHeic(path))
     if (!store || !pictures.length) return []
-    const images = await Promise.all(pictures.map(async (path) => ({ data: await readFile(path), mediaType: IMAGE_TYPES[extname(path).toLowerCase()]! })))
-    const saved = await store.saveImages(images).catch((error: Error) => (this.host.log(`contact: pictures not shown to her: ${error.message}`), []))
-    return saved.map((attachment) => ({ type: 'image' as const, attachment }))
+    const blocks: ContentBlock[] = []
+    for (const path of pictures) {
+      try {
+        let actualPath = path
+        if (isHeic(path)) {
+          const converted = await convertHeicToJpg(path, this.host.file('shared'))
+          if (!converted) {
+            this.host.log(`contact: HEIC picture not converted (${path})`)
+            continue
+          }
+          actualPath = converted
+        }
+        const mediaType = IMAGE_TYPES[extname(actualPath).toLowerCase()]
+        if (!mediaType) continue
+        const info = await stat(actualPath)
+        if (!info.isFile() || info.size === 0 || info.size > MAX_IMAGE_BYTES) {
+          this.host.log(`contact: skipping picture ${actualPath} (${info.isFile() ? info.size + ' bytes' : 'not a file'})`)
+          continue
+        }
+        const data = await readFile(actualPath)
+        const saved = await store.saveImages([{ data, mediaType }])
+        for (const attachment of saved) blocks.push({ type: 'image' as const, attachment })
+      } catch (error) {
+        this.host.log(`contact: picture not shown to her (${path}): ${(error as Error).message}`)
+      }
+    }
+    return blocks
   }
 
   /** The literal stop: what waits is dropped and what she is doing there ends. */
   private async stop(key: string) {
     clearTimeout(this.timers.get(key))
     this.timers.delete(key)
+    this.flushAgain.delete(key)
     delete this.inbox.bursts[key]
     this.save()
     const conversation = this.host.conversations()[key]
@@ -452,7 +540,7 @@ export class Conversations {
     void this.queue(key, async () => {
       const sent = await this.deliveries().send(delivery.id)
       if (sent.sent[0]?.state === 'accepted') this.host.timeline.landed(session.id)
-    })
+    }).catch(() => {})
   }
 
   /**
@@ -479,18 +567,45 @@ export class Conversations {
       .finally(() => this.telling.delete(live.id))
   }
 
-  queue(key: string, work: () => Promise<unknown>) {
-    const next = (this.sending.get(key) ?? Promise.resolve()).then(work).catch((error: Error) => this.host.log(`contact: sending in ${key}: ${error.message}`))
-    const done = next.finally(() => { if (this.sending.get(key) === done) this.sending.delete(key) })
-    this.sending.set(key, done)
-    return done
+  queue(key: string, work: () => Promise<unknown>): Promise<unknown>
+  queue<T>(key: string, work: () => Promise<T>, options: { propagate: true }): Promise<T>
+  queue<T>(key: string, work: () => Promise<T>, options?: { propagate?: boolean }): Promise<T | undefined> {
+    const prev = this.sending.get(key) ?? Promise.resolve()
+    let tail!: Promise<void>
+    let value: T | undefined
+    let failed: unknown
+    let didFail = false
+    const step = prev.then(async () => {
+      try {
+        value = await work()
+      } catch (error) {
+        didFail = true
+        failed = error
+        this.host.log(`contact: sending in ${key}: ${(error as Error).message}`)
+      } finally {
+        if (this.sending.get(key) === tail) this.sending.delete(key)
+      }
+    })
+    tail = step
+    this.sending.set(key, tail)
+    return step.then(() => {
+      if (didFail && options?.propagate) throw failed
+      return value
+    })
   }
 
   /**
    * Her words, sent from outside this conversation, told to it as hers once they went out (outward-effects.mjs),
    * between her turns. The same id is never told twice. Returns the message's place in the session.
    */
-  async say(sessionId: string, id: string, text: string, note: string, media?: { kind: 'image' | 'voice'; file: string }): Promise<string> {
+  async say(
+    sessionId: string,
+    id: string,
+    text: string,
+    note: string,
+    media?: { kind: 'image' | 'voice'; file: string },
+    attachment?: { kind: 'file' | 'video'; file: string; name: string },
+  ): Promise<string> {
     const agent = await this.agentOf(sessionId)
     const session = agent.session
     for (let seq = Number(session.seq) - 1; seq >= 0; seq--) {
@@ -501,7 +616,8 @@ export class Conversations {
       }
     }
     const message = createUserMessage({
-      content: [{ type: 'text', text: `（${note}）\n${text}` }], source: { kind: 'kin-said', id, text, ...(media ? { media } : {}) },
+      content: [{ type: 'text', text: `（${note}）\n${text}` }],
+      source: { kind: 'kin-said', id, text, ...(media ? { media } : {}), ...(attachment ? { attachment } : {}) },
     })
     for (let tries = 0; ; tries++) {
       await agent.whenIdle()
@@ -531,9 +647,30 @@ export class Conversations {
     status: () => ({ state: 'connected' }),
     send: async (_to: Address, part: Part, id: string) => {
       const { sessionId } = await this.host.conversation('app', { channel: 'app', title: '和 KIN 的聊天' })
-      const text = 'text' in part ? part.text : part.file
+      let text: string
+      let note = '你主动发给小光的消息'
+      let media: { kind: 'image' | 'voice'; file: string } | undefined
+      if ('text' in part) {
+        text = part.text
+      } else {
+        const mediaKind = part.kind === 'image' || part.kind === 'voice' ? part.kind : undefined
+        const resolvedFile = resolve(part.file)
+        const allowedRoots = [resolve(this.host.file('voice')), resolve(join(this.host.file('memes'), 'originals')), resolve(this.host.file('shared'))]
+        const rel = relative(resolve(this.host.config.dataDir), resolvedFile)
+        if (mediaKind && rel && !rel.startsWith('..') && !isAbsolute(rel) && allowedRoots.some((root) => resolvedFile.startsWith(root + sep))) {
+          media = { kind: mediaKind, file: rel }
+          if (mediaKind === 'voice') keepVoiceFile(this.host.file('voice'), resolvedFile)
+        }
+        text = part.stickerId
+          ? `[表情包：${part.label || basename(part.file)}]`
+          : part.label
+            ? `[${PART_WORDS[part.kind]}：${part.label}]`
+            : `[${PART_WORDS[part.kind]}：${basename(part.file)}]`
+        if (part.stickerId) note = '你主动发给小光的表情'
+        else if (part.kind === 'voice') note = '你主动发给小光的语音'
+      }
       try {
-        return { state: 'accepted', platformId: await this.say(sessionId, id, text, '你主动发给主人的消息') }
+        return { state: 'accepted', platformId: await this.say(sessionId, id, text, note, media) }
       } catch (error) {
         if (error instanceof ReceiptSurfaceNotReadyError) return { state: 'failed', reason: error.message }
         throw error
@@ -557,7 +694,7 @@ export class Conversations {
   }
 }
 
-export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书', qq: 'QQ' }
+export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书' }
 
 /** An arrival in words: its text, a voice message's transcript, and where anything else that came with it was saved. */
 function wordsOf(message: Inbound): string {
@@ -566,8 +703,13 @@ function wordsOf(message: Inbound): string {
 }
 export const IMAGE_TYPES: Record<string, ImageMediaType> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
 
+const MAX_SEND_FILE_BYTES = 50 * 1024 * 1024
+
 /** A file she sends, as its platform takes it. `named`: the owner asked for this very file (explicit-wechat.mjs). */
 export async function fileOf(file: string, named: boolean): Promise<Part> {
+  const info = await stat(file)
+  if (!info.isFile() || info.size === 0) throw new Error('这不是一个可发送的普通文件')
+  if (info.size > MAX_SEND_FILE_BYTES) throw new Error('文件超过 50 MB 上限，没法发出去')
   if (!extname(file)) {
     const handle = await open(file, 'r')
     try {
@@ -576,7 +718,7 @@ export async function fileOf(file: string, named: boolean): Promise<Part> {
       if (imageType(header.subarray(0, bytesRead))) return { file, kind: 'image', named }
     } finally { await handle.close() }
   }
-  const kind = /\.(png|jpe?g|webp|gif|heic)$/i.test(file) ? 'image' : /\.(mp4|mov|m4v|webm)$/i.test(file) ? 'video' : 'file'
+  const kind = /\.(png|jpe?g|webp|gif|hei[cf])$/i.test(file) ? 'image' : /\.(mp4|mov|m4v|webm)$/i.test(file) ? 'video' : 'file'
   return { file, kind, named }
 }
 

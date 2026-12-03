@@ -9,11 +9,11 @@ import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
-import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { mkdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { call, hash, imageType, keep, outcome, preview, sent, Store, type State } from './store.js'
 import type { Address, Inbound, Part, Sent, Transport } from './transport.js'
-import { mp3Of } from './voice.js'
+import { transcodeVoiceToM4a } from './voice.js'
 
 export interface WeChatAccount {
   /** iLink's API address and its media (CDN) address. */
@@ -35,8 +35,6 @@ interface WeChatState extends State {
 interface Media { encrypt_query_param?: string; aes_key?: string }
 interface Item {
   type?: number
-  msg_id?: string | number
-  create_time_ms?: number
   text_item?: { text?: string }
   image_item?: { media?: Media }
   voice_item?: { media?: Media; text?: string }
@@ -56,33 +54,14 @@ interface Message {
 }
 
 const MINUTE = 60_000
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+const MAX_QR_REFRESHES = 3
 const TEXT = 1, IMAGE = 2, VOICE = 3, FILE = 4, VIDEO = 5
 const BOT = 2
 const KINDS: Record<number, 'image' | 'voice' | 'file' | 'video'> = { [IMAGE]: 'image', [VOICE]: 'voice', [FILE]: 'file', [VIDEO]: 'video' }
 const LABELS = { image: '图片', voice: '语音', video: '视频', file: '文件' }
 /** iLink's own code for a session it has paused. */
 const SESSION_EXPIRED = -14
-
-/** Set to a path (or `1` for the default) to record each inbound message before parsing; off unless set. */
-const RAW_LOG_DEFAULT = '/var/log/kin-wechat-raw.jsonl'
-/** A single debug line is cut here: one huge message must not fill the file by itself. */
-const RAW_LOG_MAX = 64 * 1024
-
-/** Where raw inbound messages go, or undefined when that debug switch is off. */
-function rawLogPath(): string | undefined {
-  const value = process.env.KIN_WECHAT_RAW_LOG?.trim()
-  return value ? (value === '1' ? RAW_LOG_DEFAULT : value) : undefined
-}
-
-/** Masks the media secrets wherever they appear in a received message. */
-function redact(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redact)
-  if (!value || typeof value !== 'object') return value
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
-    const name = key.toLowerCase()
-    return [key, name === 'aes_key' || name === 'aeskey' || name === 'encrypt_query_param' ? '[redacted]' : redact(item)]
-  }))
-}
 
 export class WeChat implements Transport {
   readonly id = 'wechat'
@@ -102,8 +81,8 @@ export class WeChat implements Transport {
     /** Keeps the account (now holding the login) in her data dir. */
     private readonly saveAccount: () => void,
     private readonly log: (message: string) => void,
-    /** What a quoted message said, by its platform id; a quote must never keep an arrival waiting. */
-    private readonly quote?: (id: string) => string | undefined,
+    private readonly onConnected?: () => void,
+    private readonly ffmpeg?: () => string,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     this.store = new Store(join(dir, 'state.json'), { seen: {}, sent: {}, cursor: '', contexts: {} })
@@ -128,10 +107,11 @@ export class WeChat implements Transport {
     return this.current
   }
 
-  /** Shows a QR for the page and waits (five minutes, new codes as they expire) for the owner to scan and confirm. */
+  /** Shows a QR for the page and waits (new codes as they expire, bounded) for the owner to scan and confirm. */
   async login() {
     const round = this.stop()
-    const deadline = Date.now() + 5 * MINUTE
+    let deadline = Date.now() + 5 * MINUTE
+    let refreshes = 0
     const fresh = async () => {
       const code = await this.get('ilink/bot/get_bot_qrcode?bot_type=3') as { qrcode: string; qrcode_img_content: string }
       this.current = { state: 'login-required', qr: code.qrcode_img_content, reason: '用微信扫一扫，再在手机上确认' }
@@ -148,10 +128,19 @@ export class WeChat implements Transport {
         }
         if (round !== this.round) return
         if (answer.status === 'scaned') this.current = { ...this.current, reason: '扫到了，在手机上点一下确认' }
-        if (answer.status === 'expired') qr = await fresh()
+        if (answer.status === 'expired') {
+          if (refreshes >= MAX_QR_REFRESHES || Date.now() >= deadline) break
+          refreshes++
+          qr = await fresh()
+          deadline = Date.now() + 5 * MINUTE
+        }
         if (answer.status === 'confirmed') {
-          // Someone else's WeChat: the old cursor and context tokens were theirs.
-          if (answer.ilink_user_id !== this.account.userId) Object.assign(this.store.value, { cursor: '', contexts: {} })
+          // Someone else's WeChat: clear and persist the old cursor, contexts, and typing tickets.
+          if (answer.ilink_user_id !== this.account.userId) {
+            Object.assign(this.store.value, { cursor: '', contexts: {} })
+            this.tickets.clear()
+            this.store.save()
+          }
           Object.assign(this.account, {
             token: answer.bot_token, baseUrl: answer.baseurl || this.account.baseUrl, botId: answer.ilink_bot_id, userId: answer.ilink_user_id,
           })
@@ -174,7 +163,7 @@ export class WeChat implements Transport {
     const fail = (reason: string) => (retryUnknown && prior?.state === 'unknown'
       ? this.store.settle(id, { ...prior, reason })
       : this.store.settle(id, { chat: to.chat, at, state: 'failed', reason }))
-    if ('file' in part && (part.kind === 'file' || part.kind === 'video') && !part.named) return fail('微信上只发主人点名要的文件')
+    if ('file' in part && (part.kind === 'file' || part.kind === 'video') && !part.named) return fail('微信上只发对方点名要的文件')
     const context = this.store.value.contexts[to.chat]
     if (!context) return fail('对方还没在微信上找过她：微信不让她先开口')
     let item: Item
@@ -182,23 +171,36 @@ export class WeChat implements Transport {
     try {
       if ('text' in part) item = { type: TEXT, text_item: { text: part.text } }
       else {
-        // Her voice goes out as a file the phone's player knows: a native voice item is accepted by the platform and
-        // then never shown on the other side (Tencent/openclaw-weixin#215), so one is never sent.
-        const voice = part.kind === 'voice'
-          ? await mp3Of(part.file, id, join(this.dir, 'voice-out'))
-            .catch((error: Error) => { this.log(`voice not converted to mp3, sent as it is: ${error.message}`); return undefined })
-          : undefined
-        const bytes = readFileSync(voice ?? part.file)
-        try {
-          preview = prior?.state === 'unknown' && prior.preview === true
-          item = await this.upload(to, part, preview ? await smallPreview(part.file) : bytes, voice && voiceName())
+        const info = statSync(part.file)
+        if (!info.isFile() || info.size === 0 || info.size > MAX_UPLOAD_BYTES) {
+          throw new Error('附件不存在、不是普通文件或超过 50 MB 上限')
         }
-        catch (error) {
-          if (!(error instanceof CdnUploadInterrupted) || part.kind !== 'image' || part.original || prior?.state === 'unknown' || process.platform !== 'darwin') throw error
-          const smaller = await smallPreview(part.file)
-          if (smaller.length >= bytes.length) throw error
-          item = await this.upload(to, part, smaller, voice && voiceName())
-          preview = true
+        if (part.kind === 'voice' && /\.ogg$/i.test(part.file)) {
+          let m4a: { file: string; filename: string; cleanup: () => void } | undefined
+          try {
+            m4a = await transcodeVoiceToM4a(part.file, this.ffmpeg?.())
+          } catch (error) {
+            this.log(`wechat voice m4a transcode failed, falling back to ogg: ${(error as Error).message}`)
+          }
+          try {
+            const uploadBytes = m4a ? readFileSync(m4a.file) : readFileSync(part.file)
+            item = await this.upload(to, part, uploadBytes, m4a?.filename)
+          } finally {
+            m4a?.cleanup()
+          }
+        } else {
+          const bytes = readFileSync(part.file)
+          try {
+            preview = prior?.state === 'unknown' && prior.preview === true
+            item = await this.upload(to, part, preview ? await smallPreview(part.file) : bytes)
+          }
+          catch (error) {
+            if (!(error instanceof CdnUploadInterrupted) || part.kind !== 'image' || part.original || prior?.state === 'unknown' || process.platform !== 'darwin') throw error
+            const smaller = await smallPreview(part.file)
+            if (smaller.length >= bytes.length) throw error
+            item = await this.upload(to, part, smaller)
+            preview = true
+          }
         }
       }
     } catch (error) {
@@ -262,7 +264,9 @@ export class WeChat implements Transport {
         }
         if (answer.ret || answer.errcode) throw new Error(`微信拉消息失败：${answer.ret ?? answer.errcode} ${answer.errmsg ?? ''}`.trim())
         failures = 0
+        const wasConnected = this.current.state === 'connected'
         this.current = { state: 'connected' }
+        if (!wasConnected) this.onConnected?.()
         for (const message of answer.msgs ?? []) await this.take(message)
         if (answer.get_updates_buf) {
           this.store.value.cursor = answer.get_updates_buf
@@ -281,26 +285,24 @@ export class WeChat implements Transport {
 
   private async take(message: Message) {
     if (this.closed || message.message_type === BOT) return
-    this.debugRaw(message)
     const id = String(message.message_id ?? message.client_id ?? '')
-    if (!id || !this.store.fresh(id)) return
+    if (!id || this.store.seen(id)) return
     const chat = message.group_id || message.from_user_id || ''
-    if (message.context_token) this.store.value.contexts[chat] = message.context_token
     const texts: string[] = []
     const files: NonNullable<Inbound['files']> = []
-    let reply: Inbound['quoted']
     for (const [index, item] of (message.item_list ?? []).entries()) {
+      const quoted = item.ref_msg ? await this.describeRef(item.ref_msg, id, index, files) : ''
       if (item.type === TEXT) {
-        const ref = item.ref_msg?.message_item
-        const refId = ref?.msg_id !== undefined ? String(ref.msg_id) : undefined
-        const said = [item.ref_msg?.title, ref?.text_item?.text].filter(Boolean).join(' | ')
-        const quoted = said || (refId ? this.quoted(refId) : undefined)
         texts.push((quoted ? `[引用: ${quoted}]\n` : '') + (item.text_item?.text ?? ''))
-        if (refId && !reply) reply = typeof ref?.create_time_ms === 'number' ? { id: refId, at: ref.create_time_ms } : { id: refId }
         continue
       }
       const kind = KINDS[item.type ?? 0]
-      if (!kind) continue
+      if (!kind) {
+        if (quoted) texts.push(`[引用: ${quoted}]`)
+        else if (item.type !== undefined) texts.push(`[微信消息（暂不支持的类型 ${item.type}）]`)
+        continue
+      }
+      if (quoted) texts.push(`[引用: ${quoted}]`)
       const media = item.image_item?.media ?? item.voice_item?.media ?? item.file_item?.media ?? item.video_item?.media
       const transcript = item.voice_item?.text
       const name = item.file_item?.file_name
@@ -319,38 +321,53 @@ export class WeChat implements Transport {
     }
     const text = texts.join('\n').trim()
     if (this.closed) return
-    this.inbound({
-      transport: this.id, id, chat, kind: message.group_id ? 'group' : 'direct', sender: message.from_user_id ?? '',
-      ...(text ? { text } : {}), ...(files.length ? { files } : {}), ...(reply ? { quoted: reply } : {}),
-      at: new Date(message.create_time_ms ?? Date.now()).toISOString(),
-    })
+    if (message.context_token) this.store.value.contexts[chat] = message.context_token
+    if (text || files.length) {
+      this.inbound({
+        transport: this.id, id, chat, kind: message.group_id ? 'group' : 'direct', sender: message.from_user_id ?? '',
+        ...(text ? { text } : {}), ...(files.length ? { files } : {}), at: new Date(message.create_time_ms ?? Date.now()).toISOString(),
+      })
+    }
+    // Seen only after media downloads and inbound handoff complete: a concurrent send's save mid-download must not mark it taken.
+    this.store.fresh(id)
     this.store.save()
   }
 
-  /** The words of a quoted message, if they can still be found. A failed lookup only means no prefix. */
-  private quoted(id: string): string | undefined {
-    try {
-      return this.quote?.(id) || undefined
-    } catch (error) {
-      this.log(`wechat quote ${id} not looked up: ${(error as Error).message}`)
-      return undefined
+  private async describeRef(
+    refMsg: NonNullable<Item['ref_msg']>,
+    messageId: string,
+    index: number,
+    files: NonNullable<Inbound['files']>,
+  ): Promise<string> {
+    const ref = refMsg.message_item
+    let detail = ref?.text_item?.text?.trim() ?? ''
+    if (!detail && ref) {
+      if (ref.type === IMAGE) {
+        detail = '[图片]'
+        const media = ref.image_item?.media
+        if (media?.encrypt_query_param && media.aes_key) {
+          try {
+            const bytes = await this.download(media)
+            const path = keep(
+              join(this.dir, 'media', hash(messageId).slice(0, 16)),
+              `${index + 1}-ref-image.${imageType(bytes) ?? 'jpg'}`,
+              bytes,
+            )
+            const look = await preview(path, bytes)
+            files.push({ path, kind: 'image', ...(look ? { preview: look } : {}) })
+          } catch (error) {
+            this.log(`wechat quoted image not downloaded: ${(error as Error).message}`)
+          }
+        }
+      } else if (ref.type === VOICE) {
+        detail = ref.voice_item?.text?.trim() ? `[语音] ${ref.voice_item.text.trim()}` : '[语音]'
+      } else if (ref.type === FILE) {
+        detail = ref.file_item?.file_name ? `[文件：${ref.file_item.file_name}]` : '[文件]'
+      } else if (ref.type === VIDEO) {
+        detail = '[视频]'
+      }
     }
-  }
-
-  /** One received message as a JSON line, before parsing, when KIN_WECHAT_RAW_LOG turns this on. */
-  private debugRaw(message: Message) {
-    const path = rawLogPath()
-    if (!path) return
-    try {
-      let line = JSON.stringify({ time: new Date().toISOString(), event: 'wechat-raw', message: redact(message) })
-      if (line.length > RAW_LOG_MAX) line = line.slice(0, RAW_LOG_MAX) + '…[truncated]'
-      try { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }) } catch { /* the append below reports it */ }
-      try { chmodSync(path, 0o600) } catch { /* a new file is created 0600 by the append */ }
-      appendFileSync(path, line + '\n', { mode: 0o600 })
-    } catch (error) {
-      // A debug switch must never stop a message from coming in.
-      this.log(`wechat raw debug not written: ${(error as Error).message}`)
-    }
+    return [refMsg.title?.trim(), detail].filter(Boolean).join(' | ')
   }
 
   private async download(media: Media) {
@@ -362,8 +379,8 @@ export class WeChat implements Transport {
     return Buffer.concat([decipher.update(Buffer.from(await response.arrayBuffer())), decipher.final()])
   }
 
-  /** Puts a file on the WeChat CDN, encrypted with a key of its own, and describes it for a message. Voice goes as a file, as it always did; `name` is what the other end sees. */
-  private async upload(to: Address, part: Exclude<Part, { text: string }>, bytes: Buffer, name?: string): Promise<Item> {
+  /** Puts a file on the WeChat CDN, encrypted with a key of its own, and describes it for a message. Voice goes as an m4a (or ogg fallback) file. */
+  private async upload(to: Address, part: Exclude<Part, { text: string }>, bytes: Buffer, fileName?: string): Promise<Item> {
     const key = randomBytes(16)
     const filekey = randomBytes(16).toString('hex')
     const image = part.kind === 'image'
@@ -380,14 +397,14 @@ export class WeChat implements Transport {
     })
     const param = response.headers.get('x-encrypted-param')
     const code = response.headers.get('x-error-code')
-    if (response.status === 500 && code === '-5104001') throw new CdnUploadInterrupted('微信媒体上传失败：500（' + code + '）')
+    if (image && (response.status >= 500 || response.status === 413)) throw new CdnUploadInterrupted(`微信媒体上传失败：${response.status}${code ? '（' + code + '）' : ''}`)
     if (!response.ok) throw new Error(`微信媒体上传失败：${response.status}${code ? '（' + code + '）' : ''}`)
     if (!param) throw new Error('微信媒体上传缺少回执')
     // The key goes as base64 of its hex, the form the receiving side reads.
     const media = { encrypt_query_param: param, aes_key: Buffer.from(key.toString('hex')).toString('base64'), encrypt_type: 1 }
     return image
       ? { type: IMAGE, image_item: { media, mid_size: encrypted.length } as Item['image_item'] }
-      : { type: FILE, file_item: { media, file_name: name ?? basename(part.file), len: String(bytes.length) } as Item['file_item'] }
+      : { type: FILE, file_item: { media, file_name: fileName ?? basename(part.file), len: String(bytes.length) } as Item['file_item'] }
   }
 
   private async get(endpoint: string, timeoutMs = 15_000) {
@@ -440,12 +457,6 @@ export class WeChat implements Transport {
 }
 
 class CdnUploadInterrupted extends Error {}
-
-/** What the other end sees for her voice: the day and minute it was said, never a hash. */
-function voiceName(at = new Date()) {
-  const two = (value: number) => String(value).padStart(2, '0')
-  return `语音-${two(at.getMonth() + 1)}${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}.mp3`
-}
 
 /** Only after the CDN refused the original upload. The original stays available for explicit full-size delivery. */
 async function smallPreview(file: string) {

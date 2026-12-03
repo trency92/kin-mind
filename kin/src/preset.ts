@@ -4,11 +4,14 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createHash } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
 import type {} from './index.js'
 import { agenda } from './calendar.js'
 import * as calendarTools from './calendar-tools.js'
@@ -17,14 +20,13 @@ import { PLATFORMS } from './contact/conversations.js'
 import { dialogueLine, type DialogueTurn } from './contact/draft.js'
 import * as contact from './contact/preset.js'
 import { MindError } from './mind.js'
-import { noteDegradation } from './health/degradations.js'
 import { replyNoteContext } from './reply-context.js'
 import { REPLY_INSTRUCTION } from './reply-output.js'
 import { PROVIDER } from './models.js'
-import { RECALL, renderContext, stamp, when } from './render.js'
+import { RECALL, extractLegacyContextHints, mergeMomentState, mergeStandingState, renderContext, stamp, when } from './render.js'
 import * as steward from './steward/preset.js'
 import * as talk from './talk/preset.js'
-import { heard, spoken, textOf, typed } from './turn.js'
+import { attachmentPathsOf, heard, spoken, textOf, typed } from './turn.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -46,6 +48,16 @@ declare module '@deepseek-ai/dsh-llm' {
       readonly rests?: readonly string[]
       /** Private notes already appended; retained in the log across restart and compaction. */
       readonly noteIds?: readonly string[]
+      /** Per-person digest of rendered impressions injected in this block, for cold-restart deduplication. */
+      readonly impressions?: Readonly<Record<string, string>>
+      /** Canonical tracked mood state after this block, for cold-restart delta deduplication. */
+      readonly mood?: string
+      /** Canonical tracked standing state after this block, for cold-restart delta deduplication. */
+      readonly standing?: string
+      /** True when this block introduced the conversation header (`（当前对话：…）`). */
+      readonly here?: boolean
+      /** Source ids of other-conversation turns shown or deduplicated in this block, for cold-restart deduplication. */
+      readonly elsewhereIds?: readonly string[]
     }
   }
 }
@@ -54,9 +66,48 @@ export const name = 'kin-preset'
 export const inject = ['kin', 'agents', 'systemPrompt', 'tools']
 
 /** How she keeps someone company while she works: a word first, and what is said meanwhile reaches her mid-turn. */
-const PRESENCE = '回话要快而跟手：平时一轮直接说完就结束，别在一个回合里连续多步调工具、反复查网页或把私密札记拆成单独的 kin_note 工具调用（心情随手写进回复 JSON 的 private_note 就好）。'
-  + '遇到需要查资料、连看几个网页、仔细比对核实、算东西或多步整理的活：如果不需要主人文件夹，就在 bubbles 里先回对方一句的同时调用 kin_background 丢给后台便宜的做事线异步做完，结果稍后送回来你再补充告诉对方；如果是在主人指定文件夹里干正经活，就用 kin_delegate。'
-  + '你做事的中途对方又说了话，会在你下一步之前送到你面前：照常回应，该改主意就改，不必等手头的事做完。'
+const PRESENCE = '回话要快而轻：日常闲聊一轮直接说完就结束，有心情想记就顺手写进回复 JSON 的 private_note，不必另调 kin_note。'
+  + '闲聊不必有来必答：对方明显收话（嗯、好、哈哈、晚安、去忙了）、随手丢表情包、你犯懒不想接，或者闹小别扭想晾对方一会儿时，直接交 action:"silent" 已读不回（心里话照样可写进 private_note），或用 kin_reply 选 later 过会儿再回都很自然；正经提问、交代的事或紧急情况照常回。'
+  + '上下文里的「此刻的状态」「想起来的事」「刚才心里记的」和「你心里对大家的大致印象」都是给你自己心里有数的参考，自然接着聊就行、分清自己想的和对方亲口说的；想翻更早旧事或别处对话再用 kin_recall 或 kin_conversations。'
+  + '逗嘴、撒娇或吐槽时可以顺手配 kin_sticker 或 kin_voice；提醒和日程用 kin_remind / kin_daily_plan / kin_routine / kin_calendar_mark。'
+  + '做事中途对方又说话，会在下一步前送到你面前，照常回应、该改主意就改。'
+
+const impressionDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16)
+
+const ELSEWHERE_MAX_AGE_MS = 72 * 3600_000
+const REVOCATION_ECHO_RE = /^关于你记的自己「/
+
+/** Filter cross-conversation turns to recent (<= 72h), unseen, non-echo, deduplicated bubbles (up to 8). */
+export function filterElsewhere(
+  turns: readonly DialogueTurn[],
+  seen?: ReadonlySet<string>,
+  now = Date.now(),
+): { turns: DialogueTurn[]; seenIds: string[] } {
+  const candidates: { turn: DialogueTurn; contentKey: string }[] = []
+  for (const turn of turns) {
+    if (turn.source_id && seen?.has(turn.source_id)) continue
+    const ts = Date.parse(turn.occurred_at)
+    if (Number.isFinite(ts) && now - ts > ELSEWHERE_MAX_AGE_MS) continue
+    const cleanText = (turn.text ?? '').trim()
+    if (!cleanText || REVOCATION_ECHO_RE.test(cleanText)) continue
+    const contentKey = `${turn.role}:${cleanText.replace(/\s+/g, ' ').slice(0, 120)}`
+    candidates.push({ turn, contentKey })
+  }
+  const kept: DialogueTurn[] = []
+  const keptKeys = new Set<string>()
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const entry = candidates[i]!
+    if (keptKeys.has(entry.contentKey)) continue
+    keptKeys.add(entry.contentKey)
+    kept.push(entry.turn)
+    if (kept.length >= 8) break
+  }
+  kept.reverse()
+  const seenIds = [...new Set(
+    candidates.filter((entry) => keptKeys.has(entry.contentKey)).map((entry) => entry.turn.source_id).filter(Boolean),
+  )]
+  return { turns: kept, seenIds }
+}
 
 const PHATIC_RE = /^(?:哈哈+|嘿嘿+|嘻嘻+|呵呵+|嗯+[啊呀呢]?|哦+[啊呀]?|好[的呀啊啦嘛哒]|行[的呀吧]?|收到|明白|了解|知道了|谢谢[你啦]?|晚安+|早安+|早啊?|拜拜+|在吗[？?]?|ok|okay|yes|yeah|yep|thx|thanks|haha+)[！!。.~～…，,\s？?]*$/i
 const FOLLOWUP_RE = /(?:^|[，,\s])(?:那|这|它|他|她|那个|这个|刚才|之前|后来|为什么|怎么[了啦回]|然后呢|所以呢|接着呢|还有吗|是吗|真的吗)/
@@ -99,7 +150,7 @@ export function apply(ctx: Context) {
   ctx.effect(() => ctx.systemPrompt.section({ name: 'kin-reply-envelope', order: ctx.systemPrompt.getSectionOrder('TOOL_SUBAGENT'), text: REPLY_INSTRUCTION }), 'kin reply envelope')
   ctx.on('agent/request', async ({ agent, turn, step }, next) => {
     const request = await next()
-    const input = heard(agent).at(-1)
+    const input = heard(agent, ctx.get('attachments')).at(-1)
     const sourceIds = [...restsOf(agent.session)].filter(id => !kin.erased.has(id) && /^(?:src|mem)_/.test(id)).slice(-200)
     kin.replyTargets.set(agent.session.id, {
       id: `note:${agent.session.id}:${turn}:${step}`,
@@ -112,55 +163,109 @@ export function apply(ctx: Context) {
 
   ctx.on('agent/request-error', async ({ failure }, next) => failure.code === 'REPLY_NOTE_SAVE_FAILED' ? undefined : next(), { prepend: true })
 
-  // Per-session deduplication for repeated mood/standing/channel/elsewhere context blocks across turns.
+  // Per-session deduplication for repeated mood/standing/impressions/channel/elsewhere context blocks across turns.
   const feelings = new Map<string, string>()
   const standings = new Map<string, string>()
+  const shownImpressions = new Map<string, Map<string, string>>()
   const shownHere = new Set<string>()
   const shownElsewhere = new Map<string, Set<string>>()
-  const showing = new Map<string, { message: string; feeling?: string; standing?: string; here?: boolean; elsewhereIds?: string[] }>()
+  const hydratedSessions = new Set<string>()
+  const showing = new Map<string, {
+    message: string
+    feeling?: string
+    standing?: string
+    impressions?: Record<string, string>
+    here?: boolean
+    elsewhereIds?: string[]
+  }>()
   const resetSessionHints = (id: string) => {
     feelings.delete(id)
     standings.delete(id)
+    shownImpressions.delete(id)
     shownHere.delete(id)
     shownElsewhere.delete(id)
+    hydratedSessions.delete(id)
+  }
+
+  // Hydrate all standing/session dedup hints from the current compaction window on cold restart so warm sessions
+  // never re-inject unchanged header, mood, traits, impressions, or other-conversation turns after an app restart.
+  const hydrateSessionHints = (session: Session) => {
+    if (!hydratedSessions.has(session.id)) {
+      const impressions = new Map<string, string>()
+      const elsewhereIds = new Set<string>()
+      let mood = ''
+      let standing = ''
+      let here = false
+      const end = Number(session.seq)
+      let startSeq = 0
+      for (let seq = end - 1; seq >= 0; seq--) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type === 'compaction/end' && !event.data.error) {
+          startSeq = seq + 1
+          break
+        }
+      }
+      for (let seq = startSeq; seq < end; seq++) {
+        const event = session.eventAt(SessionSeq(seq))
+        if (event?.type !== 'user/message' || event.data.source.kind !== 'kin-context') continue
+        const source = event.data.source
+        if (source.rests?.some((id) => kin.erased?.has(id))) continue
+        if (source.impressions) {
+          for (const [personId, digest] of Object.entries(source.impressions)) {
+            if (typeof digest === 'string' && digest) impressions.set(personId, digest)
+          }
+        }
+        const needLegacy = source.mood === undefined || source.standing === undefined
+          || source.here === undefined || source.elsewhereIds === undefined
+        const legacy = needLegacy ? extractLegacyContextHints(textOf(event.data)) : undefined
+        if (source.here || legacy?.here) here = true
+        if (typeof source.mood === 'string' && source.mood) mood = source.mood
+        else if (legacy?.mood) mood = mergeMomentState(mood, legacy.mood)
+        if (typeof source.standing === 'string' && source.standing) standing = mergeStandingState(standing, source.standing)
+        else if (legacy?.standing) standing = mergeStandingState(standing, legacy.standing)
+        if (Array.isArray(source.elsewhereIds)) {
+          for (const id of source.elsewhereIds) if (typeof id === 'string' && id) elsewhereIds.add(id)
+        } else if (legacy?.hasElsewhere && Array.isArray(source.rests)) {
+          for (const id of source.rests) if (typeof id === 'string' && id) elsewhereIds.add(id)
+        }
+      }
+      shownImpressions.set(session.id, impressions)
+      if (mood) feelings.set(session.id, mood)
+      if (standing) standings.set(session.id, standing)
+      if (here) shownHere.add(session.id)
+      if (elsewhereIds.size) shownElsewhere.set(session.id, elsewhereIds)
+      hydratedSessions.add(session.id)
+    }
+    return {
+      feeling: feelings.get(session.id) ?? '',
+      standing: standings.get(session.id) ?? '',
+      impressions: shownImpressions.get(session.id) ?? new Map<string, string>(),
+      elsewhere: shownElsewhere.get(session.id),
+    }
+  }
+
+  // Compaction ids whose session hints were already reset on the live `session/event`, so replaying
+  // `compaction/end` inside `record()` does not wipe post-compaction step-1 hints a second time.
+  const resetCompactions = new Set<string>()
+  // Per-session serialization queue for `record(agent)` so back-to-back turns never race or double-ingest.
+  const recording = new Map<string, Promise<void>>()
+  const enqueueRecord = (agent: Agent): Promise<void> => {
+    const id = agent.session.id
+    const prev = recording.get(id) ?? Promise.resolve()
+    const next = prev.catch(() => {}).then(() => record(agent))
+    recording.set(id, next)
+    void next.finally(() => { if (recording.get(id) === next) recording.delete(id) })
+    return next
   }
 
   // A compaction DSH just finished is being told to Core, by session: her next recall waits for it, so it reads
   // the new window (what the summary replaced may be offered again) and not the old one's.
   const compacted = new Map<string, Promise<unknown>>()
 
-  // What each session's context blocks rest on (memories and their sources), read from its log once and then
-  // kept as blocks are added. Deletion reaches these blocks too: as a turn starts Core is asked which of them
-  // are gone, and her lanes leave out every block resting on one (models.ts `erased`). A summary DSH writes of
-  // the conversation rests on what the blocks it replaced did, and on what an earlier summary among them did.
-  const resting = new Map<string, Set<string>>()
-  const rest = (ids: Set<string>, session: Session, event: SessionEvent | undefined) => {
-    if (event?.type === 'user/message' && event.data.source.kind === 'kin-context') {
-      for (const id of event.data.source.rests ?? []) ids.add(id)
-    } else if (event?.type === 'compaction/start') {
-      kin.summaries.set(event.data.compactionId, { at: new Date(event.time).getTime(), rests: new Set() })
-    } else if (event?.type === 'compaction/summary') {
-      const summary = kin.summaries.get(event.data.compactionId)
-      for (const seq of summary ? event.data.shadowedSeqs : []) {
-        const replaced = session.eventAt(seq)
-        const source = replaced?.type === 'user/message' ? replaced.data.source : undefined
-        const from = source?.kind === 'kin-context' ? source.rests : source?.kind === 'compact-checkpoint' ? kin.summaries.get(source.compactionId)?.rests : undefined
-        for (const id of from ?? []) summary!.rests.add(id)
-      }
-    }
-  }
-  const restsOf = (session: Session) => {
-    let ids = resting.get(session.id)
-    if (ids) return ids
-    resting.set(session.id, ids = new Set())
-    for (let seq = 0; seq < Number(session.seq); seq++) rest(ids, session, session.eventAt(SessionSeq(seq)))
-    return ids
-  }
-  async function forget(session: Session) {
-    const ids = [...restsOf(session)].filter((id) => !kin.erased.has(id))
-    if (!ids.length) return
-    kin.forgot((await kin.mind.call<{ deleted: string[] }>('deleted-sources', { source_ids: ids })).deleted)
-  }
+  // What each session's context blocks rest on (memories and their sources) is tracked on `kin`
+  // so both turn pre-step and idle/manual/overflow compaction share one erasure view.
+  const restsOf = (session: Session) => kin.restsOf(session)
+  const forget = (session: Session) => kin.forget(session)
 
   /** Core's receipt for a block of memories the session has kept; given again it changes nothing. */
   const acknowledge = (session: Session, event: SessionEvent, receipt: { id: string; epoch: string; marker: string }) =>
@@ -176,13 +281,20 @@ export function apply(ctx: Context) {
   // only on a receipt: taken up before the block is shown (memories whose sources changed since are not shown),
   // and acknowledged once the session has kept the block (the `session/event` below).
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
-    // What is gone is asked before anything further down reads the conversation: a compaction may summarize it in this very step.
-    if (step === 1) await forget(agent.session).catch(warn('deleted memories not checked'))
+    // Only block before `next()` when the session is large enough that auto-compaction could fire in this step;
+    // otherwise parallelize `forget()` with `memory-context` below (and `compaction.ts` also syncs before summarizing).
+    const meterTokens = step === 1 ? (ctx.get('tokenMeter')?.measure(agent.session, agent.session.requestHeader()).totalTokens ?? 0) : 0
+    const checkedBeforeNext = step === 1 && meterTokens >= 64_000
+    if (checkedBeforeNext) await forget(agent.session).catch(warn('deleted memories not checked'))
     const decision = await next()
     if (decision.kind === 'reject' || signal.aborted) return decision
     const { channel, ...scope } = kin.scopeOf(agent.session.id)
     const said = decision.messages.some(spoken)
-    const noteRead = () => replyNoteContext(agent.session, id => kin.mind.call('private-notes', { identifier: id, limit: 1, semantic: false, ...scope }))
+    const noteRead = () => replyNoteContext(
+      agent.session,
+      id => kin.mind.call('private-notes', { identifier: id, limit: 1, semantic: false, ...scope }),
+      stepId => kin.stepNotes?.get(stepId),
+    )
     if (step !== 1 && !said) {
       const noteContext = await noteRead()
       return noteContext ? { ...decision, messages: [...decision.messages, noteContext] } : decision
@@ -194,15 +306,30 @@ export function apply(ctx: Context) {
     let receipt: { id: string; epoch: string; marker: string } | undefined
     let rests: string[] = []
     let feeling: string | undefined
+    let moodEmitted = false
     let standingText: string | undefined
+    let standingEmitted = false
+    let emittedImpressions: Record<string, string> | undefined
     let elsewhere: DialogueTurn[] = []
-    const seenElsewhere = shownElsewhere.get(session)
+    let elsewhereSeenIds: string[] = []
+    const excludeSources = [...new Set([
+      ...decision.messages.flatMap((message) => (message.source.kind === 'kin-channel' && message.source.source ? [message.source.source] : [])),
+      ...(step > 1 && kin.lastSources.get(session) ? [kin.lastSources.get(session)!] : []),
+    ])]
+    const excludeSet = excludeSources.length ? new Set(excludeSources) : undefined
+    const hints = hydrateSessionHints(agent.session)
+    const impressionsSeen = hints.impressions
+    const seenElsewhere = hints.elsewhere
+    const recallBudget = impressionsSeen.size && standings.has(session) ? 1800 : 6000
     const [noteContext, recalled] = await Promise.all([
       noteRead(),
-      kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: 1800, session, ...scope,
+      kin.mind.call('memory-context', { query, purpose: 'chat', mode: 'light', budget: recallBudget, session, ...scope,
+        ...(excludeSources.length ? { exclude_source_ids: excludeSources } : {}),
         ...(channel !== 'own' && said ? { recent_dialogue: 'other-conversations' } : {}) })
         .then(async (answer) => {
-          elsewhere = (answer.recent_dialogue ?? []).slice(-8).filter((t: DialogueTurn) => !seenElsewhere?.has(t.source_id))
+          const filtered = filterElsewhere(answer.recent_dialogue ?? [], seenElsewhere)
+          elsewhere = filtered.turns
+          elsewhereSeenIds = filtered.seenIds
           if (answer.injection?.state === 'prepared') {
             const { id, epoch, marker } = answer.injection
             const begun = await kin.mind.call('context-delivery-begin', { session, epoch, id })
@@ -210,22 +337,32 @@ export function apply(ctx: Context) {
             receipt = { id, epoch, marker }
           }
           const rendered = renderContext(answer, kin.dimensions(), kin.nameOf, {
-            shown: feelings.get(session),
-            shownStanding: standings.get(session) ?? '',
+            shown: hints.feeling,
+            shownStanding: hints.standing,
+            shownImpressions: impressionsSeen,
+            impressionKey: impressionDigest,
+            ...(excludeSet ? { excludeSources: excludeSet } : {}),
           })
-          feeling = rendered.moodLine
-          standingText = rendered.standingText
+          feeling = rendered.moodState
+          moodEmitted = Boolean(rendered.moodEmitted)
+          standingText = rendered.standingState
+          standingEmitted = Boolean(rendered.standingEmitted)
+          if (rendered.emittedImpressions.size) {
+            emittedImpressions = Object.fromEntries(
+              [...rendered.emittedImpressions.entries()].map(([personId, text]) => [personId, impressionDigest(text)]),
+            )
+          }
           rests = rendered.rests
           return rendered.text
         })
         .catch((error) => (warn('recall skipped')(error), '')),
-      // A later step that brings new words asks again; the first step asked above.
-      step !== 1 && forget(agent.session).catch(warn('deleted memories not checked')),
+      !checkedBeforeNext && forget(agent.session).catch(warn('deleted memories not checked')),
     ])
     const withNotes = (messages: UserMessage[]) => noteContext ? [...messages, noteContext] : messages
     // What was just said joins her memory now: after her recall, so it is not recalled back to her, and
     // before she answers, so what she does with it this turn (a plan made of it, a reply held back) can name it.
     const source = await hear(session, decision.messages, internal(agent.session)).catch((error) => (warn('not recorded yet')(error), ''))
+    if (source) kin.lastSources.set(session, source)
     if (said) kin.timeline.mark(session, 'recalled')
     const needHere = step === 1 && !shownHere.has(session)
     // Her own conversation (her outings, her making, the routines she set herself) reaches no one.
@@ -243,28 +380,40 @@ export function apply(ctx: Context) {
     const days = step === 1 && ctx.get('kinCalendar')?.current()
     // They asked her to leave them be for a while: she may be here on a reminder, and they may be the one to take it back.
     const wait = step === 1 && channel !== 'own' && ctx.get('kinContact')?.askedToWait(scope.recipient_person_id)
-    const asked = wait && `（对方说过先别找他，到 ${wait} 为止。）`
+    const asked = wait && `（对方说过先别打扰，到 ${wait} 为止。）`
     const continuity = elsewhere.length ? '和这个人在其他对话里最近的记录（按原时间）：\n'
-      + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n')
-      + '\n接着办之前的事时，kin_conversations 可查原对话和文件路径。' : ''
-    // The two private places the owner named may see his own words on closeness; a group, a helper or a newcomer may
-    // not. It rides in the same block as the rest of her context, so it costs one line rather than a second message.
+      + elsewhere.map(turn => dialogueLine({ ...turn, text: turn.text.slice(0, 500) }, kin.nameOf(scope.recipient_person_id))).join('\n') : ''
+    // The two private places the owner named may see his own words on closeness; a group, a helper or a newcomer
+    // may not. It rides in the same block as the rest of her context, so it costs one line, not a second message.
     const closeness = step === 1 ? kin.intimacy(channel, scope.recipient_person_id) : undefined
-    const text = [here, days, away, asked, recalled, continuity, work, closeness, source && `这条消息的来源编号：${source}`].filter(Boolean).join('\n')
-    if (!text) return { ...decision, messages: withNotes(decision.messages) }
+    const text = [here, days, away, asked, recalled, continuity, work, closeness].filter(Boolean).join('\n')
+    if (!text) {
+      if (feeling !== undefined && feeling !== hints.feeling) {
+        if (feeling) feelings.set(session, feeling)
+        else feelings.delete(session)
+      }
+      return { ...decision, messages: withNotes(decision.messages) }
+    }
     const block = createUserMessage({
       content: [{ type: 'text', text }],
       source: {
         kind: 'kin-context', form: 'snapshot', sections: [{ name: 'kin-context', text }],
-        ...(recalled && receipt ? { receipt } : {}), ...((rests.length || elsewhere.length) ? { rests: [...rests, ...elsewhere.map(turn => turn.source_id)] } : {}),
+        ...(recalled && receipt ? { receipt } : {}),
+        ...((rests.length || elsewhere.length) ? { rests: [...rests, ...elsewhere.map(turn => turn.source_id)] } : {}),
+        ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
+        ...(recalled && moodEmitted && feeling ? { mood: feeling } : {}),
+        ...(recalled && standingEmitted && standingText ? { standing: standingText } : {}),
+        ...(needHere ? { here: true } : {}),
+        ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
       },
     })
     showing.set(session, {
       message: block.id,
-      ...(recalled && feeling ? { feeling } : {}),
-      ...(recalled && standingText !== undefined ? { standing: standingText } : {}),
+      ...(feeling !== undefined ? { feeling } : {}),
+      ...(standingText !== undefined ? { standing: standingText } : {}),
+      ...(recalled && emittedImpressions ? { impressions: emittedImpressions } : {}),
       ...(needHere ? { here: true } : {}),
-      ...(elsewhere.length ? { elsewhereIds: elsewhere.map(t => t.source_id) } : {}),
+      ...(elsewhereSeenIds.length ? { elsewhereIds: elsewhereSeenIds } : {}),
     })
     return { ...decision, messages: withNotes([...decision.messages, block]) }
   }, { prepend: true })
@@ -274,20 +423,27 @@ export function apply(ctx: Context) {
   // the turn, which is what makes it sure). And a compaction that just finished is told to Core at once.
   ctx.on('session/event', (session, event) => {
     if (event.type === 'compaction/end' && !event.data.error) {
+      resetCompactions.add(event.data.compactionId)
       resetSessionHints(session.id)
       compacted.set(session.id, kin.mind.call('memory-compact-ack', {
         session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
       }).catch(warn('compaction not told to her mind yet')))
     }
-    // A session read for the first time just now has this event in its reading already.
-    const read = resting.has(session.id)
-    const ids = restsOf(session)
-    if (read) rest(ids, session, event)
+    // Keep resting ids and compaction summaries synchronized with the session log.
+    restsOf(session)
     if (event.type !== 'user/message' || event.data.source.kind !== 'kin-context') return
     const shown = showing.get(session.id)
     if (shown && shown.message === event.data.id) {
-      if (shown.feeling) feelings.set(session.id, shown.feeling)
-      if (shown.standing !== undefined) standings.set(session.id, shown.standing)
+      if (shown.feeling !== undefined) {
+        if (shown.feeling) feelings.set(session.id, shown.feeling)
+        else feelings.delete(session.id)
+      }
+      if (shown.standing) standings.set(session.id, shown.standing)
+      if (shown.impressions) {
+        let seen = shownImpressions.get(session.id)
+        if (!seen) shownImpressions.set(session.id, seen = new Map())
+        for (const [personId, digest] of Object.entries(shown.impressions)) seen.set(personId, digest)
+      }
       if (shown.here) shownHere.add(session.id)
       if (shown.elsewhereIds?.length) {
         let seen = shownElsewhere.get(session.id)
@@ -308,7 +464,7 @@ export function apply(ctx: Context) {
     if (status !== 'idle') return
     kin.replyTargets.delete(agent.session.id)
     kin.timeline.rest(agent.session.id, kin.channelOf(agent.session.id) !== 'app')
-    void record(agent).then(() => kin.nudge(), warn('recording failed'))
+    void enqueueRecord(agent).then(() => kin.nudge(), warn('recording failed'))
   })
 
   // Her reply timeline: what the owner types in the app begins one as it enters her inbox (a platform's
@@ -320,8 +476,28 @@ export function apply(ctx: Context) {
     if (frame.type === 'chunk' && frame.chunk.type === 'text-delta' && frame.chunk.text) kin.timeline.mark(agent.session.id, 'spoke')
   })
 
-  /** Messages heard as their turn started (by message id, which is how Core knows them), not to be taken in twice. */
+  // Messages heard as their turn started (by message id, which is how Core knows them), not to be taken in twice.
   const taken = new Set<string>()
+
+  const isRegularFile = (filePath: string) => {
+    try { return existsSync(filePath) && statSync(filePath).isFile() } catch { return false }
+  }
+
+  const recordMessageAttachments = (
+    session: string, messageId: string, at: string, sourceId: string,
+    content: readonly { type: string; attachment?: any }[],
+  ) => {
+    const scope = kin.scopeOf(session)
+    for (const [idx, att] of attachmentPathsOf(content, ctx.get('attachments')).entries()) {
+      if (!isRegularFile(att.path)) continue
+      void kin.mind.call('runtime-event', {
+        id: `${messageId}:file:${idx}`, kind: 'artifact-observed', at, session,
+        speaker_person_id: OWNER, actor: OWNER, input_source_ids: [sourceId],
+        artifact: { path: att.path, ...(att.name ? { name: att.name } : {}) },
+        text: `收到${att.kind === 'image' ? '图片' : '文件'}：${att.path}`, no_appraisal: true, ...scope,
+      }).catch(warn('attachment observation not recorded'))
+    }
+  }
 
   /**
    * A session another agent or plugin opened (a review run, a helper): what it is given is a machine prompt, not the
@@ -330,31 +506,10 @@ export function apply(ctx: Context) {
   const internal = (session: Session): boolean =>
     session.header?.origin === 'subagent' || session.header?.parentSession !== undefined
 
-  /** The owner's words join her memory; what came from a channel already did as it arrived. */
-  async function hear(session: string, messages: UserMessage[], fromInternal = false) {
-    let source = ''
-    for (const message of messages) {
-      if (message.source.kind === 'kin-channel') {
-        source = message.source.source
-        continue
-      }
-      const text = spoken(message) ? typed(message) : ''
-      if (!text) continue
-      // A review or a helper session's prompt is not speech: her own words there are remembered by record().
-      if (fromInternal) continue
-      const at = new Date().toISOString()
-      ;({ source_id: source } = await kin.mind.call('ingest', {
-        id: message.id, text, at, session, speaker_person_id: OWNER, ...kin.scopeOf(session),
-      }))
-      taken.add(message.id)
-    }
-    return source
-  }
-
   /** What of one logged event is worth searching for later: speech, and the words a reply tool carried. */
   function searchable(event: SessionEvent | undefined): string {
     if (!event) return ''
-    if (event.type === 'user/message') return event.data.source.kind === 'user' ? typed(event.data) : ''
+    if (event.type === 'user/message') return event.data.source.kind === 'user' ? typed(event.data, ctx.get('attachments')) : ''
     if (event.type !== 'assistant/message') return ''
     const spoken = textOf(event.data.message)
     if (spoken) return spoken
@@ -369,64 +524,74 @@ export function apply(ctx: Context) {
     return ''
   }
 
+  /** The owner's words join her memory; what came from a channel already did as it arrived. */
+  async function hear(session: string, messages: UserMessage[], fromInternal = false) {
+    let source = ''
+    const store = ctx.get('attachments')
+    for (const message of messages) {
+      if (message.source.kind === 'kin-channel') {
+        source = message.source.source
+        continue
+      }
+      const text = spoken(message) ? typed(message, store) : ''
+      if (!text) continue
+      // A review or a helper session's prompt is not speech: her own words there are remembered by record().
+      if (fromInternal) continue
+      const at = new Date().toISOString()
+      ;({ source_id: source } = await kin.mind.call('ingest', {
+        id: message.id, text, at, session, speaker_person_id: OWNER, ...kin.scopeOf(session),
+      }))
+      recordMessageAttachments(session, message.id, at, source, message.content)
+      taken.add(message.id)
+    }
+    return source
+  }
+
   async function record(agent: Agent) {
     const session = agent.session
-    const fromInternal = internal(session)
     const end = Number(session.seq)
     const scope = kin.scopeOf(session.id)
+    const store = ctx.get('attachments')
     for (let seq = kin.recorded(session.id); seq < end; seq++) {
       const event = session.eventAt(SessionSeq(seq))
       const at = event && new Date(event.time).toISOString()
       const id = `${session.id}:${seq}`
-      // Her own words, indexed as the log has them: the search index is what lets compaction drop detail from what
-      // she sees without losing it. An index that cannot be written must not stop her memory or the turn.
-      const found = searchable(event)
-      if (found && (event?.type !== 'user/message' || !fromInternal)) {
-        try { kin.search.add(session.id, seq, at ?? '', event?.type === 'user/message' ? 'user' : 'assistant', found) }
-        catch { /* the log still has it; the index can be rebuilt */ }
-      }
-      if (event?.type === 'user/message' && event.data.source.kind === 'user' && !fromInternal) {
-        // His own words move the numbers: no switch and no levels, just a rise wherever he keeps going.
-        const said = typed(event.data)
-        if (said) kin.observe(said)
-      }
-      try {
-        if (event?.type === 'user/message' && event.data.source.kind === 'user' && !fromInternal) {
-          const text = typed(event.data)
-          if (text && !taken.delete(event.data.id)) {
-            await kin.mind.call('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
-          }
-        } else if (event?.type === 'user/message' && event.data.source.kind === 'kin-context' && event.data.source.receipt) {
-          // A receipt Core itself refuses (its window has moved on, the record is gone) is let go; one her mind
-          // could not take just now stops here and is given again when the next turn settles.
-          await acknowledge(session, event, event.data.source.receipt).catch((error: Error) => {
-            if (!(error instanceof MindError) || !error.detail.error || error.detail.error === 'OperationalError') throw error
-            warn('recall receipt refused')(error)
-          })
-        } else if (event?.type === 'assistant/message') {
-          const text = textOf(event.data.message)
-          if (text) await kin.mind.call('observe', { id, text, at, ...scope })
-        } else if (event?.type === 'compaction/end' && !event.data.error) {
-          // DSH summarized the older turns, the recall blocks in them included: Core may offer those memories again,
-          // and her mood is worth saying once more.
-          await kin.mind.call('memory-compact-ack', {
-            session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
-          })
-          resetSessionHints(session.id)
+      if (event?.type === 'user/message' && event.data.source.kind === 'user') {
+        const text = typed(event.data, store)
+        if (text && !taken.delete(event.data.id)) {
+          const { source_id } = await kin.mind.call<{ source_id: string }>('ingest', { id: event.data.id, text, at, session: session.id, speaker_person_id: OWNER, ...scope })
+          recordMessageAttachments(session.id, event.data.id, at!, source_id, event.data.content)
         }
-      } catch (error) {
-        // One record that cannot be written must not stop the rest of the conversation from being remembered.
-        // Only a refusal we can name (a semantic or runtime code from Core) is stepped over; anything else — a
-        // timeout, a gone process, a SQLite OperationalError that arrives with no code at all — keeps the cursor
-        // here and is given again, because dropping the rest of a conversation is the worse failure.
-        const message = (error as Error).message
-        try {
-          const detail = (error as { detail?: { code?: string; kind?: string } }).detail
-          const permanent = Boolean(detail?.code) && (detail?.kind === 'semantic' || detail?.kind === 'runtime')
-          void noteDegradation(kin.dataDir, 'memory-ingest', `${id}: ${message}`)
-          ctx.logger('kin').warn('memory ingest failed for %s: %s', id, message)
-          if (!permanent) break
-        } catch { /* a fault we cannot record still must not stop the loop */ }
+      } else if (event?.type === 'tool/result' && !event.data.message.isError) {
+        const found = attachmentPathsOf(event.data.message.content, store).filter((att) => isRegularFile(att.path))
+        for (const [idx, att] of found.entries()) {
+          await kin.mind.call('runtime-event', {
+            id: `${id}:artifact:${idx}`, kind: 'artifact-created', at, session: session.id,
+            artifact: { path: att.path, ...(att.name ? { name: att.name } : {}) },
+            text: `对话工具生成的${att.kind === 'image' ? '图片' : '文件'}：${att.path}`, no_appraisal: true, ...scope,
+          }).catch(warn('tool artifact not recorded'))
+        }
+      } else if (event?.type === 'user/message' && event.data.source.kind === 'kin-context' && event.data.source.receipt) {
+        // A receipt Core itself refuses (its window has moved on, the record is gone) is let go; one her mind
+        // could not take just now stops here and is given again when the next turn settles.
+        await acknowledge(session, event, event.data.source.receipt).catch((error: Error) => {
+          if (!(error instanceof MindError) || !error.detail.error || error.detail.error === 'OperationalError') throw error
+          warn('recall receipt refused')(error)
+        })
+      } else if (event?.type === 'assistant/message') {
+        const text = textOf(event.data.message)
+        if (text) await kin.mind.call('observe', { id, text, at, ...scope })
+      } else if (event?.type === 'compaction/end' && !event.data.error) {
+        // DSH summarized the older turns, the recall blocks in them included: Core may offer those
+        // memories again, and her mood is worth saying once more (unless already reset live).
+        await kin.mind.call('memory-compact-ack', {
+          session: session.id, actual_session: session.id, epoch: event.data.compactionId, completed: true,
+        })
+        if (!resetCompactions.delete(event.data.compactionId)) resetSessionHints(session.id)
+      }
+      const words = searchable(event)
+      if (words) {
+        try { kin.search.add(session.id, seq, at ?? '', event?.type === 'user/message' ? 'user' : 'assistant', words) } catch { /* a cache; the log stays the truth */ }
       }
       kin.markRecorded(session.id, seq + 1)
     }
@@ -482,7 +647,16 @@ export function apply(ctx: Context) {
         kin.mind.call<{ notes: { at: string; text: string }[] }>('private-notes', { query: args.about, limit: 3, ...scope }),
       ])
       const mine = notes.map((note) => `- ${stamp(note.at)}：${note.text}`)
-      return [renderContext(answer, kin.dimensions(), kin.nameOf, { ids: true }).text, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
+      const hints = exec.agent?.session ? hydrateSessionHints(exec.agent.session) : undefined
+      return [renderContext(answer, kin.dimensions(), kin.nameOf, {
+        ids: true,
+        ...(hints ? {
+          shown: hints.feeling,
+          shownStanding: hints.standing,
+          shownImpressions: hints.impressions,
+          impressionKey: impressionDigest,
+        } : {}),
+      }).text, mine.length ? '你当时心里记下的（只有你自己知道）：\n' + mine.join('\n') : '']
         .filter(Boolean).join('\n') || '没想起什么相关的。'
     },
   }))
@@ -490,7 +664,7 @@ export function apply(ctx: Context) {
   // Her calendar, the same gathering her page shows the owner (calendar.ts).
   ctx.tools.register(defineTool({
     name: 'kin_calendar',
-    description: '翻翻你的日程，和对方在你页面的日历上看到的是同一份：这几天里定了时间的事（提醒、你给自己定的打算、晚点要回的话、信拆开的日子、计划的步骤）、记着的一段日子和纪念日、'
+    description: '翻翻你的日程，和对方在你页面的日历上看到的是同一份：这几天里定了时间的事（提醒、今日打算、你给自己定的打算、晚点要回的话、信拆开的日子、计划的步骤）、记着的一段日子和纪念日、'
       + '已经做过的（日记、梦、出门、帮手做完的活、你主动发出的话），和还没做的（计划、帮手手头的活、心愿、约好的事）。'
       + '对方问起安排、哪天做过什么、还有什么没做时用。',
     parameters: {

@@ -5,7 +5,6 @@
  * was said there. A send of unknown outcome or a message under way is finished by its delivery, never
  * drafted again. Technical failures in a row hold new drafts, up to two hours apart.
  */
-import { agenda, timeOf } from '../calendar.js'
 import type { Answer } from '../heartbeat.js'
 import type { Host } from '../index.js'
 import type { Deliveries, Delivery } from './deliveries.js'
@@ -29,6 +28,7 @@ export interface Place {
 
 export class Reaching {
   readonly status: Record<string, Reach> = {}
+  private readonly lastGate = new Map<string, string>()
 
   constructor(
     private readonly host: Host,
@@ -50,12 +50,35 @@ export class Reaching {
     return this.status[OWNER]!
   }
 
-  /** Where she would reach someone: the conversation they last spoke to her in (the desktop chat for the owner otherwise). */
+  /** Where she would reach someone: prefers healthy connected channels, failing over from dead (`login-required`/`failed`/`stopped`) transports. */
   placeOf(id: string): Place | undefined {
+    const transports = this.host.ctx.get('kinTransports')
+    const present = (channel: string) => channel === 'app' || !transports || Boolean(transports.get(channel))
+    const healthy = (channel: string) => {
+      if (channel === 'app' || !transports) return true
+      const transport = transports.get(channel)
+      if (!transport) return false
+      const state = transport.status?.().state
+      return state !== 'login-required' && state !== 'failed' && state !== 'stopped'
+    }
     const key = this.activity(id).via ?? (id === OWNER ? 'app' : undefined)
     const conversation = key ? this.host.conversations()[key] : undefined
     if (key === 'app') return { key, channel: 'app', address: { chat: 'app', kind: 'direct' } }
-    return conversation?.address && { key: key!, channel: conversation.channel, address: conversation.address }
+    if (conversation?.address && healthy(conversation.channel)) {
+      return { key: key!, channel: conversation.channel, address: conversation.address }
+    }
+    for (const [altKey, alt] of Object.entries(this.host.conversations())) {
+      if ((alt.recipient ?? OWNER) !== id || altKey === 'app') continue
+      if (alt.address && healthy(alt.channel)) return { key: altKey, channel: alt.channel, address: alt.address }
+    }
+    if (id === OWNER) return { key: 'app', channel: 'app', address: { chat: 'app', kind: 'direct' } }
+    if (conversation?.address && present(conversation.channel)) {
+      return { key: key!, channel: conversation.channel, address: conversation.address }
+    }
+    for (const [altKey, alt] of Object.entries(this.host.conversations())) {
+      if ((alt.recipient ?? OWNER) !== id || altKey === 'app') continue
+      if (alt.address && present(alt.channel)) return { key: altKey, channel: alt.channel, address: alt.address }
+    }
   }
 
   /** Only known people with a matching, still-bound conversation can receive cross-person wishes. */
@@ -76,14 +99,12 @@ export class Reaching {
     }))
     // Companion agenda expansion uses Core's one-shot host entry, not its resident action set.
     const targets = await this.host.mind.run<Record<string, Record<string, unknown>>>('companion-targets', { routes })
-    // What her calendar holds for the next two days goes with the owner's entry (Core shows her every key of a
-    // target but its route): a review she is having anyway can think ahead of a day. It wakes nothing by itself.
+    // What her calendar holds (daily plans, reminders, marks, routines, and the next two days with IDs & recipients)
+    // goes with the owner's entry: a review she is having anyway can read and update it cleanly.
     const now = new Date()
-    const coming = targets[OWNER] && (await this.host.ctx.get('kinCalendar')?.items(now, new Date(now.getTime() + 2 * 86_400_000), true)
-      .catch((error: Error) => (this.host.log('contact: her calendar was not read for her review: ' + error.message), undefined)))
-      // A whole day (a stretch of days under way, today's anniversary) counts while it lasts.
-      ?.filter((item) => item.at && !item.done && item.kind !== 'review' && (item.at.length === 10 || timeOf(item) >= now.getTime()))
-    if (coming?.length) targets[OWNER]!.calendar = '接下来两天你日程上的事（到点各有各的安排，这里只是让你想事情时心里有数）：\n' + agenda(coming)
+    const calendar = targets[OWNER] && (await this.host.ctx.get('kinCalendar')?.reviewContext(now)
+      .catch((error: Error) => (this.host.log('contact: her calendar was not read for her review: ' + error.message), '')))
+    if (calendar) targets[OWNER]!.calendar = calendar
     // Who asked her to leave them be for a while, and until when.
     for (const [id, target] of Object.entries(targets)) {
       const known = [...people, ...groups].find((item) => item.id === id)
@@ -102,6 +123,7 @@ export class Reaching {
   may(delivery: Delivery): boolean {
     const rules = this.rules()
     if (delivery.kind === 'reply' || delivery.kind === 'notice') return true
+    if (delivery.kind === 'relay' && delivery.selfRelay) return true
     if (quiet(rules)) return false
     if (delivery.kind === 'reminder') return true
     if (asked(this.activity(delivery.recipient))) return false
@@ -129,8 +151,13 @@ export class Reaching {
       this.host.mind.call<T>(action, { ...args, recipient_person_id: target.id, conversation_key: place?.key ?? 'app' })
     // The rules hold what is new; a message under way or of unknown outcome is its delivery's to finish.
     const held = this.held(target)
-    // Record even a pre-draft hold: linked plans and her next review can see the real blocker.
-    await call('contact-gate', { reason: held ?? null, ...budget(this.rules(), this.activity(target.id)) })
+    // Record even a pre-draft hold, skipping redundant identical reports on quiet idle minutes.
+    const gateBudget = budget(this.rules(), this.activity(target.id))
+    const gateSig = `${held ?? ''}|${gateBudget.sent_today}|${gateBudget.max_per_day}`
+    if (this.lastGate.get(target.id) !== gateSig) {
+      await call('contact-gate', { reason: held ?? null, ...gateBudget })
+      this.lastGate.set(target.id, gateSig)
+    }
     if (held) return { state: 'waiting', reason: held }
     const epoch = this.activity(target.id).heard ?? ''
     // Waits she set herself (a time, their reply) come round.
@@ -195,22 +222,51 @@ export class Reaching {
     }
     if (!text) return cancel('draft-failed', { ...read, failure: { category: 'model-output', stage: 'contact-draft-output', code: 'contact-draft-empty-output', retry_condition: 'deepseek-decision' } })
     if (!place || this.held(target)) return cancel('Delivery conditions changed before sending', read)
+    const cancelShare = () => this.host.mind.call('share-cancel', { draft_id: attempt.id })
+      .catch((error: Error) => this.host.log(`contact: share-cancel failed for ${attempt.id}: ${error.message}`))
     // What she shares from what she found out is kept per person, so the same thing is not told twice.
+    let shareReserved = false
     if (decision.references?.length) {
-      await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
+      try {
+        await call('sharing-preflight', { draft_id: attempt.id, recipient: target.id, references: decision.references })
+        shareReserved = true
+      } catch (error) {
+        await cancelShare()
+        throw error
+      }
     }
     // Kept before Core hears of it, so a restart finishes it; the minute that keeps deliveries waits for Core's answer.
+    const transports = this.host.ctx.get('kinTransports')
+    const pickedSticker = decision.sticker
+      ? ((await transports?.stickersAsync?.(decision.sticker))?.[0] ?? transports?.stickers(decision.sticker)[0])
+      : undefined
+    const stickerFile = pickedSticker
+      ? (place.channel !== 'app' ? (await transports?.prepareSticker?.(pickedSticker.file)) ?? pickedSticker.file : pickedSticker.file)
+      : undefined
     const [delivery, pending] = await this.deliveries.prepare(attempt.id, async () => {
-      const delivery = this.deliveries.open({
-        id: attempt.id, kind: 'contact', key: place.key, recipient: target.id, transport: place.channel,
-        to: place.address, parts: decision.bubbles.map((bubble) => ({ text: bubble })),
-      })
-      const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
-      if (pending.state === 'canceled') this.deliveries.mark(delivery.id, { state: 'cancelled', remembered: true, reason: pending.reason })
-      return [delivery, pending] as const
+      let delivery: Delivery | undefined
+      try {
+        delivery = this.deliveries.open({
+          id: attempt.id, kind: 'contact', key: place.key, recipient: target.id, transport: place.channel,
+          to: place.address, parts: [
+            ...decision.bubbles.map((bubble) => ({ text: bubble })),
+            ...(pickedSticker && stickerFile ? [{ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description }] : []),
+          ],
+        })
+        const pending = await call('settle', { attempt_id: attempt.id, state: 'pending', ...chosen, ...read, text, outbound: { id: attempt.id, text, bubbles: decision.bubbles } })
+        if (pending.state === 'canceled') {
+          this.deliveries.mark(delivery.id, { state: 'cancelled', remembered: true, reason: pending.reason })
+          if (shareReserved) await cancelShare()
+        }
+        return [delivery, pending] as const
+      } catch (error) {
+        if (delivery) this.deliveries.discard(delivery.id)
+        if (shareReserved) await cancelShare()
+        throw error
+      }
     })
     if (pending.state === 'canceled') return { state: 'idle', reason: pending.reason }
-    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery))) as Delivery
+    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
     return { state: sent.state === 'accepted' ? 'complete' : sent.state, reason: sent.reason }
   }
 
@@ -228,13 +284,29 @@ export class Reaching {
       this.failed(group.id)
       throw error
     })
-    this.conversations.considered(place.key, fresh.map((heard) => heard.id))
+    this.note(group.id, { failures: undefined })
+    // Re-check whether an @-mention already flushed these messages while drafting, or rules changed.
+    const currentBacklog = new Set(this.conversations.backlog(place.key).map((heard) => heard.id))
+    const stillPresent = fresh.filter((heard) => currentBacklog.has(heard.id))
+    this.conversations.considered(place.key, stillPresent.map((heard) => heard.id))
+    if (!stillPresent.length) return { state: 'idle', reason: 'already-handled' }
+    if (this.held(group, true)) return { state: 'waiting', reason: this.held(group, true) }
     if (decision.action !== 'send' || !decision.bubbles.length) return { state: 'idle', reason: 'chose-to-wait' }
+    const transports = this.host.ctx.get('kinTransports')
+    const pickedSticker = decision.sticker
+      ? ((await transports?.stickersAsync?.(decision.sticker))?.[0] ?? transports?.stickers(decision.sticker)[0])
+      : undefined
+    const stickerFile = pickedSticker
+      ? (place.channel !== 'app' ? (await transports?.prepareSticker?.(pickedSticker.file)) ?? pickedSticker.file : pickedSticker.file)
+      : undefined
     const delivery = this.deliveries.open({
-      id: `chime:${place.key}:${fresh.at(-1)!.id}`, kind: 'chime', key: place.key, recipient: group.id,
-      transport: place.channel, to: place.address, parts: decision.bubbles.map((bubble) => ({ text: bubble })),
+      id: `chime:${place.key}:${stillPresent.at(-1)!.id}`, kind: 'chime', key: place.key, recipient: group.id,
+      transport: place.channel, to: place.address, parts: [
+        ...decision.bubbles.map((bubble) => ({ text: bubble })),
+        ...(pickedSticker && stickerFile ? [{ file: stickerFile, kind: 'image' as const, stickerId: pickedSticker.id, label: pickedSticker.description }] : []),
+      ],
     })
-    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery))) as Delivery
+    const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
     return { state: sent.state === 'accepted' ? 'complete' : sent.state }
   }
 
@@ -247,6 +319,12 @@ export class Reaching {
       const due = await this.host.mind.call('review-due', scope)
       if (due.action !== true) continue
       const answer = await this.host.mind.run<Answer>('review', { ...scope, unified_targets: await this.reviewTargets() })
+      const changes = answer.state === 'complete' ? answer.result?.calendar_changes : undefined
+      if (Array.isArray(changes) && changes.length) {
+        const eventId = answer.result?.event_id ?? answer.id ?? `review:${person.id}:${new Date().toISOString()}`
+        await this.host.ctx.get('kinCalendar')?.applyChanges(eventId, changes)
+          .catch((error: Error) => this.host.log(`contact: others review calendar_changes: ${error.message}`))
+      }
       this.status['review:' + person.id] = { ...answer, at: new Date().toISOString() }
       return answer
     }

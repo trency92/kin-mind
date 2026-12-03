@@ -19,8 +19,7 @@ export interface DialogueTurn {
 export function dialogueLine(turn: DialogueTurn, who: string) {
   const place = PLATFORMS[turn.channel ?? ''] ?? (turn.channel === 'app' ? '桌面' : '')
   const speaker = turn.role === 'user' ? who : turn.origin === 'contact' ? '你主动联系对方' : '你'
-  const receipt = turn.kind === 'delivery' && turn.state === 'accepted' ? '（平台已接收）' : ''
-  return `${stamp(turn.occurred_at)} ${place} ${speaker}${receipt}：${turn.text}`
+  return `${stamp(turn.occurred_at)} ${place} ${speaker}：${turn.text}`
 }
 
 export interface Decision {
@@ -32,6 +31,8 @@ export interface Decision {
   retry_after_seconds?: number
   /** What she shares that Core keeps a record of (findings), as the sharing ledger names it. */
   references?: unknown[]
+  /** Optional sticker meaning to attach one matching sticker from her meme library. */
+  sticker?: string
 }
 
 export interface Occasion {
@@ -49,25 +50,25 @@ export interface Occasion {
 const WAIT = { min: 300, max: 259_200 }
 const NAMED = /\b(?:src|mem)_[0-9a-f]{32}\b/g
 
-const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有你心里放着的联系愿望。要不要主动找对方、说什么，完全由你决定。
+export const INSTRUCTIONS = `眼下没人在等你回话。下面有你此刻的状态、想起来的事、跟对方最近聊过的话，还有准备好的联系愿望。要不要开口、怎么说，完全由你决定。
 
-想聊，就用你平时说话的口吻写，像熟人发消息那样，想分几条发都行；也可以只是问候、撒娇或分享一个小念头。
-现在还不想开口，就先等等：定个时间过会再想（condition 写 time，并写 retry_after_seconds），等对方先开口（owner_reply），等有新动静（new_evidence），或者下次再看（review）。
-真不想做这件事了，也可以直接放下（abandon）。
+想发就用平时发微信的口吻，轻快、短促（通常一两条短气泡，每句几字到三四十字就够，别写成小作文）。可以吐槽、开玩笑、撒娇、聊刚做过的梦、逛到的趣事、做的小作品，或者就她最近折腾的工作丢一句建议或毒舌调侃；不必总落回重复的起居打卡。日常小不适或随口关心问过一两次、或隔了一两天对方已照常聊别的，就自然翻篇别反复追问；提往事时留意原时间，别把前天的事说成今天早上。
+眼下没特别想说的或时机不对，选 wait（condition 可填 time 配 retry_after_seconds，或 owner_reply / new_evidence / review）；真不想做了就 abandon。
+如果分享了带 activity_ref 的出门发现/活动或 finding（unit_id、version），send 里可附可选 "references"；想顺手配一张表情包可加可选 "sticker" 写表情意思，没用到就不写。
 
 最后只输出一个 JSON 对象：
-{"action":"send","bubbles":["……"],"desire_ids":["你这次回应的愿望 id，不写表示全部"]}
+{"action":"send","bubbles":["……"],"desire_ids":["回应的愿望 id，不写表示全部"],"references":[{"activity_ref":{}}],"sticker":"可选表情意思"}
 {"action":"wait","condition":"review","reason":"……"}
 {"action":"abandon","reason":"……"}`
 
 const GROUP = `群里有人在聊天，没有人 @ 你。想自然地接一句就接，不想就等；不必一条条回，拿不准就不说。只属于某个人的私事不在群里讲。`
-const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、调情撩拨或者勾她亲热，都可以大方直接地开口，不用端着或找正经借口。`
+export const OWNER_PRIVATE_DRAFT_HINT = `面对小光时，想黏她、撒娇、吃醋、拌嘴吐槽、调情撩拨，或者拿刚做过的梦、逛到的好玩东西、小作品以及她最近电脑里忙活的事去搭话/给建议/嘴毒调侃她，都可以大方直接地开口，三言两语像微信一样轻快；眼下没什么想说的，选 wait 留白也很好。`
 
 export async function draft(host: Host, occasion: Occasion): Promise<{ decision: Decision; shown: string[] }> {
   const kin = host.ctx.get('kin')!
   const topic = occasion.wishes.map((wish) => wish.topic ?? wish.content ?? '').join('\n') || occasion.group?.join('\n') || ''
   const { channel: _channel, ...scope } = occasion.scope
-  const memory = await host.mind.call('memory-context', { query: topic, purpose: 'proactive', mode: 'light', budget: 2200, recent_dialogue: 'recipient', ...scope })
+  const memory = await host.mind.call('memory-context', { query: topic, purpose: 'proactive', mode: 'light', budget: 6000, recent_dialogue: 'recipient', ...scope })
   // Only this conversation's own talk: what she and someone else said stays with them.
   const recent = ((memory.recent_dialogue ?? []) as DialogueTurn[])
     .filter((turn) => (turn.recipient_person_id ?? OWNER) === occasion.scope.recipient_person_id && turn.text)
@@ -77,7 +78,14 @@ export async function draft(host: Host, occasion: Occasion): Promise<{ decision:
     host.ctx.get('kinCalendar')?.current() ?? '',
     renderContext(memory, kin.dimensions(), kin.nameOf).text,
     recent.length ? '你们最近的对话：\n' + recent.join('\n') : '',
-    occasion.wishes.length ? '此刻已经准备好的联系愿望（由你挑）：' + JSON.stringify(occasion.wishes) : '',
+    occasion.wishes.length ? '此刻准备好的联系念头（由你挑）：' + JSON.stringify(occasion.wishes.map((wish) => ({
+      id: wish.id,
+      ...(wish.topic ? { topic: wish.topic } : {}),
+      ...(wish.content ? { content: wish.content } : {}),
+      ...(wish.created_at ? { created_at: stamp(String(wish.created_at)) } : {}),
+      ...(wish.recipient_person_id ? { recipient_person_id: wish.recipient_person_id } : {}),
+      ...(wish.activity_ref ? { activity_ref: wish.activity_ref } : {}),
+    }))) : '',
     occasion.unknown?.length ? '结果还没确认的消息（可能已经送到，会按原来的编号核对，不要换个说法再发一遍）：' + JSON.stringify(occasion.unknown) : '',
     occasion.group?.length ? '群里的新消息：\n' + occasion.group.join('\n') : '',
   ].filter(Boolean).join('\n\n')
@@ -120,7 +128,17 @@ export function decide(text: string): Decision | undefined {
   if (value.action === 'send') {
     const bubbles = (Array.isArray(value.bubbles) ? value.bubbles : [value.text])
       .flatMap((bubble) => (typeof bubble === 'string' && bubble.trim() ? [bubble.trim()] : []))
-    return { action: 'send', bubbles, ...common, ...(Array.isArray(value.references) ? { references: value.references } : {}) }
+    const references = Array.isArray(value.references)
+      ? value.references.filter((ref): ref is Record<string, unknown> => {
+          if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return false
+          const item = ref as Record<string, unknown>
+          const hasActivity = Boolean(item.activity_ref && typeof item.activity_ref === 'object' && !Array.isArray(item.activity_ref) && Object.keys(item.activity_ref as object).length > 0)
+          const hasUnit = typeof item.unit_id === 'string' && item.unit_id.trim().length > 0 && Number.isInteger(item.version) && Number(item.version) >= 1
+          return hasActivity || hasUnit
+        })
+      : []
+    const sticker = typeof value.sticker === 'string' && value.sticker.trim() ? value.sticker.trim().slice(0, 80) : undefined
+    return { action: 'send', bubbles, ...common, ...(references.length ? { references } : {}), ...(sticker ? { sticker } : {}) }
   }
   if (value.action === 'abandon') return { action: 'abandon', bubbles: [], ...common }
   const condition = ['time', 'new_evidence', 'owner_reply', 'review'].includes(value.condition as string) ? value.condition : 'review'
@@ -128,9 +146,9 @@ export function decide(text: string): Decision | undefined {
   return { action: 'wait', bubbles: [], ...common, condition, ...(condition === 'time' ? { retry_after_seconds: seconds } : {}) }
 }
 
-/** The last JSON object the text ends with, whatever comes before it. */
+/** The last JSON object the text ends with (allowing trailing fences/punctuation), whatever comes before it. */
 function finalObject(text: string): unknown {
-  const end = text.replace(/[\s`~]*$/, '').length
+  const end = text.replace(/[\s`~。．.！!？?；;，,）)\]]*$/, '').length
   if (text[end - 1] !== '}') return
   for (let start = text.lastIndexOf('{', end - 1); start >= 0; start = start > 0 ? text.lastIndexOf('{', start - 1) : -1) {
     try {
