@@ -660,7 +660,9 @@ describe('P0-10: resident IPC pipe timeout escalation & spawn error safety', () 
 
     try {
       const started = Date.now()
-      const first = pipe.call('slow-op', {}, 80)
+      // The first call must outlive the child's start-up so the trap above is installed before SIGTERM arrives:
+      // a timeout shorter than Node's boot (80 ms on a loaded host) kills the child before it can ignore anything.
+      const first = pipe.call('slow-op', {}, 300)
       const second = pipe.call('queued-op-1', {}, 45_000)
       const third = pipe.call('queued-op-2', {}, 45_000)
 
