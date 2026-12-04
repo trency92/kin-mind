@@ -201,7 +201,7 @@ function Closeness() {
     skills: { key: string; name: string; note: string }[]
     actsVisible?: boolean
   }>('api/kin/intimacy', 30_000)
-  if (!data || !Array.isArray(data.parts)) return null
+  if (!data || !Array.isArray(data.parts) || !data.values) return null
   // The skills arrive newest first; the tag shows the highest rung reached, not the lowest.
   const learned = new Map<string, string>()
   for (const skill of data.skills ?? []) if (!learned.has(skill.key)) learned.set(skill.key, skill.name)
