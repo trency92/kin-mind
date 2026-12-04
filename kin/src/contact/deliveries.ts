@@ -64,6 +64,8 @@ export interface Delivery {
 }
 
 const MINUTE = 60_000
+/** How much text one joined platform message may carry: QQ rejects a longer content, and that would lose the whole reply. */
+const COMBINED_MAX = 1500
 /** A file part in words: what it is. */
 export const PART_WORDS = { image: '图片', voice: '语音', video: '视频', file: '文件' }
 const TRIES = 3
@@ -76,6 +78,20 @@ const KEEP_REVIEW_MS = 30 * 24 * 60 * MINUTE
 const FILE = 'deliveries.json'
 
 export const partId = (delivery: Delivery, index: number) => `${delivery.id}:${index}`
+
+/** One platform message's worth of text: split at a line break where it can, never longer than `max`. */
+function piecesOf(text: string, max: number): string[] {
+  const pieces: string[] = []
+  let rest = text
+  while (rest.length > max) {
+    const at = rest.lastIndexOf('\n', max)
+    const cut = at > max / 2 ? at : max
+    pieces.push(rest.slice(0, cut))
+    rest = rest.slice(cut).replace(/^\n+/, '')
+  }
+  if (rest) pieces.push(rest)
+  return pieces
+}
 
 export class Deliveries {
   private readonly all: Record<string, Delivery>
@@ -127,11 +143,17 @@ export class Deliveries {
   private collapse(parts: Part[], transport: string): Part[] {
     if (!this.transportOf(transport)?.combine) return parts
     const out: Part[] = []
-    for (const part of parts) {
-      const last = out[out.length - 1]
-      if ('text' in part && last && 'text' in last) last.text += '\n' + part.text
-      else out.push('text' in part ? { text: part.text } : { ...part })
+    let text = ''
+    const flush = () => {
+      if (!text) return
+      for (const piece of piecesOf(text, COMBINED_MAX)) out.push({ text: piece })
+      text = ''
     }
+    for (const part of parts) {
+      if ('text' in part) text = text ? text + '\n' + part.text : part.text
+      else { flush(); out.push({ ...part }) }
+    }
+    flush()
     return out
   }
 

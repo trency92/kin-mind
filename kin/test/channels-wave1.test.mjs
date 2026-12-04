@@ -651,6 +651,25 @@ describe('Deliveries combine: one message where the platform counts replies per 
     })
     assert.equal(separate.parts.length, 3, 'a platform without the limit keeps one bubble per message')
 
+    // A sticker between two sentences keeps its place: text on either side is its own message, never merged across it.
+    const mixed = deliveries.open({
+      id: 'reply:qq:2', kind: 'reply', key: 'qq:chat-1', recipient: 'person:person_a', transport: 'qq', to,
+      parts: [{ text: '看图' }, { file: '/synthetic/meme.png', kind: 'image', stickerId: 'meme-1', label: '笑' }, { text: '像不像你' }],
+    })
+    assert.equal(mixed.parts.length, 3)
+    assert.equal(mixed.parts[0].text, '看图')
+    assert.equal(mixed.parts[1].stickerId, 'meme-1')
+    assert.equal(mixed.parts[2].text, '像不像你')
+
+    // One very long step is split under the platform's per-message limit instead of being rejected whole.
+    const long = deliveries.open({
+      id: 'reply:qq:3', kind: 'reply', key: 'qq:chat-1', recipient: 'person:person_a', transport: 'qq', to,
+      parts: [{ text: '长的'.repeat(2000) }],
+    })
+    assert.ok(long.parts.length >= 2, 'a joined message longer than the limit is split')
+    assert.ok(long.parts.every((part) => part.text.length <= 1500))
+    assert.equal(long.parts.map((part) => part.text).join(''), '长的'.repeat(2000), 'no text is lost when splitting')
+
     const pacing = process.env.KIN_FAST_PACING
     process.env.KIN_FAST_PACING = '1'
     try {
@@ -664,6 +683,43 @@ describe('Deliveries combine: one message where the platform counts replies per 
     assert.equal(deliveries.get('reply:feishu:1').state, 'accepted')
     assert.equal(sent.filter((one) => one.id === 'qq').length, 2, 'the combined message and the later batch')
     assert.equal(sent.filter((one) => one.id === 'feishu').length, 3)
+  })
+
+  it('does not send a combine platform paragraph by paragraph while she is still writing', async () => {
+    const dir = mkdtempSync(join(tempRoot, 'combine-stream-'))
+    const qq = {
+      id: 'qq', combine: true, status: () => ({ state: 'connected' }),
+      send: async (_to, part, partId) => { return { state: 'accepted', platformId: partId } },
+    }
+    const { host } = makeHost({
+      dataDir: dir,
+      conversations: {
+        'qq:chat-1': {
+          channel: 'qq', recipient: 'person:person_a', address: { chat: 'chat-1', kind: 'direct' },
+          sessionId: 'sess-qq', title: '和主人的 QQ',
+        },
+      },
+    })
+    const deliveries = new deliveriesMod.Deliveries(host, (id) => (id === 'qq' ? qq : undefined), async () => {})
+    const conv = new conversationsMod.Conversations(host, () => ({ people: [], groups: [] }), () => deliveries, (id) => (id === 'qq' ? qq : undefined), () => {}, () => ({ kind: 'reply' }))
+    const fake = makeFakeSession('sess-qq')
+    try {
+      conv.stream(fake.session, { type: 'start', turn: 1, step: 1, attemptId: 'a1' })
+      conv.stream(fake.session, { type: 'chunk', turn: 1, step: 1, attemptId: 'a1', chunk: { type: 'text-delta', index: 0, text: '一\n\n二\n\n' } })
+      assert.equal(deliveries.list().length, 0, 'nothing goes out before the step is finished on a combine platform')
+
+      fake.session.append('assistant/message', {
+        turn: 1, step: 1,
+        message: { content: [{ type: 'text', text: '一\n\n二\n\n三' }] },
+      })
+      conv.forward(fake.session)
+      const delivery = deliveries.get('reply:sess-qq:1')
+      assert.ok(delivery, 'the finished step is delivered once')
+      assert.equal(delivery.parts.length, 1, 'and collapses to one message')
+      assert.equal(delivery.parts[0].text, '一\n二\n三')
+    } finally {
+      conv.close()
+    }
   })
 })
 
