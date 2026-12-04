@@ -1005,6 +1005,7 @@ describe('Wave 1 UI: VoiceCompanion, VoiceBubble, Channels preview, and SWR draf
         if (healthFail) return { ok: false, status: 503, statusText: 'Error', json: async () => ({ error: 'Health blip' }) }
         return { ok: true, status: 200, json: async () => ({ frozen: null, problems: [], resolved: [], checked: {}, days: [], now: { replying: false, delivering: false, rounds: [], lastMinute: null }, replies: [] }) }
       }
+      if (url === 'api/kin/intimacy') return { ok: true, status: 200, json: async () => ({ intimacy: { note: '' }, values: { parts: {}, acts: {} }, acts: [], parts: [], skills: [] }) }
       if (url === 'api/kin/contact') return { ok: true, status: 200, json: async () => ({ rules: { enabled: true, quietStart: 23, quietEnd: 7, maxPerDay: 3, minGapMinutes: 30, waitForReply: true, timeZone: 'UTC' }, status: {}, activity: {}, alerts: [], deliveries: [], people: {} }) }
       return { ok: true, status: 200, json: async () => ({}) }
     }

@@ -201,10 +201,10 @@ function Closeness() {
     skills: { key: string; name: string; note: string }[]
     actsVisible?: boolean
   }>('api/kin/intimacy', 30_000)
-  if (!data) return null
+  if (!data || !Array.isArray(data.parts)) return null
   // The skills arrive newest first; the tag shows the highest rung reached, not the lowest.
   const learned = new Map<string, string>()
-  for (const skill of data.skills) if (!learned.has(skill.key)) learned.set(skill.key, skill.name)
+  for (const skill of data.skills ?? []) if (!learned.has(skill.key)) learned.set(skill.key, skill.name)
   const gauges = (items: { key: string; name: string }[], numbers: Record<string, number>) => (
     <div className="kin-gauges" data-bare="">
       {items.map((item) => (
@@ -217,20 +217,20 @@ function Closeness() {
       ))}
     </div>
   )
-  const groups = [...new Set(data.acts.map((act) => act.group ?? '其他'))]
+  const groups = [...new Set((data.acts ?? []).map((act) => act.group ?? '其他'))]
   return (
     <>
       <section className="kin-card">
         <h3 className="kin-card-title">身体</h3>
-        {data.intimacy.note ? <p className="kin-hint">{data.intimacy.note}</p> : null}
-        {gauges(data.parts, data.values.parts)}
+        {data.intimacy?.note ? <p className="kin-hint">{data.intimacy.note}</p> : null}
+        {gauges(data.parts, data.values?.parts ?? {})}
       </section>
       {data.actsVisible ? <section className="kin-card">
         <h3 className="kin-card-title">性癖</h3>
         {groups.map((group) => (
           <div key={group} className="kin-close-group">
             <p className="kin-hint">{group}</p>
-            {gauges(data.acts.filter((act) => (act.group ?? '其他') === group), data.values.acts)}
+            {gauges((data.acts ?? []).filter((act) => (act.group ?? '其他') === group), data.values?.acts ?? {})}
           </div>
         ))}
       </section> : null}
