@@ -874,6 +874,7 @@ describe('Wave 2.5: preset serialization, host HTTP 400 / pre-validation & rotat
           },
         },
         persona: () => 'persona',
+        intimacy: () => undefined,
         nameOf: () => '小光',
         dimensions: () => ({}),
         channelOf: () => 'app',

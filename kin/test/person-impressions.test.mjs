@@ -208,6 +208,7 @@ describe('preset.ts: KV-cache-safe system prompt, cold-restart dedup, compaction
           },
         },
         persona: () => 'STATIC_PERSONA_BODY',
+        intimacy: () => undefined,
         nameOf,
         dimensions: () => ({}),
         channelOf: () => 'app',

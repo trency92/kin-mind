@@ -208,6 +208,7 @@ describe('preset.ts: filterElsewhere, cold-restart full hydration & legacy sessi
           },
         },
         persona: () => 'STATIC_PERSONA',
+        intimacy: () => undefined,
         nameOf,
         dimensions: () => ({}),
         channelOf: () => 'wechat',
