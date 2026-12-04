@@ -17,6 +17,7 @@ await build({
     root + '/kin/src/steward/create.ts',
     root + '/kin/src/contact/rules.ts',
     root + '/kin/src/contact/look.ts',
+    root + '/kin/src/contact/strangers.ts',
     root + '/kin/src/turn.ts',
   ],
   outdir: output, format: 'esm', platform: 'node', bundle: true, packages: 'external',
@@ -30,6 +31,7 @@ try {
   const { CREATION_SCHEMA, inspectCreationOutput } = await import(output + '/steward/create.js')
   const { hold } = await import(output + '/contact/rules.js')
   const { look } = await import(output + '/contact/look.js')
+  const { dayOf } = await import(output + '/contact/strangers.js')
   const { typed } = await import(output + '/turn.js')
   const { memoriesOf } = await import(output + '/render.js')
   const expected = '你好呀\n\n今天过得怎么样？'
@@ -136,6 +138,7 @@ try {
 
   // Health watch suppresses false route-fallback warnings when failed and answered resolved to the same provider/model.
   const sameRouteFindings = await watch({
+    file: name => join(output, name),
     mind: { call: async () => ({}), memoryWorker: { pid: process.pid, ends: [] }, modelFile: '' },
     heartbeat: { frozen: true, beats: {}, rounds: new Map() },
     model: {
@@ -153,6 +156,7 @@ try {
   assert.equal(sameRouteFindings.some(f => f.key === 'model:chat'), false)
 
   const fallbackFindings = await watch({
+    file: name => join(output, name),
     mind: { call: async () => ({}), memoryWorker: { pid: process.pid, ends: [] }, modelFile: '' },
     heartbeat: { frozen: true, beats: {}, rounds: new Map() },
     model: {
@@ -168,6 +172,28 @@ try {
     ctx: { get: () => undefined },
   })
   assert.equal(fallbackFindings.find(f => f.key === 'model:chat')?.level, 'warn')
+
+  // A message from a stranger is kept on today's file and reaches health as a warning that names that file;
+  // nothing kept today (or a directory that is not there) adds no finding.
+  const strangerHost = () => ({
+    file: name => join(output, name),
+    mind: { call: async () => ({}), memoryWorker: { pid: process.pid, ends: [] }, modelFile: '' },
+    heartbeat: { frozen: true, beats: {}, rounds: new Map() },
+    model: { last: { chat: { answered: { provider: 'p1', model: 'm1', effort: 'high' }, failed: [] }, task: undefined } },
+    config: { dataDir: output },
+    ctx: { get: () => undefined },
+  })
+  assert.equal((await watch(strangerHost())).some(f => f.key === 'strangers'), false)
+  const strangerDir = join(output, 'strangers')
+  mkdirSync(strangerDir, { recursive: true })
+  const droppedAt = '2026-12-04T04:05:06Z'
+  writeFileSync(join(strangerDir, `${dayOf(new Date())}.jsonl`),
+    JSON.stringify({ at: droppedAt, from: 'u-stranger', transport: 'feishu', chat: 'oc_1', kind: 'text', length: 5, text: '在吗你好' }) + '\n')
+  const strangerFinding = (await watch(strangerHost())).find(f => f.key === 'strangers')
+  assert.equal(strangerFinding?.level, 'warn')
+  assert.match(strangerFinding.detail, /feishu/)
+  assert.ok(strangerFinding.detail.includes(strangerDir), 'the finding says where the drops are kept')
+  rmSync(strangerDir, { recursive: true, force: true })
 
   // Creator schema complies with DSH object-root subset and classifies empty artifacts distinctly.
   assertObjectJsonSchema(CREATION_SCHEMA)
