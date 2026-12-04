@@ -17,6 +17,7 @@ import { replyWithCorrection, type ReplyTarget } from './reply-output.js'
 import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
 import { opencodeSession } from './model-session.js'
+import { noteDegradation } from './health/degradations.js'
 
 export { opencodeSession }
 import type { Context } from '@deepseek-ai/cordis'
@@ -380,7 +381,13 @@ export class KinModel extends LlmAdapter {
           this.last[lane] = { at: new Date().toISOString(), answered: null, failed: [...failed, { route, reason }] }
           throw error
         } else {
-          failure = { code: (error as { code?: string }).code ?? 'ROUTE_FAILED', message: (error as Error).message }
+          const code = (error as { code?: string }).code ?? 'ROUTE_FAILED'
+          // A step whose words never got a valid envelope, after the one repair, is her going quiet for a reason
+          // her page should show rather than leave to a log nobody opens.
+          if (code === 'INVALID_REPLY_ENVELOPE') {
+            noteDegradation(this.ctx.kin.dataDir, 'reply-envelope', `${route.provider}/${route.model}: ${(error as Error).message}`)
+          }
+          failure = { code, message: (error as Error).message }
         }
       } finally {
         clearTimeout(timer)

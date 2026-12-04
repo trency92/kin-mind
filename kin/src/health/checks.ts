@@ -25,6 +25,9 @@ export interface Finding {
 const HOUR = 3_600_000
 /** A round still going after this long is worth a look (the longest the old host allowed one, exploring, was 25 minutes). */
 const STUCK_MS = HOUR
+/** The minutes after her page opens: the minute has not ticked yet and the worker is still starting, which is not a fault. */
+const WARMING_MS = 5 * 60_000
+const BOOTED_AT = Date.now()
 const ROUTE_TODO = '到设置的「她用的模型」里换一条能用的路线；模型的密钥和地址在 DSH 的设置里'
 const RESTART_TODO = '在 DSH 的插件页把 KIN 关掉再打开'
 
@@ -62,6 +65,10 @@ const DEGRADED: Record<DegradationKind, { title: string; todo: string }> = {
   'reply-boundary': {
     title: '有一次回复没走回复封套',
     todo: '会话输出边界未就绪，那条回复按纯文本发出。偶发可以忽略，反复出现就看会话日志',
+  },
+  'reply-envelope': {
+    title: '回复封套被重试用尽',
+    todo: '模型这一步没交出气泡格式，重说一次仍不合格，那句话没发出去。偶发可以忽略；反复出现就换一条聊天线或检查提示词',
   },
   'stray-rejection': {
     title: '有一次没被等待的异步任务失败了',
@@ -112,8 +119,13 @@ export async function watch(host: Host): Promise<Finding[]> {
       todo: '常驻进程会自己重启。一直这样就看 DSH 日志里 kin 的报错，多半是 Python 环境（core/.venv）出了问题',
     })
   }
-  // Frozen, her heartbeat and memory worker rest on purpose.
-  if (!heartbeat.frozen) found.push(...beating(heartbeat), ...worker(mind))
+  // Frozen, her heartbeat and memory worker rest on purpose. In the first minutes after a start they are still
+  // coming up: a minute that has not ticked and a worker not spawned yet say nothing about her being broken.
+  if (!heartbeat.frozen) {
+    const warming = Date.now() - BOOTED_AT < WARMING_MS
+    if (!warming || heartbeat.lastMinute) found.push(...beating(heartbeat))
+    if (!warming || mind.memoryWorker.pid) found.push(...worker(mind))
+  }
   found.push(...await bridge(mind), ...models(model), ...rounds(heartbeat))
   if (facts) {
     found.push(...liveness(facts, heartbeat.frozen))
