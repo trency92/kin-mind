@@ -440,6 +440,10 @@ export class Conversations {
    * position the step began at.
    */
   stream(session: Session, frame: AssistantStreamFrame) {
+    const here = this.channelConversation(session.id)
+    // A platform that counts replies per message that came in (QQ: four an hour) gets her whole message once it is
+    // written: a paragraph at a time would spend that budget on every bubble.
+    if (here && this.transportOf(here[1].channel)?.combine) return
     if (frame.type === 'start') {
       const last = this.writing.get(session.id)
       // A step written again after words of it went out is not followed: its message, once whole, says what is left.

@@ -621,6 +621,52 @@ describe('P0-15 Proactive deliveries.open rollback + share-cancel wiring', () =>
   })
 })
 
+describe('Deliveries combine: one message where the platform counts replies per message that came in', () => {
+  it('joins her bubbles on a combine transport and sends them as one, while other platforms keep one bubble each', async () => {
+    const dir = mkdtempSync(join(tempRoot, 'combine-'))
+    const sent = []
+    const platform = (id, combine) => ({
+      id, combine, status: () => ({ state: 'connected' }),
+      send: async (_to, part, partId) => { sent.push({ id, part }); return { state: 'accepted', platformId: partId } },
+    })
+    const qq = platform('qq', true)
+    const feishu = platform('feishu', false)
+    const { host } = makeHost({ dataDir: dir })
+    const deliveries = new deliveriesMod.Deliveries(host, (id) => (id === 'qq' ? qq : id === 'feishu' ? feishu : undefined), async () => {})
+    const to = { chat: 'chat-1', kind: 'direct' }
+
+    const joined = deliveries.open({
+      id: 'reply:qq:1', kind: 'reply', key: 'qq:chat-1', recipient: 'person:person_a', transport: 'qq', to,
+      parts: [{ text: '一' }, { text: '二' }, { text: '三' }],
+    })
+    assert.equal(joined.parts.length, 1, 'three bubbles written in one batch are one message')
+    assert.equal(joined.parts[0].text, '一\n二\n三')
+    deliveries.extend('reply:qq:1', [{ text: '四' }])
+    assert.deepEqual(deliveries.get('reply:qq:1').parts.map((part) => part.text), ['一\n二\n三', '四'],
+      'a later batch is its own message, not joined into one already on its way')
+
+    const separate = deliveries.open({
+      id: 'reply:feishu:1', kind: 'reply', key: 'feishu:chat-1', recipient: 'person:person_a', transport: 'feishu', to,
+      parts: [{ text: '一' }, { text: '二' }, { text: '三' }],
+    })
+    assert.equal(separate.parts.length, 3, 'a platform without the limit keeps one bubble per message')
+
+    const pacing = process.env.KIN_FAST_PACING
+    process.env.KIN_FAST_PACING = '1'
+    try {
+      await deliveries.send('reply:qq:1')
+      await deliveries.send('reply:feishu:1')
+    } finally {
+      if (pacing === undefined) delete process.env.KIN_FAST_PACING
+      else process.env.KIN_FAST_PACING = pacing
+    }
+    assert.equal(deliveries.get('reply:qq:1').state, 'accepted')
+    assert.equal(deliveries.get('reply:feishu:1').state, 'accepted')
+    assert.equal(sent.filter((one) => one.id === 'qq').length, 2, 'the combined message and the later batch')
+    assert.equal(sent.filter((one) => one.id === 'feishu').length, 3)
+  })
+})
+
 describe('P0-16 WeChat store.fresh(id) ordering', () => {
   it('does not mark message seen before media download & inbound handoff complete, so mid-download restarts replay cleanly', async () => {
     const dir = mkdtempSync(join(tempRoot, 'wechat-fresh-'))
