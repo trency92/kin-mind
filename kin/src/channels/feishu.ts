@@ -3,9 +3,15 @@
  * lists each chat she knows from where the last complete one began (5 min overlap, never more than a day back),
  * so what a dropped connection missed still comes in, once. Attachments are saved to her data dir. Sends carry
  * an idempotency key Feishu keeps for an hour; delivery retries reuse that key.
+ *
+ * Her words go out as Feishu shows them: markdown as a rich-text post (a plain message would show the symbols),
+ * anything else as text. While she writes, the message she is answering carries a reaction — this platform has
+ * no typing state for a bot — and it is taken back when the turn ends. A reaction that fails is cosmetic and
+ * never fails the turn or a send.
  */
 import { mkdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
+import { cardText, forwardText, looksMarkdown, markdownPost, postText } from './feishu-rich.js'
 import { connect, type Socket } from './feishu-socket.js'
 import { call, hash, imageType, keep, outcome, preview, sent, Store, type State } from './store.js'
 import type { Address, Inbound, Part, Sent, Transport } from './transport.js'
@@ -26,6 +32,10 @@ const LOOKBACK = 24 * 60 * MINUTE
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const TOKEN_INVALID_CODES = new Set([99991661, 99991663, 99991664])
 const FILE_TYPES: Record<string, string> = { '.pdf': 'pdf', '.doc': 'doc', '.docx': 'doc', '.xls': 'xls', '.xlsx': 'xls', '.ppt': 'ppt', '.pptx': 'ppt', '.mp4': 'mp4' }
+/** The reaction that stands in for "typing": Feishu has no typing state for a bot, only reactions to react to. */
+const WORKING = 'Typing'
+/** A reaction is only put on a message that just came in: on a day-old one it would read as nonsense. */
+const REACTION_FRESH = 10 * MINUTE
 
 interface FeishuState extends State {
   /** Every chat she has heard from or written to, and the time before which nothing in it is missing. */
@@ -63,6 +73,21 @@ export class Feishu implements Transport {
   private readonly intake = new Map<string, Promise<void>>()
   /** Bounded LRU cache of quoted parent message snippets so replied-to context stays intact without extra API calls. */
   private readonly parentSnippets = new Map<string, string>()
+  /** The last thing a person said in a chat, and when: where a "typing" reaction goes, if it is still fresh. */
+  private readonly heard = new Map<string, { id: string; at: number }>()
+  /** The reaction standing in for "typing", by chat, so it can be taken back; `tries` counts failed removals. */
+  private readonly reacting = new Map<string, { message: string; id: string; tries: number }>()
+  /** An add on its way: a stop that arrives meanwhile waits for it rather than leaving the mark behind. */
+  private readonly adding = new Map<string, Promise<void>>()
+  /** Reaction attempts that failed in a row: after a few the platform evidently will not have them, and it is not asked again. */
+  private reactionsRefused = 0
+  private readonly reactionSaid = new Set<string>()
+  /** When a rich-text refusal was last logged: a tenant that dislikes posts must not fill her log with it. */
+  private postSaid = 0
+  /** Chat names asked for and kept (a shared chat card says only its id). */
+  private readonly names = new Map<string, { name?: string; until: number }>()
+  /** Who is in a group, by chat, read once an hour rather than once a message. */
+  private readonly memberships = new Map<string, { until: number; names: Promise<Map<string, string>> }>()
   private closed = false
   private problem?: string
   private current: ReturnType<Transport['status']> = { state: 'stopped' }
@@ -98,6 +123,11 @@ export class Feishu implements Transport {
     this.closed = true
     clearInterval(this.timer)
     this.socket?.close()
+    // A "typing" mark left standing would sit on his message for good: taken back while the token still works.
+    for (const standing of this.reacting.values()) {
+      void this.api('DELETE', `/open-apis/im/v1/messages/${encodeURIComponent(standing.message)}/reactions/${encodeURIComponent(standing.id)}`, undefined, false, 5_000).catch(() => {})
+    }
+    this.reacting.clear()
     this.current = { state: 'stopped' }
     // It hands over and writes nothing more, so it cannot undo what the connection opened next keeps. A message
     // it was still taking in was never marked seen: that one is given to the next connection again (a push left
@@ -125,19 +155,94 @@ export class Feishu implements Transport {
     const existing = retryUnknown && prior?.state === 'unknown' && prior.request && typeof prior.request === 'object'
       ? prior.request as { receive_id: string; msg_type: string; content: string; uuid: string }
       : undefined
+    // Kept whether this is a first send or a retry, so a post the platform refuses can still go as text.
+    const words = 'text' in part ? part.text : undefined
     let message: { msg_type: string; content: string } | undefined
     try {
-      if (!existing) message = 'text' in part ? { msg_type: 'text', content: JSON.stringify({ text: part.text }) } : await this.upload(part)
+      if (!existing) {
+        if ('text' in part) message = this.compose(part.text)
+        else message = await this.upload(part)
+      }
       await this.tenant()
     } catch (error) {
       return fail((error as Error).message)
     }
     // The same delivery id always gives the same uuid: Feishu makes at most one message of it within the hour.
     const request = existing ?? { receive_id: to.chat, ...message!, uuid: hash(id).slice(0, 32) }
-    const receipt = { chat: to.chat, at: retryUnknown && prior?.state === 'unknown' ? prior.at : Date.now(), request }
+    const at = retryUnknown && prior?.state === 'unknown' ? prior.at : Date.now()
     // On disk before the platform can see it: a stop half way leaves it unknown, never unsent.
-    this.store.settle(id, { ...receipt, state: 'unknown', reason: 'sending' })
-    return this.store.settle(id, { ...receipt, ...(await this.submit(request)) })
+    this.store.settle(id, { chat: to.chat, at, request, state: 'unknown', reason: 'sending' })
+    const result = await this.submit(request)
+    // A post the platform refused still reaches him as plain text, under the same id and uuid: words that show
+    // their markdown symbols are better than a reply that never arrives.
+    if (result.state === 'failed' && request.msg_type === 'post' && words !== undefined) {
+      if (Date.now() - this.postSaid >= HOUR) {
+        this.postSaid = Date.now()
+        this.log(`feishu refused a rich-text post (${result.reason ?? 'no reason given'}), sent as text`)
+      }
+      const plain = { ...request, msg_type: 'text', content: JSON.stringify({ text: words }) }
+      this.store.settle(id, { chat: to.chat, at, request: plain, state: 'unknown', reason: 'sending' })
+      return this.store.settle(id, { chat: to.chat, at, request: plain, ...(await this.submit(plain)) })
+    }
+    return this.store.settle(id, { chat: to.chat, at, request, ...result })
+  }
+
+  /** Her words as Feishu shows them: markdown as a rich-text post, anything else as text. */
+  private compose(text: string): { msg_type: 'text' | 'post'; content: string } {
+    return looksMarkdown(text)
+      ? { msg_type: 'post', content: markdownPost(text) }
+      : { msg_type: 'text', content: JSON.stringify({ text }) }
+  }
+
+  /**
+   * Feishu has no typing state for a bot: the sign is the reaction she puts on the message she is answering,
+   * taken back when the turn ends. Failing to put it on or take it off is cosmetic — logged once, then dropped.
+   */
+  async typing(to: Address, on: boolean) {
+    if (!on) {
+      // An add still on its way is waited for, so the mark it makes can be taken back in the same breath.
+      await this.adding.get(to.chat)?.catch(() => {})
+      const standing = this.reacting.get(to.chat)
+      if (!standing) return
+      try {
+        await this.api('DELETE', `/open-apis/im/v1/messages/${encodeURIComponent(standing.message)}/reactions/${encodeURIComponent(standing.id)}`, undefined, false, 10_000)
+        this.reacting.delete(to.chat)
+      } catch (error) {
+        // The id is kept for one more turn's end: dropping it now would leave the mark up for good.
+        standing.tries++
+        if (standing.tries >= 2) this.reacting.delete(to.chat)
+        this.reactionProblem((error as Error).message)
+      }
+      return
+    }
+    const heard = this.heard.get(to.chat)
+    if (!heard || Date.now() - heard.at > REACTION_FRESH) return
+    if (this.reacting.has(to.chat) || this.adding.has(to.chat) || this.reactionsRefused >= 3) return
+    const work = (async () => {
+      try {
+        const data = await this.api('POST', `/open-apis/im/v1/messages/${encodeURIComponent(heard.id)}/reactions`,
+          { reaction_type: { emoji_type: WORKING } }, false, 10_000)
+        const id = data?.reaction_id
+        if (typeof id === 'string' && id) this.reacting.set(to.chat, { message: heard.id, id, tries: 0 })
+        this.reactionsRefused = 0
+      } catch (error) {
+        this.reactionsRefused++
+        this.reactionProblem((error as Error).message)
+      }
+    })()
+    this.adding.set(to.chat, work)
+    try {
+      await work
+    } finally {
+      this.adding.delete(to.chat)
+    }
+  }
+
+  /** Said once per reason: a platform that will not have reactions must not fill her log turn after turn. */
+  private reactionProblem(reason: string) {
+    if (this.reactionSaid.has(reason) || this.reactionSaid.size >= 8) return
+    this.reactionSaid.add(reason)
+    this.log(`feishu reactions unavailable: ${reason}`)
   }
 
   async check(_to: Address, id: string): Promise<Sent> {
@@ -269,7 +374,12 @@ export class Feishu implements Transport {
     if (this.closed) return
     this.store.value.chats[message.chat] ??= { kind: message.kind, covered: message.at || Date.now() }
     if (message.fromBot || this.store.value.seen[message.id]) return
-    const { text, resources, mentioned } = await this.read(message)
+    this.heard.set(message.chat, { id: message.id, at: message.at || Date.now() })
+    const [read, senderName] = await Promise.all([
+      this.read(message),
+      message.kind === 'group' ? this.senderName(message.chat, message.sender) : Promise.resolve(undefined),
+    ])
+    const { text, resources, mentioned } = read
     const quoted = message.parentId ? await this.parentSnippet(message.parentId) : undefined
     const files: NonNullable<Inbound['files']> = []
     const notes: string[] = []
@@ -308,6 +418,7 @@ export class Feishu implements Transport {
     this.store.fresh(message.id)
     this.inbound({
       transport: this.id, id: message.id, chat: message.chat, kind: message.kind, sender: message.sender,
+      ...(senderName ? { senderName } : {}),
       ...(message.kind === 'group' ? { mentioned } : {}), ...(said ? { text: said } : {}), ...(files.length ? { files } : {}),
       at: new Date(message.at || Date.now()).toISOString(),
     })
@@ -340,9 +451,7 @@ export class Feishu implements Transport {
       switch (item.msg_type) {
         case 'text': snippet = String(content.text ?? ''); break
         case 'post': {
-          const post = content.content ? content : (Object.values(content)[0] as any) ?? {}
-          const lines = (post.content ?? []).map((line: any[]) => line.map((el) => el.text ?? (el.tag === 'img' ? '[图片]' : '')).join(''))
-          snippet = [post.title, ...lines].filter(Boolean).join(' ')
+          snippet = postText(content)
           break
         }
         case 'image': snippet = '[图片]'; break
@@ -364,23 +473,10 @@ export class Feishu implements Transport {
     let text = ''
     switch (message.type) {
       case 'text': text = content.text ?? ''; break
-      case 'post': {
-        // Pushed and listed posts may come wrapped in a locale.
-        const post = content.content ? content : (Object.values(content)[0] as any) ?? {}
-        const lines = (post.content ?? []).map((line: any[]) => line.map((element) => {
-          if (element.tag === 'img') resources.push({ key: element.image_key, type: 'image', kind: 'image' })
-          if (element.tag === 'media') resources.push({ key: element.file_key, type: 'file', kind: 'video', name: element.file_name })
-          if (element.tag === 'at') return String(element.user_id ?? '').startsWith('@_') ? element.user_id : '@' + (element.user_name ?? '')
-          if (element.tag === 'a') {
-            const label = String(element.text ?? '').trim()
-            const href = String(element.href ?? '').trim()
-            return href ? (label && label !== href ? `${label} (${href})` : href) : label
-          }
-          return element.text ?? ''
-        }).join(''))
-        text = [post.title, ...lines].filter(Boolean).join('\n')
+      case 'post':
+        // Pushed and listed posts may come wrapped in a locale; their pictures and files go to `resources`.
+        text = postText(content, resources)
         break
-      }
       case 'image': resources.push({ key: content.image_key, type: 'image', kind: 'image' }); break
       case 'file': resources.push({ key: content.file_key, type: 'file', kind: 'file', name: content.file_name }); break
       case 'audio': resources.push({ key: content.file_key, type: 'file', kind: 'voice', name: 'voice.opus' }); break
@@ -388,6 +484,21 @@ export class Feishu implements Transport {
       case 'sticker':
         if (content.file_key) resources.push({ key: content.file_key, type: 'file', kind: 'image', sticker: true })
         else text = '[表情]'
+        break
+      case 'merge_forward': {
+        // The event only says it is one; what it carries is listed from the message itself.
+        const lines = forwardText(await this.forwarded(message.id))
+        text = lines ? `[合并转发的聊天记录]\n${lines}` : '[合并转发的聊天记录]'
+        break
+      }
+      case 'share_chat': {
+        const name = await this.chatName(String(content.chat_id ?? content.open_chat_id ?? ''))
+        text = name ? `[分享的群聊：${name}]` : '[分享了一个群聊]'
+        break
+      }
+      case 'interactive':
+      case 'card':
+        text = cardText(content) || '[卡片消息]'
         break
       default: text = `[${message.type}]`
     }
@@ -433,16 +544,86 @@ export class Feishu implements Transport {
     })
   }
 
-  private async api(method: string, path: string, body?: FormData | (() => FormData), refreshed = false): Promise<any> {
-    const payload = typeof body === 'function' ? body() : body
+  /** The messages inside a merged-and-forwarded one: the event itself carries only the marker. */
+  private async forwarded(id: string): Promise<any[]> {
+    const data = await this.api('GET', `/open-apis/im/v1/messages/${encodeURIComponent(id)}`, undefined, false, 15_000).catch(() => undefined)
+    if (!Array.isArray(data?.items)) return []
+    // The answer carries the merged message itself as well as what it carries: the marker is not a sub-message.
+    return data.items.filter((item: { message_id?: string }) => item?.message_id !== id)
+  }
+
+  /** A shared chat's name, where the platform lets her read it: an id alone says nothing to her. */
+  private chatName(chatId: string): Promise<string | undefined> {
+    if (!chatId) return Promise.resolve(undefined)
+    const cached = this.names.get('chat:' + chatId)
+    if (cached && cached.until > Date.now()) return Promise.resolve(cached.name)
+    this.names.set('chat:' + chatId, { until: Date.now() + 6 * HOUR })
+    return this.api('GET', `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`, undefined, false, 8_000)
+      .then((data) => {
+        const name = typeof data?.name === 'string' && data.name.trim() ? data.name.trim() : undefined
+        this.names.set('chat:' + chatId, { name, until: Date.now() + (name ? 24 * HOUR : 6 * HOUR) })
+        return name
+      })
+      .catch(() => undefined)
+  }
+
+  /** What the platform calls a group's member: without it a stranger in a group reads as "有人". */
+  private async senderName(chat: string, openId: string): Promise<string | undefined> {
+    if (!openId) return undefined
+    // A name is worth a moment, never a stalled intake: the list is read in the background and used next time.
+    let timer: NodeJS.Timeout | undefined
+    const soon = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 1_500) })
+    try {
+      const names = await Promise.race([this.members(chat), soon])
+      return names?.get(openId)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Who is in a group, as the platform names them: the chat's member list (which carries names even where the
+   * contact API does not) read once, then kept for an hour. A refusal leaves the group without names, not broken.
+   */
+  private members(chat: string): Promise<Map<string, string>> {
+    const cached = this.memberships.get(chat)
+    if (cached && cached.until > Date.now()) return cached.names
+    const names = (async () => {
+      const found = new Map<string, string>()
+      let page = ''
+      for (let round = 0; round < 2; round++) {
+        const data = await this.api('GET', `/open-apis/im/v1/chats/${encodeURIComponent(chat)}/members?member_id_type=open_id&page_size=100`
+          + (page ? `&page_token=${encodeURIComponent(page)}` : ''), undefined, false, 4_000)
+        for (const item of data?.items ?? []) {
+          if (typeof item?.member_id === 'string' && typeof item?.name === 'string' && item.name.trim()) found.set(item.member_id, item.name.trim())
+        }
+        page = data?.has_more && typeof data.page_token === 'string' ? data.page_token : ''
+        if (!page) break
+      }
+      return found
+    })().catch(() => {
+      // Read again in a quarter of an hour rather than an hour: the platform may only have been busy.
+      const empty = new Map<string, string>()
+      this.memberships.set(chat, { until: Date.now() + 15 * MINUTE, names: Promise.resolve(empty) })
+      return empty
+    })
+    this.memberships.set(chat, { until: Date.now() + HOUR, names })
+    return names
+  }
+
+  private async api(method: string, path: string, body?: FormData | (() => FormData) | Record<string, unknown>, refreshed = false, timeout?: number): Promise<any> {
+    const form = typeof body === 'function' ? body() : body
+    const payload = form instanceof FormData ? form : form ? JSON.stringify(form) : undefined
+    const headers: Record<string, string> = { authorization: 'Bearer ' + await this.tenant() }
+    if (payload && !(form instanceof FormData)) headers['content-type'] = 'application/json; charset=utf-8'
     const response = await fetch(this.url(path), {
-      method, headers: { authorization: 'Bearer ' + await this.tenant() }, body: payload, signal: AbortSignal.timeout(payload ? 180_000 : 30_000),
+      method, headers, body: payload, signal: AbortSignal.timeout(timeout ?? (payload ? 180_000 : 30_000)),
     })
     let value: { code?: number; msg?: string; data?: any } | undefined
     try { value = await response.json() as { code?: number; msg?: string; data?: any } } catch { /* non-JSON error */ }
     if (!refreshed && (response.status === 401 || (value?.code !== undefined && TOKEN_INVALID_CODES.has(value.code)))) {
       this.token = undefined
-      return this.api(method, path, body, true)
+      return this.api(method, path, body, true, timeout)
     }
     if (!value) throw new Error(`飞书响应无法解析 ${path.split('?')[0]}：http ${response.status}`)
     if (value.code !== 0) throw new Error(`飞书拒绝了 ${path.split('?')[0]}：${value.code} ${value.msg ?? ''}`.trim())
