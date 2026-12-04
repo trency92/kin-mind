@@ -12,8 +12,10 @@ import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
+import { noteDegradation } from '../health/degradations.js'
 import { appendLog, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
+import { QQ, type QQAccount } from './qq.js'
 import { deleteSticker, listStickers, markUsed, prepareStickerForSend, saveSticker, stickers, stickersAsync, updateSticker, uploadSticker } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
 import { decodeSilkToWav, hearDeepSeek, isSilkV3, resolveFfmpeg, speakDeepSeek, sweepVoice, synthesizeDeepSeekWav, Voice, type VoiceConfig } from './voice.js'
@@ -28,11 +30,12 @@ declare module '@deepseek-ai/cordis' {
 interface Accounts {
   wechat?: WeChatAccount
   feishu?: FeishuAccount
+  qq?: QQAccount
   voice?: VoiceConfig
   hearing?: { python: string; model?: string; ffmpeg?: string }
 }
 
-type Id = 'wechat' | 'feishu'
+type Id = 'wechat' | 'feishu' | 'qq'
 
 const address = (value: unknown): value is string => typeof value === 'string' && /^https?:\/\/\S+$/.test(value.trim())
 
@@ -44,6 +47,14 @@ export function channels(host: Host) {
     writeFileSync(tmp, JSON.stringify(accounts, null, 2) + '\n', { mode: 0o600 })
     chmodSync(tmp, 0o600)
     renameSync(tmp, file)
+  }
+  // QQ's AppID and secret may come from the deployment (KIN_QQ_APP_ID / KIN_QQ_APP_SECRET) instead of her page: a
+  // bot's secret is not something to retype, and the file that holds it is already owner-only.
+  const qqAccount = (): QQAccount | undefined => {
+    if (accounts.qq?.appId && accounts.qq?.appSecret) return accounts.qq
+    const appId = process.env.KIN_QQ_APP_ID?.trim()
+    const appSecret = process.env.KIN_QQ_APP_SECRET?.trim()
+    return appId && appSecret ? { appId, appSecret } : undefined
   }
 
   const running = new Map<Id, Transport>()
@@ -77,21 +88,33 @@ export function channels(host: Host) {
     await running.get(id)?.close()
     running.delete(id)
     const dir = host.file(join('channels', id))
+    const qq = id === 'qq' ? qqAccount() : undefined
     const transport = id === 'wechat'
       ? accounts.wechat && new WeChat(accounts.wechat, dir, save, host.log, () => notifyConnected('wechat'), () => ffmpegPath())
-      : accounts.feishu && new Feishu(accounts.feishu, dir, host.log, () => notifyConnected('feishu'))
+      : id === 'qq'
+        ? qq && new QQ(qq, dir, host.log)
+        : accounts.feishu && new Feishu(accounts.feishu, dir, host.log, () => notifyConnected('feishu'))
     if (!transport) return
     running.set(id, transport)
-    await transport.start(arrive).catch((error: Error) => host.log(`${id} did not start: ${error.message}`))
+    // A channel that cannot start is the owner's business, not a line in a log: without it she looks fine and never
+    // answers on that side.
+    await transport.start(arrive).catch((error: Error) => {
+      host.log(`${id} did not start: ${error.message}`)
+      noteDegradation(host.config.dataDir, 'channel-down', `${id}: ${error.message}`)
+    })
   }
-  void open('wechat')
-  void open('feishu')
+  for (const id of ['wechat', 'feishu', 'qq'] as const) {
+    void open(id).catch((error: Error) => {
+      host.log(`${id} did not open: ${error.message}`)
+      noteDegradation(host.config.dataDir, 'channel-down', `${id}: ${error.message}`)
+    })
+  }
   // One line per boot in the deployment's JSON log: which channels this run tries to open, so a restart can be told
   // from a crash and a channel that is configured but silently did not start is visible.
   try {
     appendLog(logFile(host.config.dataDir), 'start', {
       pid: process.pid,
-      channels: Object.keys(accounts).filter((id) => ['wechat', 'feishu', 'qq'].includes(id)),
+      channels: [...(['wechat', 'feishu'] as const).filter((id) => accounts[id]), ...(qqAccount() ? ['qq'] : [])],
     })
   } catch { /* the log is a convenience; booting is not */ }
 
@@ -365,11 +388,13 @@ export function channels(host: Host) {
   const view = async () => {
     const status = (id: Id) => running.get(id)?.status() ?? { state: 'stopped' as const }
     const { wechat, feishu, voice: speech, hearing } = accounts
+    const qq = qqAccount()
     const hasKey = Boolean(await deepseekKey())
     const effectiveVoice = speech ?? (hasKey ? { provider: 'deepseek' as const, voiceId: 'stella', ffmpeg: ffmpegPath() } : null)
     return {
       wechat: wechat ? { baseUrl: wechat.baseUrl, cdnBaseUrl: wechat.cdnBaseUrl, userId: wechat.userId ?? null, status: status('wechat') } : null,
       feishu: feishu ? { appId: feishu.appId, domain: feishu.domain, status: status('feishu') } : null,
+      qq: qq ? { appId: qq.appId, status: status('qq') } : null,
       voice: effectiveVoice,
       hearing: hearing
         ? { python: hearing.python, ...(hearing.model ? { model: hearing.model } : {}), ...(hearing.ffmpeg ? { ffmpeg: hearing.ffmpeg } : {}) }
@@ -405,6 +430,18 @@ export function channels(host: Host) {
       accounts.feishu = { appId: appId.trim(), appSecret: secret, domain: domain.trim() }
       save()
       await open('feishu')
+      return view()
+    },
+  })
+  host.route('/api/kin/channels/qq', {
+    POST: async (request) => {
+      const { appId, appSecret } = await host.body<QQAccount>(request)
+      // A secret left empty keeps the one already saved (or the deployment's).
+      const secret = appSecret?.trim() || accounts.qq?.appSecret || process.env.KIN_QQ_APP_SECRET?.trim()
+      if (!appId?.trim() || !secret) throw new Error('AppID 和 AppSecret 都要填')
+      accounts.qq = { appId: appId.trim(), appSecret: secret }
+      save()
+      await open('qq')
       return view()
     },
   })
@@ -481,7 +518,7 @@ export function channels(host: Host) {
   host.route('/api/kin/channels/remove', {
     POST: async (request) => {
       const { id } = await host.body<{ id: Id }>(request)
-      if (id !== 'wechat' && id !== 'feishu') throw new Error('没有这个渠道')
+      if (id !== 'wechat' && id !== 'feishu' && id !== 'qq') throw new Error('没有这个渠道')
       await running.get(id)?.close()
       running.delete(id)
       delete accounts[id]
