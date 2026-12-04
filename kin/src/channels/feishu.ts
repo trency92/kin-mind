@@ -36,6 +36,11 @@ const FILE_TYPES: Record<string, string> = { '.pdf': 'pdf', '.doc': 'doc', '.doc
 const WORKING = 'Typing'
 /** A reaction is only put on a message that just came in: on a day-old one it would read as nonsense. */
 const REACTION_FRESH = 10 * MINUTE
+/** The emoji he uses, in words she reads; anything else is named by its platform type. */
+const EMOJI_WORDS: Record<string, string> = {
+  THUMBSUP: '点赞', OK: 'OK', DONE: '完成', HEART: '爱心', SMILE: '微笑', LAUGH: '大笑',
+  CRY: '哭', ANGRY: '生气', THANKS: '感谢', CLAP: '鼓掌', THINKING: '思考', SURPRISE: '惊讶',
+}
 
 interface FeishuState extends State {
   /** Every chat she has heard from or written to, and the time before which nothing in it is missing. */
@@ -245,6 +250,39 @@ export class Feishu implements Transport {
     this.log(`feishu reactions unavailable: ${reason}`)
   }
 
+  /**
+   * A tap of an emoji on a message of hers, as something she hears. Only on her own words: her receipts say what
+   * she sent, so a reaction elsewhere — or one from the bot itself — is not a message to her.
+   */
+  private async reacted(data: any, added: boolean) {
+    if (String(data.operator_type ?? '') !== 'user') return
+    const messageId = String(data.message_id ?? '')
+    const emoji = String(data.reaction_type?.emoji_type ?? '')
+    const reactor = String(data.user_id?.open_id ?? data.user_id?.user_id ?? '')
+    if (!messageId || !emoji || !reactor) return
+    // Her own "typing" mark must not come back to her as something he did.
+    if (emoji === WORKING) return
+    const receipt = Object.values(this.store.value.sent).find((one) => one.platformId === messageId)
+    if (!receipt) return
+    const chat = receipt.chat
+    const at = Number(data.action_time)
+    // Millisecond values from the platform land far inside what a date can hold; anything else is taken as now.
+    const when = Number.isFinite(at) && at > 0 && at <= 8.64e15 ? at : Date.now()
+    const id = `reaction:${messageId}:${emoji}:${reactor}:${added ? 'add' : 'remove'}:${when}`
+    // Marked before anything else can await: the same tap delivered twice is one thing heard. Written down now,
+    // so a restart between the tap and the next save cannot make it arrive again.
+    if (!this.store.fresh(id)) return
+    this.store.save()
+    const kind = this.store.value.chats[chat]?.kind ?? 'direct'
+    const senderName = kind === 'group' ? await this.senderName(chat, reactor) : undefined
+    this.inbound({
+      transport: this.id, id, chat, kind, sender: reactor,
+      ...(senderName ? { senderName } : {}),
+      text: added ? `[点了个表情：${EMOJI_WORDS[emoji] ?? emoji}]` : `[把表情收回去了：${EMOJI_WORDS[emoji] ?? emoji}]`,
+      at: new Date(when).toISOString(),
+    })
+  }
+
   async check(_to: Address, id: string): Promise<Sent> {
     const receipt = this.store.value.sent[id]
     // Receipts are kept a week: an older unknown send can no longer be confirmed, and failed would mean "send it again".
@@ -306,7 +344,14 @@ export class Feishu implements Transport {
   }
 
   private async pushed(event: any) {
-    if (event.header?.event_type !== 'im.message.receive_v1') return
+    const type = event.header?.event_type
+    // He taps an emoji on something she said: that reaches her like a word, not as a lifecycle signal.
+    if (type === 'im.message.reaction.created_v1' || type === 'im.message.reaction.deleted_v1') {
+      void this.reacted(event.event ?? {}, type === 'im.message.reaction.created_v1')
+        .catch((error) => this.log(`feishu reaction event not taken in: ${(error as Error).message}`))
+      return
+    }
+    if (type !== 'im.message.receive_v1') return
     const { message, sender } = event.event ?? {}
     if (!message?.message_id || !message?.chat_id) return
     // ACK WebSocket events within Feishu's 3s deadline instead of awaiting slow media downloads.

@@ -283,6 +283,83 @@ describe('Feishu rich text: what comes in', () => {
   })
 })
 
+describe('Feishu rich text: a tap on her words', () => {
+  const wait = () => new Promise((done) => setTimeout(done, 60))
+
+  it('hears an emoji on a message she sent, once, and not others', async () => {
+    const { server, domain } = await fake()
+    const dir = mkdtempSync(join(tempRoot, 'react-'))
+    try {
+      const seen = []
+      const feishu = new feishuMod.Feishu({ appId: 'cli_a', appSecret: 'sec_a', domain }, dir, () => {})
+      feishu.inbound = (message) => seen.push(message)
+      await feishu.send({ chat: 'oc_1', kind: 'direct' }, { text: '晚安' }, 'd-said')
+      const platformId = feishu.store.value.sent['d-said'].platformId
+      const tap = {
+        header: { event_type: 'im.message.reaction.created_v1' },
+        event: { message_id: platformId, operator_type: 'user', user_id: { open_id: 'ou_u1' }, reaction_type: { emoji_type: 'THUMBSUP' }, action_time: '1700000000000' },
+      }
+      await feishu.pushed(tap)
+      await wait()
+      assert.equal(seen.length, 1)
+      assert.equal(seen[0].text, '[点了个表情：点赞]')
+      assert.equal(seen[0].chat, 'oc_1')
+      assert.equal(seen[0].kind, 'direct')
+      assert.equal(seen[0].at, new Date(1_700_000_000_000).toISOString())
+
+      // The same tap delivered twice is one thing heard.
+      await feishu.pushed(tap)
+      await wait()
+      assert.equal(seen.length, 1)
+
+      // The bot's own mark, and a tap on anybody else's message, are not hers to hear.
+      await feishu.pushed({ ...tap, event: { ...tap.event, operator_type: 'app', action_time: '1700000002000' } })
+      await feishu.pushed({ ...tap, event: { ...tap.event, message_id: 'om_not_hers', action_time: '1700000003000' } })
+      await feishu.pushed({ ...tap, event: { ...tap.event, reaction_type: { emoji_type: 'Typing' }, action_time: '1700000004000' } })
+      await wait()
+      assert.equal(seen.length, 1)
+
+      await feishu.pushed({
+        header: { event_type: 'im.message.reaction.deleted_v1' },
+        event: { ...tap.event, action_time: '1700000001000' },
+      })
+      await wait()
+      assert.equal(seen.length, 2)
+      assert.equal(seen[1].text, '[把表情收回去了：点赞]')
+      await feishu.close()
+    } finally {
+      server.close()
+    }
+  })
+
+  it('names who tapped in a group, and keeps an unknown emoji as its type', async () => {
+    const { server, domain } = await fake()
+    const dir = mkdtempSync(join(tempRoot, 'react-group-'))
+    try {
+      const seen = []
+      const feishu = new feishuMod.Feishu({ appId: 'cli_a', appSecret: 'sec_a', domain }, dir, () => {})
+      feishu.inbound = (message) => seen.push(message)
+      await feishu.send({ chat: 'oc_group', kind: 'group' }, { text: '九点见' }, 'd-group')
+      const platformId = feishu.store.value.sent['d-group'].platformId
+      const tap = {
+        header: { event_type: 'im.message.reaction.created_v1' },
+        event: { message_id: platformId, operator_type: 'user', user_id: { open_id: 'ou_u2' }, reaction_type: { emoji_type: 'SMILE' }, action_time: '1700000005000' },
+      }
+      await feishu.pushed(tap)
+      await feishu.pushed({ ...tap, event: { ...tap.event, reaction_type: { emoji_type: 'PARTY' }, action_time: '1700000006000' } })
+      await wait()
+      assert.equal(seen.length, 2)
+      assert.equal(seen[0].kind, 'group')
+      assert.equal(seen[0].senderName, '张三')
+      assert.equal(seen[0].text, '[点了个表情：微笑]')
+      assert.equal(seen[1].text, '[点了个表情：PARTY]')
+      await feishu.close()
+    } finally {
+      server.close()
+    }
+  })
+})
+
 describe('Feishu rich text: "typing" as a reaction', () => {
   it('puts the reaction on the message she is answering and takes it back, once', async () => {
     const { server, requests, domain } = await fake()
