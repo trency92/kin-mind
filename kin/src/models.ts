@@ -235,6 +235,7 @@ export class KinModel extends LlmAdapter {
     if (options.sessionId && !options.purpose && lane === 'chat' && !target) throw LlmError.fromFailure({ message: '会话输出边界尚未就绪，未调用模型', code: 'REPLY_CONTEXT_MISSING' })
     const failed: LastCall['failed'] = []
     let failure: LlmFailure | undefined
+    let envelopeFailure: string | undefined
     const key = (route: Route) => route.provider + '/' + route.model
     const cool = (route: Route) => (this.cooling.get(key(route))?.until ?? 0) > Date.now()
     const order = [...routes.filter((route) => !cool(route)), ...routes.filter(cool)]
@@ -383,9 +384,10 @@ export class KinModel extends LlmAdapter {
         } else {
           const code = (error as { code?: string }).code ?? 'ROUTE_FAILED'
           // A step whose words never got a valid envelope, after the one repair, is her going quiet for a reason
-          // her page should show rather than leave to a log nobody opens.
-          if (code === 'INVALID_REPLY_ENVELOPE') {
-            noteDegradation(this.ctx.kin.dataDir, 'reply-envelope', `${route.provider}/${route.model}: ${(error as Error).message}`)
+          // her page should show rather than leave to a log nobody opens. Recorded once for the step, once every
+          // route that could answer it has failed.
+          if (code === 'INVALID_REPLY_ENVELOPE' && !envelopeFailure) {
+            envelopeFailure = `${route.provider}/${route.model}: ${(error as Error).message}`
           }
           failure = { code, message: (error as Error).message }
         }
@@ -415,6 +417,8 @@ export class KinModel extends LlmAdapter {
       this.cooling.set(key(route), { until: Date.now() + COOL_MS, reason })
       failed.push({ route, reason })
     }
+    // No route answered this step; a lost envelope is said once, for her page.
+    if (failure && envelopeFailure) noteDegradation(this.ctx.kin.dataDir, 'reply-envelope', envelopeFailure)
     this.last[lane] = { at: new Date().toISOString(), answered: null, failed }
     yield {
       type: 'finish',
