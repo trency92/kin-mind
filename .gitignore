@@ -18,6 +18,18 @@ __pycache__/
 *.sqlite3-shm
 *.sqlite3-wal
 
+# Scratch directories and sizing files the test suite writes under kin/ (mkdtemp keeps them after a failure)
+kin/.test-*/
+kin/.budget-*/
+kin/.intimacy-*/
+kin/.search-*/
+kin/.search-sessions-*/
+kin/.model-regression-*/
+kin/.probe-*/
+kin/.repro-*/
+kin/.reply-regression-*/
+kin/compaction.json
+
 # Private live data and rollback snapshots
 /data/
 /backups/
