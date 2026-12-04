@@ -997,6 +997,10 @@ body[data-ds-dark-theme] .kin-imp-tag-recall { background: rgb(255 255 255 / .12
 
 /* --- Local additions (decorations switch, boot/error panels, energy input, phone layout) --- */
 .kin-inline-form input, .kin-inline-form select, .kin-date input, .kin-energy-input {
+  flex: 1; min-width: 0; height: 34px; box-sizing: border-box; padding: 0 14px; border-radius: 999px; outline: none; border: 0;
+  background: var(--kin-fill-2); box-shadow: inset 0 1px 2px rgb(80 40 90 / .12), inset 0 0 0 1px var(--kin-rim-2);
+  color: inherit; font: inherit; font-size: 13px;
+}
 .kin-paper .kin-inline-form input, .kin-paper .kin-date input, .kin-paper .kin-energy-input { background: rgb(255 255 255 / .65); box-shadow: inset 0 1px 2px rgb(70 30 60 / .12); }
 .kin-inline-form input:focus, .kin-inline-form select:focus, .kin-date input:focus, .kin-energy-input:focus { box-shadow: var(--kin-ring); }
 .kin-energy-input { flex: none; width: 7.5em; text-align: right; appearance: textfield; }
