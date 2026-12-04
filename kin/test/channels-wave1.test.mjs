@@ -670,6 +670,19 @@ describe('Deliveries combine: one message where the platform counts replies per 
     assert.ok(long.parts.every((part) => part.text.length <= 1500))
     assert.equal(long.parts.map((part) => part.text).join(''), '长的'.repeat(2000), 'no text is lost when splitting')
 
+    // An emoji straddling the limit is not cut in half: no piece starts or ends with a broken surrogate.
+    const emojiText = 'a'.repeat(1499) + '😀' + 'b'.repeat(40)
+    const withEmoji = deliveries.open({
+      id: 'reply:qq:4', kind: 'reply', key: 'qq:chat-1', recipient: 'person:person_a', transport: 'qq', to,
+      parts: [{ text: emojiText }],
+    })
+    assert.equal(withEmoji.parts.map((part) => part.text).join(''), emojiText)
+    assert.ok(withEmoji.parts.every((part) => {
+      const first = part.text.charCodeAt(0)
+      const last = part.text.charCodeAt(part.text.length - 1)
+      return !(last >= 0xD800 && last <= 0xDBFF) && !(first >= 0xDC00 && first <= 0xDFFF)
+    }), 'no piece ends or starts inside an emoji')
+
     const pacing = process.env.KIN_FAST_PACING
     process.env.KIN_FAST_PACING = '1'
     try {

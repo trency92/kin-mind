@@ -85,7 +85,9 @@ function piecesOf(text: string, max: number): string[] {
   let rest = text
   while (rest.length > max) {
     const at = rest.lastIndexOf('\n', max)
-    const cut = at > max / 2 ? at : max
+    let cut = at > max / 2 ? at : max
+    // Never cut between the two halves of an emoji: half a surrogate pair is not text anyone can read.
+    while (cut > 1 && /[\uD800-\uDBFF]/.test(rest[cut - 1] ?? '')) cut--
     pieces.push(rest.slice(0, cut))
     rest = rest.slice(cut).replace(/^\n+/, '')
   }
