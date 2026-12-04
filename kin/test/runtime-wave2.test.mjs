@@ -387,7 +387,12 @@ describe('Wave 2.3: calendar freeze/thaw, RRULE, range validation, cache & pruni
 
     // Seed an expired paused reminder, a future missing-from-catalog reminder, and a 120-day-old completed daily plan.
     const oldDay = new Date(Date.now() - 120 * 24 * 3600_000).toISOString().slice(0, 10)
-    const today = new Date().toISOString().slice(0, 10)
+    // A daily plan is armed from its day and time read as local wall-clock. Seeding "the UTC date at 23:59" made this
+    // fixture already past-due between local midnight and 08:00 (UTC still on yesterday), so the arm path never ran.
+    const pad = (value) => String(value).padStart(2, '0')
+    const soon = new Date(Date.now() + 3600_000)
+    const today = `${soon.getFullYear()}-${pad(soon.getMonth() + 1)}-${pad(soon.getDate())}`
+    const soonTime = `${pad(soon.getHours())}:${pad(soon.getMinutes())}`
     schedules.set('sched-expired', {
       id: 'sched-expired', kind: 'at', status: 'paused', title: 'expired reminder',
       scheduledAt: pastIso, involvedSessionIds: ['s-own'], target: { kind: 'session', sessionId: 's-own' },
@@ -397,7 +402,7 @@ describe('Wave 2.3: calendar freeze/thaw, RRULE, range validation, cache & pruni
       routines: [],
       daily: [
         { id: 'old-done', day: oldDay, text: 'aged completed item', done: true, by: 'kin', at: pastIso },
-        { id: 'keep-open', day: today, time: '23:59', text: 'future daily', done: true, by: 'kin', at: pastIso },
+        { id: 'keep-open', day: today, time: soonTime, text: 'future daily', done: true, by: 'kin', at: pastIso },
       ],
       reminders: [
         { id: 'rem-exp', at: pastIso, fireAt: pastIso, text: 'missed during freeze', target: 'own', recipient: 'own', scheduleId: 'sched-expired', by: 'kin', createdAt: pastIso },
