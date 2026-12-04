@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-credentials'
 import type { Host } from '../index.js'
+import { appendLog, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
 import { deleteSticker, listStickers, markUsed, prepareStickerForSend, saveSticker, stickers, stickersAsync, updateSticker, uploadSticker } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
@@ -85,6 +86,14 @@ export function channels(host: Host) {
   }
   void open('wechat')
   void open('feishu')
+  // One line per boot in the deployment's JSON log: which channels this run tries to open, so a restart can be told
+  // from a crash and a channel that is configured but silently did not start is visible.
+  try {
+    appendLog(logFile(host.config.dataDir), 'start', {
+      pid: process.pid,
+      channels: Object.keys(accounts).filter((id) => ['wechat', 'feishu', 'qq'].includes(id)),
+    })
+  } catch { /* the log is a convenience; booting is not */ }
 
   const voiceDir = host.file('voice')
   let voice: Voice | undefined
