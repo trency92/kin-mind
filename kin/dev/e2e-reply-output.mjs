@@ -42,7 +42,8 @@ try {
   await check('each bubble validates independently while newlines, quotes and emoji survive projection', async () => {
     const bubbles = ['第一行\n\n第二行「引号」🧠', '她说："好呀" 💭\n再见。']
     const result = await collect([...text(envelope('我有点舍不得。', bubbles)), stop])
-    assert.equal(result.blocks[0].text, bubbles.join('\n\n'))
+    // A blank line inside a bubble collapses to one line break: a bubble is exactly one message on a platform.
+    assert.equal(result.blocks[0].text, ['第一行\n第二行「引号」🧠', bubbles[1]].join('\n\n'))
     const bad = JSON.parse(envelope()); bad.bubbles.push({ text: '公开', private_note: '不能绕过' })
     await assert.rejects(collect([...text(JSON.stringify(bad)), stop]), e => e.code === 'INVALID_REPLY_ENVELOPE')
   })

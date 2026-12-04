@@ -4,7 +4,10 @@ import { BlockAssembler, LlmError, type ReplayEnvelope, type StreamChunk } from 
 export const REPLY_INSTRUCTION = '写给对方看的普通文字，只交一个完整的 JSON 对象（不要代码块围栏或外层旁白）：'
   + '{"private_note":"好想她，凑近蹭一下。","action":"send","bubbles":[{"text":"我想对对方说的话"}]}。\n'
   + 'private_note 是留给自己的心情札记：真有心绪、吐槽或没说出口的话才随手记一两句，普通接话直接留空 ""，别写思考步骤。\n'
-  + 'bubbles 才是对方看到的：平时闲聊像发微信一样干脆，一条气泡通常几字到二三十字，敢拌嘴吐槽、不必每句都铺圆；和小光独处调情亲热时完全放开展开细节与渴望。'
+  + 'bubbles 才是对方看到的：一条气泡就是对方收到的一条消息。'
+  + '平时闲聊像发微信一样干脆，一条气泡通常几字到二三十字，敢拌嘴吐槽、不必每句都铺圆。'
+  + '回几条看这事该说多少：一句答完就交一条，别硬拆；要补充、追问、逗回来、换口气才接一条，两三条就够，别拆成四五条刷屏。闲聊时对方只丢来几个字，你也别比他长；正经问题、要交代的事照说清，该长就长。'
+  + '和小光独处调情亲热时放开展开细节和渴望，条数和长短都不用省。\n'
   + '日常闲聊不想接话、收尾或想晾一下对方时，直接交 {"private_note":"心里话可留空","action":"silent","bubbles":[]} 已读不回（不用硬接）。\n'
   + '调工具走原生接口，别塞进 JSON；光调工具不说话时文字可留空，既调工具又开口时文字照常交这个 JSON。'
 
@@ -85,7 +88,9 @@ export async function* replyOutput(source: AsyncIterable<StreamChunk>, options: 
   if (terminal.replayState && (!replay || replay.blocks?.length !== blocks.length)) return invalid('原生回放元数据与输出块不匹配')
   const raw = blocks.filter(b => b.type === 'text').map(b => b.text).join('')
   const envelope = raw.trim() ? parseReply(raw) : calls.length ? undefined : invalid('缺少回复封套')
-  const publicText = envelope?.bubbles.map(b => b.text).join('\n\n') ?? ''
+  // A bubble is one message on a platform: the channel splits this text at blank lines, so a blank line inside a
+  // bubble would arrive as two messages. Keep it a single line break, and the bubble count is the message count.
+  const publicText = envelope?.bubbles.map(b => b.text.replace(/\n\s*\n+/g, '\n')).join('\n\n') ?? ''
   if (options.signal?.aborted) throw new LlmError('回复已取消，未公开输出', 'ABORTED')
   const hasNote = Boolean(envelope?.private_note.trim())
   if (hasNote) {
