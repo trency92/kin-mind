@@ -1311,7 +1311,7 @@ RESIDENT_ACTIONS = frozenset({
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
-    "window-notes-list", "explore-controls", "erase-memory", "backup-status",
+    "window-notes-list", "explore-controls", "erase-memory", "backup-status", "procedure-memory",
     "person-impressions-list", "person-impressions-edit",
 })
 

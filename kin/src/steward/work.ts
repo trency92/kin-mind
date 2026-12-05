@@ -37,6 +37,7 @@ import { BadRequestError, type Host } from '../index.js'
 import { PROVIDER } from '../models.js'
 import { attachmentPathsOf } from '../turn.js'
 import { WORKER_PRESET, textOf } from './helpers.js'
+import { matchable, procedureHint, type ProcedureView } from './procedures.js'
 import type { Permit } from './permission.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -499,6 +500,30 @@ export function work(host: Host, permit: Permit) {
     }
   }
 
+  /** A promise that settles by `ms` no matter what the work does; the work itself is left running. */
+  const deadline = <T,>(work: Promise<T>, ms: number): Promise<T | undefined> => new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms)
+    timer.unref()
+    work.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      () => { clearTimeout(timer); resolve(undefined) },
+    )
+  })
+
+  /** What she has learned that may apply here. Any fault in the read or the shaping is no hint. */
+  const methodsFor = async (task: string): Promise<string> => {
+    if (!matchable(task)) return ''
+    try {
+      // The resident pipe starts its own timeout only when the request reaches the worker; a queue
+      // behind a long resident action is unbounded, so the caller caps the whole wait itself.
+      const answer = await deadline(
+        mind.call<{ procedures?: ProcedureView[] }>('procedure-memory', { limit: 12 }, 10_000), 2_000)
+      return procedureHint(answer?.procedures ?? [], task)
+    } catch {
+      return ''
+    }
+  }
+
   const launch = async ({ session, label, folder, task, team, scratch }: {
     session: string; label: string; folder: string; task: string; team?: boolean; scratch?: boolean
   }): Promise<Work> => {
@@ -521,8 +546,9 @@ export function work(host: Host, permit: Permit) {
         item.team = true
         save()
       }
+      const hint = await methodsFor(task)
       agent.followup(createUserMessage({
-        content: [{ type: 'text', text: task + '\n\n' + (item.team ? LEAD : '') + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
+        content: [{ type: 'text', text: task + hint + '\n\n' + (item.team ? LEAD : '') + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
         source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
       }))
       return item
