@@ -13,7 +13,8 @@
 - **帮手交回可核对的收尾**（`kin/src/steward/closing.ts`、`kin/src/steward/work.ts`、`core/src/kin_mind/procedures.py`）：委派/后台任务的提示要求最后写 `KIN_RESULT` 和 `{summary, artifacts, verification, remaining}`；宿主要求产物真实存在、至少写一条实际检查、`remaining` 为空，才把这次 `task-result` 标成 `verified`。verified 的委派结果会作为一次独立案例记进匹配的 candidate 方法，仍要两个不同案例才转正；这是自述 + 产物存在性，不是独立回放，所以只记 trial、不直接放行。委派时最多把一条依赖仍新鲜的 candidate 作为"可以试一次"的做法交给帮手，只有它在收尾的 `method` 里明确写了这个 id 才记案例；没写就不记，active 方法只作参考、不重复计 trial。
 - **语音陪伴能被打断**（`kin/src/client/Chat.tsx`、`kin/src/client/speech.ts`）：回复按中英文句子切成每段不超过 180 字，第一段合成好就开始播，下一段在播放时预合成，不再等整条回复合成完；英文句号只在空白或结尾处算句末，`3.5` 这类小数不会被切开。她说话时点按钮或持续开口都会立刻停播、回到聆听，并留 900ms 冷却，避免把打断的半句话当成下一轮输入；最长朗读 4000 字。
 - **群聊准入有记录**（`kin/src/contact/admissions.ts`、`kin/src/contact/conversations.ts`、`kin/src/contact/proactive.ts`、`kin/src/client/People.tsx`）：群里被 @、没 @ 先听着（带当前等 @ 的条数）、她插话、主人叫停，各留一条最近记录，存在 `inbox.json`，每个群最多 6 条；联系人页每个群、每个平台下面显示“时间 · 最近一次为什么回/没回”。主人移除群时这些记录一并清掉；不认识的群仍走原有的 `strangers` 记录。
-- **测试**：`core/tests/business/test_mind_backup.py`、`core/tests/business/test_recall_eval.py`、`core/tests/business/test_procedure_offer.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget,media,closing,speech-chunks,admissions}.test.mjs`、`kin/test/ui-wave1.test.mjs`；TypeScript typecheck 通过。
+- **恢复有了入口**（`core/src/kin_mind/backup.py`、`kin/src/restore.ts`、`kin/src/index.ts`、`kin/src/client/Settings.tsx`）：设置「健康检查」页可以选最近一份备份，先校验、恢复到一个独立暂存目录并做 `PRAGMA integrity_check`，确认后写入 `restore-pending.json`；**下次进程启动**在打开记忆库之前把它换进来（只重新加载插件不算），当前库留作 `db.before-restore-*`，人设也一并换回并留下旧文件。恢复只动心智（记忆、人设、提示），渠道账号、日历、凭据保持在现在的数据目录；暂存后可以取消。
+- **测试**：`core/tests/business/{test_mind_backup,test_recall_eval,test_procedure_offer}.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget,media,closing,speech-chunks,admissions,restore}.test.mjs`、`kin/test/ui-wave1.test.mjs`；TypeScript typecheck 通过。
 
 ## 2026-12-04 — 飞书通道加强：富文本、正在写、收得更全
 

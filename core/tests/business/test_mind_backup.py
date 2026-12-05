@@ -7,6 +7,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from eventmem.core import Engine
 from eventmem.core.models import Scope, SourceInput
 from eventmem.core.transfer import restore
@@ -135,3 +137,40 @@ def test_rotation_keeps_a_week_and_one_per_older_week(tmp_path):
 def test_status_without_a_backup(tmp_path):
     engine = make_engine(tmp_path)
     assert backup.status(backup.directory(engine)) == {"state": "none", "count": 0, "age_hours": None}
+
+
+def test_staging_a_restore_verifies_and_leaves_a_marker(tmp_path):
+    engine = make_engine(tmp_path)
+    created = backup.create(engine)
+    staged = backup.stage_restore(engine, created["archive"])
+
+    target = Path(staged["staged"]["target"])
+    assert target.parent == tmp_path / "restore-staged"
+    assert (target / "memory.sqlite3").is_file()
+    pending = backup.pending_restore(engine)
+    assert pending and pending["archive"] == created["archive"]
+
+    assert backup.cancel_restore(engine) is True
+    assert backup.pending_restore(engine) is None
+    assert not target.exists()
+
+
+def test_a_broken_pending_marker_does_not_block_a_new_stage(tmp_path):
+    engine = make_engine(tmp_path)
+    created = backup.create(engine)
+    for broken in ("null", "{}", '{"target": 3}', '{"target": ""}', '{"target": "/tmp/not-ours"}', '{"target": "<staged>/missing"}'):
+        (tmp_path / "restore-pending.json").write_text(broken)
+        assert backup.pending_restore(engine) is None
+        staged = backup.stage_restore(engine, created["archive"])
+        assert Path(staged["staged"]["target"]).joinpath("memory.sqlite3").is_file()
+        pending = backup.pending_restore(engine)
+        assert pending and pending["archive"] == created["archive"]
+        assert backup.cancel_restore(engine) is True
+
+
+def test_a_restore_must_come_from_her_own_backups(tmp_path):
+    engine = make_engine(tmp_path)
+    with pytest.raises(ValueError):
+        backup.stage_restore(engine, "../mind-20260101T000000Z.tar.gz")
+    with pytest.raises(ValueError):
+        backup.stage_restore(engine, "not-a-backup.tar.gz")

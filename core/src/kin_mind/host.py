@@ -565,6 +565,18 @@ def _dispatch(config, action, request):
     if action == "backup-status":
         from .backup import directory, status
         return status(directory(mind.engine))
+    if action == "backup-stage-restore":
+        from .backup import stage_restore
+        return stage_restore(mind.engine, str(request.get("archive") or ""))
+    if action == "backup-restore-state":
+        from .backup import pending_restore
+        try:
+            return {"pending": pending_restore(mind.engine)}
+        except OSError as error:
+            return {"pending": None, "unreadable": str(error)}
+    if action == "backup-cancel-restore":
+        from .backup import cancel_restore
+        return {"cancelled": cancel_restore(mind.engine)}
     if action == "window-notes-list":
         from .window_notes import list_notes
         return list_notes(mind, limit=request.get("limit", 30))
@@ -1318,7 +1330,7 @@ RESIDENT_ACTIONS = frozenset({
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
-    "window-notes-list", "explore-controls", "erase-memory", "backup-status", "procedure-memory", "configure-model-capacity", "procedure-task-outcome",
+    "window-notes-list", "explore-controls", "erase-memory", "backup-status", "backup-restore-state", "backup-cancel-restore", "procedure-memory", "configure-model-capacity", "procedure-task-outcome",
     "person-impressions-list", "person-impressions-edit",
 })
 

@@ -6,12 +6,13 @@ import { SessionSeq, type Session, type SessionEvent } from '@deepseek-ai/dsh-se
 import type {} from '@deepseek-ai/dsh-workspace'
 import z from '@deepseek-ai/schemastery'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
 import { BackupKeeper } from './backup.js'
+import { applyPendingRestore, sweepStaged } from './restore.js'
 import { SpendGovernor } from './budget.js'
 import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
@@ -281,6 +282,19 @@ export function apply(ctx: Context, config: Config) {
     ctx.logger('kin').error(message)
     fileLog.write('ERROR', message)
   }
+  // A staged restore is applied once per process, before the store opens. A plugin reload is not
+  // enough: the old mind worker may still hold the database, so only a fresh process may swap it.
+  const boot = globalThis as typeof globalThis & { __kinBooted?: boolean }
+  if (!boot.__kinBooted) {
+    boot.__kinBooted = true
+    try { applyPendingRestore(config.dataDir, log) } catch (error) {
+      logError(`restore failed: ${(error as Error).message}`)
+      throw error
+    }
+  } else if (existsSync(join(config.dataDir, 'restore-pending.json'))) {
+    logWarn('a restore is staged; restart the DSH process (not just reload KIN) to apply it')
+  }
+  try { sweepStaged(config.dataDir, log) } catch (error) { logWarn(`stale restore staging not swept: ${(error as Error).message}`) }
   const mind = new Mind({ ...config, log })
   ctx.effect(() => () => mind.close(), 'kin mind process')
 
@@ -289,8 +303,18 @@ export function apply(ctx: Context, config: Config) {
     writeAtomic(file(name), JSON.stringify(value, null, 2) + '\n')
   }
 
-  if (!existsSync(file('persona.md'))) writeAtomic(file('persona.md'), DEFAULT_PERSONA)
-  let persona = readFileSync(file('persona.md'), 'utf8')
+  // Her persona must be a plain file; a directory, FIFO or symlink left by anything else is moved
+  // aside before it is read, so a bad restore cannot keep the plugin from starting or read outside.
+  const personaFile = file('persona.md')
+  let personaPlain = false
+  try { personaPlain = lstatSync(personaFile).isFile() } catch {}
+  if (!personaPlain) {
+    if (existsSync(personaFile)) {
+      try { renameSync(personaFile, file(`persona.unexpected-${Date.now()}`)) } catch {}
+    }
+    writeAtomic(personaFile, DEFAULT_PERSONA)
+  }
+  let persona = readFileSync(personaFile, 'utf8')
   const sessions = load<Record<string, Conversation>>('sessions.json', {})
   const recorded = load<Record<string, number>>('recorded.json', {})
   const routes = load<Record<Lane, Route[]>>('models.json', { chat: [], task: [] })
@@ -1397,6 +1421,22 @@ export function apply(ctx: Context, config: Config) {
         },
         dataDir: config.dataDir,
       }
+    },
+  })
+  // Restoring replaces the store, so it is staged now and applied by the next start, never under a live mind.
+  route('/api/kin/restore', {
+    GET: async () => {
+      const status = await mind.call('backup-status')
+      const state = await mind.call<{ pending?: unknown; unreadable?: string }>('backup-restore-state')
+      return { status, pending: state?.pending ?? null, ...(state?.unreadable ? { unreadable: state.unreadable } : {}) }
+    },
+    POST: async (request) => {
+      const { archive, cancel } = await body<{ archive?: string; cancel?: boolean }>(request)
+      if (cancel === true) return mind.call('backup-cancel-restore')
+      const status = await mind.call<{ latest?: { name?: string } }>('backup-status')
+      const name = archive?.trim() || status?.latest?.name
+      if (!name) throw new BadRequestError('还没有备份可以恢复')
+      return mind.run('backup-stage-restore', { archive: name }, 600_000)
     },
   })
   // What her models spent lately: tokens by day and lane, and how much of the prompt the cache carried.

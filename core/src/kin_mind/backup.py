@@ -30,7 +30,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from eventmem.core.transfer import backup as store_backup
+from eventmem.core.transfer import backup as store_backup, restore as store_restore
 
 NAME = "mind-%Y%m%dT%H%M%SZ"
 SUFFIX = ".tar.gz"
@@ -301,6 +301,137 @@ def create(engine, *, keep_daily: int = 7, keep_weekly: int = 4, now: datetime |
     removed = _prune(folder, keep_daily, keep_weekly)
     return {"state": "ok", "archive": archive.name, "bytes": sidecar["bytes"],
             "files": sidecar["files"], "removed": removed, "persona": persona_saved}
+
+
+def stage_restore(engine, name: str) -> dict:
+    """Prepare an archive for the next start, without touching the live store.
+
+    A restore replaces the database under a running mind: nothing safe can do that in place. The
+    archive is verified, restored into an empty directory beside the store, integrity-checked, and
+    a marker is written. The host applies the swap before it opens the store on the next start and
+    keeps the previous store as `db.before-restore-<stamp>` for a manual rollback.
+    """
+    folder = directory(engine)
+    raw = str(name)
+    archive = folder / raw
+    if Path(raw).name != raw or not archive.name.startswith("mind-") or not archive.name.endswith(SUFFIX):
+        raise ValueError("只能从她自己的备份恢复")
+    if archive.is_symlink() or not archive.is_file():
+        raise FileNotFoundError("找不到这份备份")
+    if archive.resolve().parent != folder.resolve():
+        raise ValueError("只能从她自己的备份目录恢复")
+    ok, detail = verify(archive)
+    if not ok:
+        raise ValueError("这份备份没有通过校验：" + detail)
+    data_dir = folder.parent
+    marker = data_dir / "restore-pending.json"
+    try:
+        pending = pending_restore(engine)
+    except OSError as error:
+        raise ValueError("恢复标记读不出来（检查数据目录权限）：" + str(error)) from error
+    if pending:
+        raise ValueError("已经有一份恢复在等重启；先取消它再换一份")
+    if marker.exists():
+        # A marker that does not parse would otherwise block every future stage.
+        marker.replace(marker.with_name(f"restore-pending.bad-{int(time.time())}.json"))
+    stage_root = data_dir / "restore-staged"
+    if stage_root.exists() and (stage_root.is_symlink() or not stage_root.is_dir()):
+        raise ValueError("暂存目录不安全，先检查 " + str(stage_root))
+    stage_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # A killed stage can leave a half-written target or transfer's own staging directory behind.
+    # Sweep before the space check: an old large target must not make every new stage look full.
+    for stale in stage_root.iterdir():
+        try:
+            if time.time() - stale.stat().st_mtime > 3600:
+                shutil.rmtree(stale) if stale.is_dir() else stale.unlink()
+        except OSError:
+            continue
+    with tarfile.open(archive) as saved:
+        needed = sum(member.size for member in saved.getmembers() if member.isfile())
+    if shutil.disk_usage(data_dir).free < needed + 64 * 1024 * 1024:
+        raise ValueError("磁盘余量不够恢复（需要约 " + str(needed // (1024 * 1024)) + "MB 再加 64MB）")
+    target = stage_root / (datetime.now(timezone.utc).strftime(NAME) + "-" + uuid.uuid4().hex[:8])
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        store_restore(archive, target)
+        persona = _persona_copy(archive)
+        if persona.is_file() and not persona.is_symlink():
+            shutil.copyfile(persona, target / PERSONA)
+        import sqlite3
+        with sqlite3.connect(target / "memory.sqlite3") as db:
+            state = db.execute("PRAGMA integrity_check").fetchone()[0]
+        if state != "ok":
+            raise ValueError("恢复出来的库没通过完整性检查：" + str(state))
+        staged = {
+            "archive": archive.name,
+            "target": str(target),
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        temporary = marker.with_name(f"{marker.name}.{uuid.uuid4().hex}.part")
+        # O_EXCL|O_NOFOLLOW: a predictable name must not follow a planted symlink out of the data dir.
+        descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(json.dumps(staged) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, marker)
+    except Exception:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    return {"staged": staged, "bytes": target.joinpath("memory.sqlite3").stat().st_size}
+
+
+def pending_restore(engine) -> dict | None:
+    """The staged restore, or None when there is no readable, well-formed marker.
+
+    A read failure is raised rather than treated as 'no marker': callers must not rename or sweep
+    a valid pending record just because the disk was momentarily unavailable.
+    """
+    marker = directory(engine).parent / "restore-pending.json"
+    try:
+        text = marker.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("target"), str) or not value["target"].strip():
+        return None
+    target = Path(value["target"])
+    root = (directory(engine).parent / "restore-staged").resolve()
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return None
+    database = resolved / "memory.sqlite3"
+    if target.is_symlink() or not target.is_dir() or resolved.parent != root:
+        return None
+    if database.is_symlink() or not database.is_file():
+        return None
+    return value
+
+
+def cancel_restore(engine) -> bool:
+    data_dir = directory(engine).parent
+    marker = data_dir / "restore-pending.json"
+    try:
+        pending = pending_restore(engine)
+    except OSError:
+        pending = None
+    try:
+        marker.unlink()
+    except FileNotFoundError:
+        return False
+    if pending:
+        target = Path(str(pending.get("target") or ""))
+        root = (data_dir / "restore-staged").resolve()
+        try:
+            if target.resolve().parent == root:
+                shutil.rmtree(target, ignore_errors=True)
+        except OSError:
+            pass
+    return True
 
 
 def status(folder: Path) -> dict:

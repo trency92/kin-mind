@@ -156,6 +156,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
       {tab === 'health' ? (
         <div role="tabpanel" id="kin-settings-panel-health" aria-labelledby="kin-settings-tab-health" className="kin-tabpanel">
           <Health />
+          <BackupCard />
           <p className="kin-footnote">她的心智住在 {data.dataDir}</p>
         </div>
       ) : null}
@@ -721,6 +722,65 @@ function UsageCard() {
               ))}
             </ul>
           ) : null}
+        </>
+      )}
+    </section>
+  )
+}
+
+function BackupCard() {
+  const { data, error, reload } = useApi<{
+    status: { state: string; count: number; age_hours?: number | null; latest?: { name: string; bytes: number; created_at?: string; integrity?: string; detail?: string } }
+    pending: { archive?: string; at?: string } | null
+    unreadable?: string
+  }>('api/kin/restore', 30_000)
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState<string>()
+  const latest = data?.status.latest
+  const act = (cancel = false) => {
+    setBusy(true); setFailed(undefined)
+    void api('api/kin/restore', cancel ? { cancel: true } : {})
+      .then(() => { setConfirming(false); return reload() })
+      .catch((reason: Error) => setFailed(reason.message))
+      .finally(() => { setBusy(false); void reload() })
+  }
+  return (
+    <section className="kin-card">
+      <h3 className="kin-card-title">备份与恢复</h3>
+      {!data ? (
+        error ? <p className="kin-error">备份状态没读出来：{error} <button type="button" className="kin-link" onClick={() => void reload()}>重试</button></p>
+          : <p className="kin-quiet">正在看备份…</p>
+      ) : (
+        <>
+          {latest ? (
+            <p className="kin-hint">
+              最近一次备份：{latest.created_at ? `${ago(latest.created_at)}（${latest.created_at}）` : latest.name}，{Math.round(latest.bytes / 1024 / 1024)} MB
+              {data.status.state === 'ok' ? '，校验通过' : `，状态：${data.status.state}${latest.detail ? '（' + latest.detail + '）' : ''}`}；共 {data.status.count} 份。
+            </p>
+          ) : <p className="kin-hint">还没有备份。</p>}
+          {data.pending ? (
+            <div className="kin-channel-actions">
+              <p className="kin-hint">
+                已准备好用 {data.pending.archive ?? '这份备份'} 恢复（{data.pending.at ?? ''}）。必须重启 DSH 进程才会生效（只重新加载 KIN 不够）；当前库会保留为 <code>db.before-restore-*</code>，确认没问题前不要删。
+              </p>
+              <button type="button" className="kin-link" disabled={busy} onClick={() => act(true)}>取消这次恢复</button>
+            </div>
+          ) : latest ? (
+            <div className="kin-channel-actions">
+              {confirming ? (
+                <>
+                  <button type="button" className="kin-btn" disabled={busy} onClick={() => act()}>{busy ? '正在准备…' : '确认恢复'}</button>
+                  <button type="button" className="kin-link" disabled={busy} onClick={() => setConfirming(false)}>先不恢复</button>
+                </>
+              ) : (
+                <button type="button" className="kin-btn" onClick={() => setConfirming(true)}>用最近一次备份恢复</button>
+              )}
+            </div>
+          ) : null}
+          <p className="kin-hint">只恢复她的心智（记忆、人设、提示）；渠道账号、日历和凭据留在现在的数据目录里，不会回退。</p>
+          {data.unreadable ? <p className="kin-error">恢复标记读不出来：{data.unreadable}</p> : null}
+          {data.pending ? null : failed ? <p className="kin-error">{failed}</p> : null}
         </>
       )}
     </section>
