@@ -655,7 +655,21 @@ function tokens(value: number): string {
 }
 
 function UsageCard() {
-  const { data, error } = useApi<Usage>('api/kin/usage')
+  const { data, error, reload } = useApi<Usage>('api/kin/usage')
+  const [cap, setCap] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState<string>()
+  const limit = data?.budget?.limit ?? 0
+  useEffect(() => { setCap(limit ? String(Math.round(limit / 10_000)) : '') }, [limit])
+  const save = () => {
+    const wan = Number(cap.trim() || 0)
+    if (!Number.isFinite(wan) || wan < 0) { setFailed('写个 0 或正数'); return }
+    setSaving(true)
+    void api<Usage>('api/kin/usage', { limit: Math.round(wan * 10_000) })
+      .then(() => { setFailed(undefined); return reload() })
+      .catch((reason: Error) => setFailed(reason.message))
+      .finally(() => setSaving(false))
+  }
   const zero = { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   const days = data?.days ?? []
   const today = data?.today ?? zero
@@ -689,6 +703,17 @@ function UsageCard() {
               <span key={lane}>{lanesNamed[lane] ?? lane} {tokens((total?.input ?? 0) + (total?.output ?? 0))}</span>
             ))}
           </div>
+          <div className="kin-usage-budget">
+            <label>
+              <span>每日上限</span>
+              <input value={cap} onChange={(event) => setCap(event.target.value)} inputMode="decimal"
+                placeholder="不设" aria-label="每日 token 上限，单位万" />
+              <span>万 token</span>
+            </label>
+            <button type="button" className="kin-btn" disabled={saving} onClick={save}>{saving ? '保存中…' : '保存'}</button>
+            {data.budget?.over ? <span className="kin-error">今天已超，后台模型降到 1 路（聊天不受影响）</span> : null}
+          </div>
+          {failed ? <p className="kin-error">{failed}</p> : null}
           {models.length ? (
             <ul className="kin-usage-models">
               {models.slice(0, 3).map(({ route, total }) => (

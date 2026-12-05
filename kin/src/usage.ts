@@ -61,6 +61,16 @@ const totalOf = (spend: Spend | undefined): Totals => {
     cacheRead: num(spend.cacheRead), cacheWrite: num(spend.cacheWrite) }
 }
 
+/** What one day actually moved through the model: uncached input, cached input, and output. */
+const spent = (total: Totals) => total.input + total.output + total.cacheRead + total.cacheWrite
+
+/** A daily token ceiling and what the last crossing did. `limit` 0 means off. */
+export interface Budget {
+  limit: number
+  degradedOn?: string
+  capacityBefore?: number
+}
+
 export interface UsageSummary {
   /** The last `days` days, oldest first, including days with no call. */
   days: { date: string; total: Totals }[]
@@ -70,10 +80,12 @@ export interface UsageSummary {
   models: { route: string; total: Totals }[]
   /** Share of prompt tokens that came from the cache rather than being written or paid in full. */
   cacheHit: number
+  budget: Budget & { over: boolean }
 }
 
 export class UsageLedger {
   private days: Record<string, Day> = {}
+  private budget: Budget = { limit: 0 }
   private timer?: NodeJS.Timeout
   private dirty = false
   private closed = false
@@ -81,8 +93,14 @@ export class UsageLedger {
   constructor(private readonly file: string, private readonly log: (message: string) => void = () => {}) {
     try {
       if (existsSync(file)) {
-        const saved = JSON.parse(readFileSync(file, 'utf8')) as { days?: Record<string, Day> }
+        const saved = JSON.parse(readFileSync(file, 'utf8')) as { days?: Record<string, Day>; budget?: Budget }
         if (saved?.days && typeof saved.days === 'object') this.days = saved.days
+        if (saved?.budget && typeof saved.budget === 'object') {
+          const limit = Number(saved.budget.limit)
+          this.budget = { limit: Number.isFinite(limit) && limit > 0 ? limit : 0,
+            ...(typeof saved.budget.degradedOn === 'string' ? { degradedOn: saved.budget.degradedOn } : {}),
+            ...(Number.isFinite(Number(saved.budget.capacityBefore)) ? { capacityBefore: Number(saved.budget.capacityBefore) } : {}) }
+        }
       }
     } catch (error) {
       // Telemetry that cannot be read is started over, never allowed to break a turn.
@@ -91,10 +109,26 @@ export class UsageLedger {
     }
   }
 
-  record(lane: string, provider: string, model: string, usage: TokenUsage): void {
+  /** The owner's daily ceiling, in tokens; 0 turns it off. The governor restores capacity if it was lowered. */
+  setBudget(limit: number): void {
+    this.budget = { ...this.budget, limit: Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0 }
+    this.dirty = true
+    this.flush()
+  }
+
+  /** What the governor changed when the day's ceiling was crossed. */
+  setBudgetState(state: { degradedOn?: string; capacityBefore?: number }): void {
+    this.budget = { ...this.budget, ...state }
+    if (!state.degradedOn) delete this.budget.degradedOn
+    if (state.capacityBefore === undefined) delete this.budget.capacityBefore
+    this.dirty = true
+    this.flush()
+  }
+
+  record(lane: string, provider: string, model: string, usage: TokenUsage, at = new Date()): void {
     if (this.closed) return
     try {
-      const key = dayKey(new Date())
+      const key = dayKey(at)
       const day = this.days[key] && typeof this.days[key] === 'object' && !Array.isArray(this.days[key])
         ? this.days[key] : (this.days[key] = {})
       let spend = day[lane]
@@ -147,15 +181,17 @@ export class UsageLedger {
       series.push({ date: key, total })
     }
     const prompt = window.input + window.cacheRead + window.cacheWrite
+    const today = series.at(-1)?.total ?? empty()
     return {
       days: series,
-      today: series.at(-1)?.total ?? empty(),
+      today,
       window,
       lanes,
       models: [...models.entries()]
         .map(([route, total]) => ({ route, total }))
         .sort((left, right) => (right.total.input + right.total.output) - (left.total.input + left.total.output)),
       cacheHit: prompt ? window.cacheRead / prompt : 0,
+      budget: { ...this.budget, over: this.budget.limit > 0 && spent(today) >= this.budget.limit },
     }
   }
 
@@ -169,7 +205,7 @@ export class UsageLedger {
     try {
       mkdirSync(dirname(this.file), { recursive: true })
       const tmp = this.file + '.tmp'
-      writeFileSync(tmp, JSON.stringify({ version: 1, days: this.days }) + '\n', { mode: 0o600 })
+      writeFileSync(tmp, JSON.stringify({ version: 1, days: this.days, budget: this.budget }) + '\n', { mode: 0o600 })
       renameSync(tmp, this.file)
     } catch (error) {
       this.dirty = true

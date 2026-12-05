@@ -413,6 +413,7 @@ export class KinModel extends LlmAdapter {
               .map((r) => ({ route: r, reason: this.cooling.get(key(r))!.reason }))
           : []
         this.last[lane] = { at: new Date().toISOString(), answered: route, failed: [...failed, ...restingEarlier] }
+        if (target) this.ctx.kin.timeline.route(target.sessionId, key(route), [...failed, ...restingEarlier].map((miss) => ({ route: key(miss.route), reason: miss.reason })))
         return
       }
       const reason = timedOut === 'first' ? `${patience / 1000} 秒未收到首个 token（含思考）`
@@ -423,6 +424,7 @@ export class KinModel extends LlmAdapter {
     // No route answered this step; a lost envelope is said once, for her page.
     if (failure && envelopeFailure) noteDegradation(this.ctx.kin.dataDir, 'reply-envelope', envelopeFailure)
     this.last[lane] = { at: new Date().toISOString(), answered: null, failed }
+    if (target) this.ctx.kin.timeline.failed(target.sessionId, failed.map((miss) => ({ route: key(miss.route), reason: miss.reason })))
     yield {
       type: 'finish',
       reason: { kind: 'error', failure: failure ?? { code: 'NO_ROUTE', message: 'KIN 还没有可用的模型路线' } },

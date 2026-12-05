@@ -6,7 +6,10 @@
 - **她的记忆每天自己做一份可验证的备份**（`core/src/kin_mind/backup.py`、`kin/src/backup.ts`、`kin/src/index.ts`）：复用 eventmem 的 `transfer.backup`（一致性快照 + 仍被引用的 blob + 人设/配置 + 摘要清单）；先写临时名，整包复核每个文件的 sha256 后才落成正式名，同名绝不覆盖（没有硬链接的文件系统也只用独占创建，不覆盖）；校验失败的这一份仍算"最近一次尝试"并带 failed 记录，不会被前一天的好备份掩盖；保留最近 7 份好的，另留更早 4 周各一份，失败件最多 3 份；磁盘不够时跳过而不是写坏；被超时杀掉的临时快照会在下次备份时清掉；`persona.md` 另存一份在归档旁边（恢复到一个全新 dataDir 时，启动会用宿主的人设文件覆盖 store 里的副本）；备份在独立进程里跑，不占常驻 worker。健康检查在两天没有新备份、最近一份没有校验记录、或校验失败时说出来。`channels.json`、日历和凭据属于宿主状态，不进入心智备份。
 - **用量账**（`kin/src/usage.ts`、`kin/src/models.ts`、`kin/src/index.ts`、`kin/src/client/Settings.tsx`）：每次模型调用的 token 按本地日期、线（聊天/做事）和路线记下来，Core 经 bridge 的调用也走同一条；设置里「她花了多少」显示今天、近 14 天、缓存命中、两条线占比和前三条路线。只记 token，不折算钱，价格以 DSH 为准。账本 5 秒合并写一次、保留 60 天，坏文件从零开始而不是影响回合。
 - **学到的流程跟着委派走**（`kin/src/steward/procedures.ts`、`kin/src/steward/work.ts`）：`kin_delegate` / `kin_background` 启动前读一次 `procedure-memory`，只取 `active` 且 `executable`、并且和任务字面有重叠的最多 3 条，压成"以前做过的类似流程，先核对前提"附在任务后面；candidate、不沾边的不带；读取失败或超过 2 秒等于没有提示，绝不挡住活。
-- **测试**：`core/tests/business/test_mind_backup.py`（写入/校验/恢复、损坏归档、轮换、空状态）、`kin/test/backup.test.mjs`、`kin/test/usage.test.mjs`；TypeScript typecheck 通过。
+- **记忆召回有了一把尺子**（`core/src/kin_mind/recall_eval.py`、`core/tests/business/test_recall_eval.py`）：14 条合成记忆、15 个探针，测的是真正进回复的 `Contexts.build` 路径，而不是只测底层检索；词面/说话人/时间三类设门槛，改写类只报数（没有本地向量时本来就会漏）。当前基线：词面 1.0、说话人 1.0、时间 1.0、改写 0.667、负例 0 误召、p50 约 25ms。`PYTHONPATH=core/src python -m kin_mind.recall_eval` 可直接跑，低于门槛退出码非 0。
+- **每一轮回话可追溯**（`kin/src/timeline.ts`、`kin/src/models.ts`、`kin/src/client/Health.tsx`）：健康页"最近几次回话"现在带上是哪条模型路线答的、前面哪几条没接上及原因（最多 4 条），不用再翻日志拼时间线。
+- **每日 token 预算**（`kin/src/usage.ts`、`kin/src/budget.ts`、`kin/src/index.ts`、`kin/src/client/Settings.tsx`）：设置里的用量卡可以填每日上限（万 token，0 为不限），按总 token（含缓存读/写）计算。越过上限时后台模型容量先降到 1 路，聊天线不受影响；每 10 分钟复核并重申，避免启动恢复或内存压力治理把降级悄悄改回去；第二天或花费回落到 80% 以下自动恢复。`configure-model-capacity` 同时补进常驻动作白名单——之前压力治理调它会被常驻 worker 拒绝，这是一处潜在失效。
+- **测试**：`core/tests/business/test_mind_backup.py`、`core/tests/business/test_recall_eval.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget}.test.mjs`；TypeScript typecheck 通过。
 
 ## 2026-12-04 — 飞书通道加强：富文本、正在写、收得更全
 

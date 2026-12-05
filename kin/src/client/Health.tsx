@@ -17,7 +17,7 @@ interface View {
   days: { at: string; ok: boolean; problems: string[]; reviews: Record<string, number> }[]
   now: { replying: boolean; delivering: boolean; rounds: { lane: string; name: string; since: string }[]; lastMinute: string | null }
   /** Her latest replies and where their time went, in milliseconds (src/timeline.ts). */
-  replies: ({ key: string; at: string; total: number } & Partial<Record<Span, number>>)[]
+  replies: ({ key: string; at: string; total: number; route?: string; failed?: { route: string; reason: string }[] } & Partial<Record<Span, number>>)[]
   /** How much the last compaction read and kept, in characters (src/compaction.ts). */
   compaction?: { at: string; kept: number; asked: number; ratio: number }
 }
@@ -122,8 +122,12 @@ export function Health() {
             {replies.map((reply) => (
               <li key={reply.at + reply.key}>
                 {when(reply.at)} · {PLACES[reply.key.split(':')[0]!] ?? reply.key} · 共 {seconds(reply.total)}
+                {reply.route ? <span className="kin-dim">　{reply.route}</span> : null}
                 <span className="kin-dim">　{(Object.keys(SPANS) as Span[]).filter((span) => (reply[span] ?? 0) >= 100)
                   .map((span) => `${SPANS[span]} ${seconds(reply[span]!)}`).join(' · ')}</span>
+                {reply.failed?.length ? (
+                  <span className="kin-dim">　换过 {reply.failed.length} 条：{reply.failed[0]!.reason.slice(0, 60)}</span>
+                ) : null}
               </li>
             ))}
           </ul>

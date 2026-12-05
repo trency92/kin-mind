@@ -349,6 +349,7 @@ export interface Usage {
   lanes: Record<string, UsageTotals>
   models: { route: string; total: UsageTotals }[]
   cacheHit: number
+  budget: { limit: number; degradedOn?: string; over: boolean }
 }
 
 /** Concerns and wishes that are still with her. */

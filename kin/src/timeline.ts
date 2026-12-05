@@ -23,12 +23,15 @@ export interface Reply {
   /** From her first word to the first bubble accepted by the platform. */
   sent?: number
   total: number
+  /** The model route that answered, and the ones that failed before it (provider/model). */
+  route?: string
+  failed?: { route: string; reason: string }[]
 }
 
 const KEPT = 20
 
 export class Timeline {
-  private readonly open = new Map<string, { key: string; moments: Partial<Record<Moment, number>> }>()
+  private readonly open = new Map<string, { key: string; moments: Partial<Record<Moment, number>>; route?: string; failed: { route: string; reason: string }[] }>()
   private readonly done: Reply[] = []
 
   /** Something was said to her in this session; what is said before she has answered joins the same reply. */
@@ -36,7 +39,28 @@ export class Timeline {
     const known = this.open.get(session)
     if (known && !known.moments.spoke) return
     if (known) this.end(session)
-    this.open.set(session, { key, moments: { arrived, entered: Date.now() } })
+    this.open.set(session, { key, moments: { arrived, entered: Date.now() }, failed: [] })
+  }
+
+  /** Which model route answered this reply, and which ones it fell back from. */
+  route(session: string, route: string, failed: { route: string; reason: string }[] = []) {
+    const reply = this.open.get(session)
+    if (!reply) return
+    reply.route ??= route
+    for (const miss of failed) {
+      if (reply.failed.length >= 4 || reply.failed.some((known) => known.route === miss.route)) continue
+      reply.failed.push(miss)
+    }
+  }
+
+  /** Every route that tried and did not answer this reply. */
+  failed(session: string, attempts: { route: string; reason: string }[]) {
+    const reply = this.open.get(session)
+    if (!reply) return
+    for (const miss of attempts) {
+      if (reply.failed.length >= 4 || reply.failed.some((known) => known.route === miss.route)) continue
+      reply.failed.push(miss)
+    }
   }
 
   /** A moment of the reply under way in this session, noted the first time it comes. */
@@ -70,6 +94,9 @@ export class Timeline {
       key: reply.key, at: new Date(moments.arrived!).toISOString(),
       ...span('arrived', 'entered'), ...span('entered', 'step'), ...span('step', 'recalled'), ...span('recalled', 'spoke'), ...span('spoke', 'sent'),
       total: last - moments.arrived!,
+      ...(reply.route ? { route: reply.route } : {}),
+      ...(reply.failed.filter((miss) => miss.route !== reply.route).length
+        ? { failed: reply.failed.filter((miss) => miss.route !== reply.route) } : {}),
     })
     this.done.length = Math.min(this.done.length, KEPT)
   }

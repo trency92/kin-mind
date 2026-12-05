@@ -12,6 +12,7 @@ import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
 import { BackupKeeper } from './backup.js'
+import { SpendGovernor } from './budget.js'
 import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
@@ -298,6 +299,10 @@ export function apply(ctx: Context, config: Config) {
   // this is where each walks its own route list.
   const usage = new UsageLedger(join(config.dataDir, 'usage.json'), log)
   ctx.effect(() => () => usage.close(), 'kin usage ledger')
+  const budget = new SpendGovernor(mind, usage,
+    Number(load<{ background_model_limit?: number }>('mind-config.json', {}).background_model_limit) || 2, log, config.pace)
+  ctx.effect(() => () => budget.close(), 'kin spend governor')
+  budget.start()
   const model = new KinModel(ctx, (lane) => routes[lane] ?? [], usage)
   // Deletions learned in an earlier run still hold: when each was learned says which summaries were written before it.
   for (const [id, at] of Object.entries(load<Record<string, number>>('erased.json', {}))) model.erased.set(id, at)
@@ -1395,7 +1400,16 @@ export function apply(ctx: Context, config: Config) {
     },
   })
   // What her models spent lately: tokens by day and lane, and how much of the prompt the cache carried.
-  route('/api/kin/usage', { GET: async () => usage.summary(14) })
+  route('/api/kin/usage', {
+    GET: async () => usage.summary(14),
+    POST: async (request) => {
+      const { limit } = await body<{ limit?: number }>(request)
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 0) throw new BadRequestError('每日上限要是 0 或正整数（token）')
+      usage.setBudget(limit)
+      await budget.check()
+      return usage.summary(14)
+    },
+  })
   // Persona edits apply from KIN's next reply: the prompt variable reads this value at render.
   const savePersona = async (text: string) => {
     persona = text.trim() + '\n'
