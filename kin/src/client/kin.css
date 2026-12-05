@@ -323,6 +323,19 @@ body[data-ds-dark-theme] .kin-sky-stars { opacity: .75; }
 .kin-bar { position: relative; display: block; height: 4px; margin: 10px 0 7px; border-radius: 4px; background: var(--kin-hairline); }
 .kin-bar i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--kin-accent); box-shadow: 0 0 10px rgb(226 119 159 / .4); }
 .kin-bar b { position: absolute; top: -3px; width: 2px; height: 10px; margin-left: -1px; border-radius: 2px; background: var(--kin-ink-3); }
+
+/* What her models spent: four figures, a fortnight of bars, and the lanes' share. */
+.kin-usage-figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 12px 0 10px; }
+.kin-usage-figures div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.kin-usage-figures b { font-size: 18px; font-weight: 600; color: var(--kin-ink); font-variant-numeric: tabular-nums; }
+.kin-usage-figures span { font-size: 11px; letter-spacing: .08em; color: var(--kin-ink-3); }
+.kin-usage-bars { display: flex; align-items: flex-end; gap: 4px; height: 48px; padding-top: 6px; border-bottom: 1px solid var(--kin-hairline); }
+.kin-usage-bars i { flex: 1; min-height: 3px; border-radius: 3px 3px 0 0; background: var(--kin-accent); }
+.kin-usage-bars i[data-empty] { background: var(--kin-hairline); }
+.kin-usage-split { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--kin-ink-2); }
+.kin-usage-models { display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--kin-ink-3); }
+.kin-usage-models li { display: flex; justify-content: space-between; gap: 12px; }
+.kin-usage-models li span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kin-gauge-name { font-size: 12.5px; color: var(--kin-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kin-gauge-why {
   margin: 12px 0 0; padding: 10px 13px; border-radius: 14px; font-size: 12.5px; line-height: 1.6;

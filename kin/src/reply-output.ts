@@ -27,9 +27,7 @@ export interface ReplyTarget { id: string; sessionId: string; inputId?: string; 
 export interface ReplyEnvelope { private_note: string; action: 'send' | 'silent'; bubbles: { text: string }[] }
 const invalid = (reason: string): never => { throw LlmError.fromFailure({ message: '公开回复封套无效：' + reason, code: 'INVALID_REPLY_ENVELOPE' }) }
 
-export function parseReply(text: string): ReplyEnvelope {
-  let value: unknown
-  try { value = JSON.parse(text) } catch { return invalid('必须是完整 JSON，且没有额外文字') }
+function validateReply(value: unknown): ReplyEnvelope {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid('需要一个对象')
   const v = value as Record<string, unknown>
   if (Object.keys(v).length !== 3 || !['private_note', 'action', 'bubbles'].every(k => Object.hasOwn(v, k))) return invalid('字段不匹配')
@@ -37,6 +35,82 @@ export function parseReply(text: string): ReplyEnvelope {
   if (!Array.isArray(v.bubbles) || v.bubbles.length > 64 || !v.bubbles.every(b => b && typeof b === 'object' && !Array.isArray(b) && Object.keys(b).length === 1 && Object.hasOwn(b, 'text') && typeof b.text === 'string' && b.text.trim())) return invalid('每个气泡须为只有非空 text 字符串的对象')
   if (v.action === 'send' && v.bubbles.length || v.action === 'silent' && !v.bubbles.length) return v as unknown as ReplyEnvelope
   return invalid('send 须有气泡，silent 须为空数组')
+}
+
+/** A fenced block whose fence is the only thing wrapping the object. */
+function fenced(text: string): string | undefined {
+  const match = text.trim().match(/^```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```[ \t]*$/)
+  return match?.[1]?.trim()
+}
+
+/** The first complete `{…}` outside strings, so words before or after it do not matter. Truncated braces stay truncated. */
+function balancedObject(text: string): string | undefined {
+  const start = text.indexOf('{')
+  if (start < 0) return undefined
+  let depth = 0
+  let quoted = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') quoted = false
+      continue
+    }
+    if (ch === '"') quoted = true
+    else if (ch === '{') depth++
+    else if (ch === '}' && --depth === 0) return text.slice(start, i + 1)
+  }
+  return undefined
+}
+
+/** Packaging-only repair: a comma before `}` or `]` is harmless in intent and invalid in JSON. Strings are untouched. */
+function withoutTrailingCommas(json: string): string {
+  let out = ''
+  let quoted = false
+  let escaped = false
+  for (let i = 0; i < json.length; i++) {
+    const ch = json[i]
+    if (quoted) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') quoted = false
+      continue
+    }
+    if (ch === '"') { quoted = true; out += ch; continue }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < json.length && /\s/.test(json[j]!)) j++
+      if (json[j] === '}' || json[j] === ']') continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * The envelope the model meant to hand over. Packaging faults (a fence, a line before or after, a trailing comma) are
+ * repaired; anything semantic (missing fields, empty bubbles, truncated output) is still refused whole.
+ */
+export function parseReply(text: string): ReplyEnvelope {
+  const candidates = [text]
+  const fence = fenced(text)
+  if (fence) candidates.push(fence)
+  const object = balancedObject(fence ?? text)
+  if (object && object !== fence) candidates.push(object)
+  for (const candidate of candidates.slice()) {
+    const stripped = withoutTrailingCommas(candidate)
+    if (stripped !== candidate) candidates.push(stripped)
+  }
+  for (const candidate of candidates) {
+    let value: unknown
+    try { value = JSON.parse(candidate) } catch { continue }
+    // A parsed object that fails the contract is a real fault, not packaging: do not look for another object.
+    return validateReply(value)
+  }
+  return invalid('必须是完整 JSON，且没有额外文字')
 }
 
 function chunkBytes(chunk: StreamChunk): number {

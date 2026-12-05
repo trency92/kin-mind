@@ -548,6 +548,16 @@ def _dispatch(config, action, request):
             keep=int(request.get("keep", 10)),
             dry_run=bool(request.get("dry_run")),
         )
+    if action == "backup-create":
+        from .backup import create
+        return create(
+            mind.engine,
+            keep_daily=int(request.get("keep_daily", 7)),
+            keep_weekly=int(request.get("keep_weekly", 4)),
+        )
+    if action == "backup-status":
+        from .backup import directory, status
+        return status(directory(mind.engine))
     if action == "window-notes-list":
         from .window_notes import list_notes
         return list_notes(mind, limit=request.get("limit", 30))
@@ -1301,7 +1311,7 @@ RESIDENT_ACTIONS = frozenset({
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
-    "window-notes-list", "explore-controls", "erase-memory",
+    "window-notes-list", "explore-controls", "erase-memory", "backup-status",
     "person-impressions-list", "person-impressions-edit",
 })
 

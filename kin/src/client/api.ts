@@ -340,6 +340,17 @@ export interface Settings {
 }
 export type Feature = 'dreams' | 'diary_replies' | 'sealed_entries' | 'anniversaries' | 'window_notes' | 'recall_admission' | 'person_impressions'
 
+/** What her model calls spent: tokens by local day, lane and route (usage.ts). */
+export interface UsageTotals { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number }
+export interface Usage {
+  days: { date: string; total: UsageTotals }[]
+  today: UsageTotals
+  window: UsageTotals
+  lanes: Record<string, UsageTotals>
+  models: { route: string; total: UsageTotals }[]
+  cacheHit: number
+}
+
 /** Concerns and wishes that are still with her. */
 export const openConcern = (concern: Concern) => !['resolved', 'archived'].includes(concern.status ?? '')
 export const activeWish = (wish: Wish) => ['wanted', 'waiting', 'in_progress'].includes(wish.status) && !wish.expired

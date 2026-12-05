@@ -132,7 +132,7 @@ export async function watch(host: Host): Promise<Finding[]> {
     const due = await mind.call<{ state?: string; reason?: string }>('review-due', { tick: false }).catch(() => undefined)
     if (due?.state === 'paused') found.push(paused(due.reason, config.dataDir))
   }
-  found.push(...transports(ctx.get('kinTransports')), ...degraded(config.dataDir))
+  found.push(...transports(ctx.get('kinTransports')), ...degraded(config.dataDir), ...await backups(mind))
   const unsettled = ctx.get('kinContact')?.settlementFailures() ?? []
   if (unsettled.length) found.push({
     key: 'delivery-settlement', level: 'warn', title: `${unsettled.length} 条投递结果尚未完成记账`,
@@ -372,6 +372,40 @@ export function liveness({ embeddings, quarantine, contact_failures }: Facts, fr
     })
   }
   return found
+}
+
+/** Her mind's own backup, read from Core so a custom store root and its sidecar stay in one place. */
+async function backups(mind: Mind): Promise<Finding[]> {
+  let status: { state?: string; age_hours?: number | null; latest?: { name?: string; integrity?: string; detail?: string } }
+  try {
+    status = await mind.call('backup-status', {}, 15_000)
+  } catch {
+    // The mind check above already says it is not answering; a second finding would only echo it.
+    return []
+  }
+  if (!status || status.state === 'none') {
+    // The keeper's first look is minutes after boot; a new install is not broken in its first hours.
+    if (Date.now() - BOOTED_AT < 2 * HOUR) return []
+    return [{
+      key: 'backup', level: 'warn', title: '还没有备份过她的记忆',
+      todo: '每天会自己备份一次；一直这样就看 /var/log/kin.log 里 backup 的 warn，检查磁盘空间和数据目录权限',
+    }]
+  }
+  if (status.state === 'ok') {
+    if ((status.age_hours ?? 0) > 48) return [{
+      key: 'backup', level: 'warn', title: `她的记忆备份停在 ${Math.floor((status.age_hours ?? 0) / 24)} 天前`,
+      detail: status.latest?.name, todo: '看 /var/log/kin.log 里 backup 的 warn；多半是磁盘空间不够或数据目录写不进去',
+    }]
+    return []
+  }
+  if (status.state === 'unverified') return [{
+    key: 'backup', level: 'warn', title: '最近一份备份没有校验记录', detail: status.latest?.name,
+    todo: '等她下一次备份覆盖它；一直这样就看日志里 backup 的 warn',
+  }]
+  return [{
+    key: 'backup', level: 'error', title: '最近一次备份没通过校验', detail: status.latest?.detail ?? status.latest?.name,
+    todo: '下一次会重新做；连着失败就看日志里 verify 的原因',
+  }]
 }
 
 /** Core holds her reviews itself: an operator's pause in mind-config.json, or history being compacted. */

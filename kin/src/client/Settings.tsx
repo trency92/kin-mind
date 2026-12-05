@@ -1,6 +1,6 @@
 /** KIN's settings, on her own page: who she is, which models she speaks and works with, which inner-life parts are on. */
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { api, invalidateApi, useApi, type Feature, type Route, type Settings as Data, type TraitItem } from './api.js'
+import { api, invalidateApi, useApi, type Feature, type Route, type Settings as Data, type TraitItem, type Usage } from './api.js'
 import { Channels } from './Channels.js'
 import { useDecor } from './decor.js'
 import { Health } from './Health.js'
@@ -141,6 +141,7 @@ export function Settings({ tabRequest }: { tabRequest?: { tab: SettingsTab; id: 
             ))}
           </section>
           <Permission />
+          <UsageCard />
         </div>
       ) : null}
       {tab === 'connect' ? (
@@ -646,6 +647,60 @@ interface Probe { ok: boolean; ms: number; reason?: string }
 const seconds = (ms: number) => (ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(1)} 秒`)
 const same = (a: Route, b: Route) => a.provider === b.provider && a.model === b.model
 const keyOf = (routes: Route[]) => routes.map((r) => `${r.provider}/${r.model}/${r.effort ?? ''}/${r.toolInputLimit ?? ''}/${r.longInputWaitMs ?? ''}`).join('\n')
+
+/** Token counts in the unit a person reads: 万 above ten thousand, plain below it. */
+function tokens(value: number): string {
+  if (value >= 10_000) return (value / 10_000).toFixed(1).replace(/\.0$/, '') + ' 万'
+  return value.toLocaleString()
+}
+
+function UsageCard() {
+  const { data, error } = useApi<Usage>('api/kin/usage')
+  const zero = { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  const days = data?.days ?? []
+  const today = data?.today ?? zero
+  const window = data?.window ?? zero
+  const lanes = data?.lanes ?? {}
+  const models = data?.models ?? []
+  const peak = Math.max(1, ...days.map((day) => (day.total?.input ?? 0) + (day.total?.output ?? 0)))
+  const lanesNamed: Record<string, string> = { chat: '聊天', task: '做事' }
+  return (
+    <section className="kin-card">
+      <h3 className="kin-card-title">她花了多少</h3>
+      <p className="kin-hint">只记 token：模型的价钱在 DSH 里配，这里不折算。上下文越大、缓存命中越低，越值得看一眼。</p>
+      {error ? <p className="kin-error">{error}</p> : null}
+      {!data ? <p className="kin-hint">正在看账…</p> : (
+        <>
+          <div className="kin-usage-figures">
+            <div><b>{tokens(today.input + today.output)}</b><span>今天</span></div>
+            <div><b>{tokens(window.input + window.output)}</b><span>近 {days.length} 天</span></div>
+            <div><b>{Math.round((data.cacheHit ?? 0) * 100)}%</b><span>缓存命中</span></div>
+            <div><b>{window.calls}</b><span>次调用</span></div>
+          </div>
+          <div className="kin-usage-bars" role="img" aria-label="每天用掉的 token">
+            {days.map((day) => {
+              const total = (day.total?.input ?? 0) + (day.total?.output ?? 0)
+              return <i key={day.date} title={`${day.date}：${total.toLocaleString()} tokens`}
+                data-empty={total ? undefined : ''} style={{ height: `${Math.max(3, (total / peak) * 100)}%` }} />
+            })}
+          </div>
+          <div className="kin-usage-split">
+            {Object.entries(lanes).map(([lane, total]) => (
+              <span key={lane}>{lanesNamed[lane] ?? lane} {tokens((total?.input ?? 0) + (total?.output ?? 0))}</span>
+            ))}
+          </div>
+          {models.length ? (
+            <ul className="kin-usage-models">
+              {models.slice(0, 3).map(({ route, total }) => (
+                <li key={route}><span>{route}</span><span>{tokens((total?.input ?? 0) + (total?.output ?? 0))}</span></li>
+              ))}
+            </ul>
+          ) : null}
+        </>
+      )}
+    </section>
+  )
+}
 
 function nameOf(route: Route, catalog: Catalog): string {
   const group = catalog.find((g) => g.id === route.provider)

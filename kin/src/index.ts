@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startBridge, writeModelFile, type Bridge } from './bridge.js'
+import { BackupKeeper } from './backup.js'
 import { calendar } from './calendar.js'
 import { channels } from './channels/index.js'
 import type { Address } from './channels/transport.js'
@@ -30,6 +31,7 @@ import { steward } from './steward/index.js'
 import { DEFAULT_WORKSPACE_WATCH, normalizeWorkspaceConfig, rootStatus, scanWorkspaceActivity, WORKSPACE_WATCH_FILE, type WorkspaceWatchConfig } from './steward/workspace-watch.js'
 import { talk } from './talk/index.js'
 import { Timeline } from './timeline.js'
+import { UsageLedger } from './usage.js'
 import { pressureGovernor } from './pressure.js'
 import { SearchIndex } from './search/index.js'
 import { backfill } from './search/backfill.js'
@@ -294,7 +296,9 @@ export function apply(ctx: Context, config: Config) {
 
   // KIN's conversations ask for `kin/chat` (preset.ts) and her helpers for `kin/task` (cordis.patch.yml);
   // this is where each walks its own route list.
-  const model = new KinModel(ctx, (lane) => routes[lane] ?? [])
+  const usage = new UsageLedger(join(config.dataDir, 'usage.json'), log)
+  ctx.effect(() => () => usage.close(), 'kin usage ledger')
+  const model = new KinModel(ctx, (lane) => routes[lane] ?? [], usage)
   // Deletions learned in an earlier run still hold: when each was learned says which summaries were written before it.
   for (const [id, at] of Object.entries(load<Record<string, number>>('erased.json', {}))) model.erased.set(id, at)
   ctx.llm.registerAdapter([PROVIDER], model)
@@ -323,6 +327,10 @@ export function apply(ctx: Context, config: Config) {
       return activity?.roots.length ? (activity as unknown as Record<string, unknown>) : null
     })
   ctx.effect(() => () => heartbeat.close(), 'kin heartbeat')
+  // Her mind's own backup: a verified archive a day, kept for a week of days and a month of weeks.
+  const backups = new BackupKeeper(mind, log, config.pace)
+  ctx.effect(() => () => backups.close(), 'kin mind backups')
+  backups.start()
 
   // Who she knows goes with her persona, so each of her models -- her replies, her reviews -- reads the ids
   // her memories carry (who said it, in whose conversation) as the people they are.
@@ -1386,6 +1394,8 @@ export function apply(ctx: Context, config: Config) {
       }
     },
   })
+  // What her models spent lately: tokens by day and lane, and how much of the prompt the cache carried.
+  route('/api/kin/usage', { GET: async () => usage.summary(14) })
   // Persona edits apply from KIN's next reply: the prompt variable reads this value at render.
   const savePersona = async (text: string) => {
     persona = text.trim() + '\n'

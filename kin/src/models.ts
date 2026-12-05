@@ -18,6 +18,7 @@ import type {} from './index.js'
 import { modelRequest, rememberRoute } from './model-history.js'
 import { opencodeSession } from './model-session.js'
 import { noteDegradation } from './health/degradations.js'
+import type { UsageLedger } from './usage.js'
 
 export { opencodeSession }
 import type { Context } from '@deepseek-ai/cordis'
@@ -82,7 +83,7 @@ export class KinModel extends LlmAdapter {
    */
   readonly summaries = new Map<string, { at: number; rests: Set<string> }>()
 
-  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[]) {
+  constructor(private readonly ctx: Context, private readonly configured: (lane: Lane) => Route[], private readonly usage?: UsageLedger) {
     super()
   }
 
@@ -328,6 +329,8 @@ export class KinModel extends LlmAdapter {
           },
         }) : source()
         for await (const chunk of output) {
+          // Every call passes here, including Core's through the bridge: one ledger sees the whole bill.
+          if (chunk.type === 'usage') this.usage?.record(lane, route.provider, route.model, chunk.usage)
           if (chunk.type === 'finish') {
             finished = true
             if (answering && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
