@@ -29,6 +29,7 @@ import type { Address, Inbound, Part, Transport } from '../channels/transport.js
 import type { Conversation, Host } from '../index.js'
 import { PART_WORDS, type Deliveries, type Delivery } from './deliveries.js'
 import { isGroup, nameOf, OWNER, placeOf, type People } from './people.js'
+import { appendAdmission, type Admission } from './admissions.js'
 import { assertReceiptSurfaceReady, ReceiptSurfaceNotReadyError } from './session-head.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -91,6 +92,8 @@ interface Inbox {
   seen: string[]
   /** Who wrote to her that the owner has not placed yet, for her page. */
   strangers: (Omit<Inbound, 'text' | 'files' | 'id'> & { length?: number })[]
+  /** Why the last few messages in a group did or did not become a turn, by conversation key. */
+  admissions?: Record<string, Admission[]>
 }
 
 export class Conversations {
@@ -146,6 +149,16 @@ export class Conversations {
     return this.inbox.strangers
   }
 
+  /** Why the last few messages in each group did or did not become a turn. */
+  get admissions() {
+    return this.inbox.admissions ?? {}
+  }
+
+  admit(key: string, entry: Admission) {
+    this.inbox.admissions = appendAdmission(this.inbox.admissions ?? {}, key, entry)
+    this.save()
+  }
+
   backlog(key: string): Heard[] {
     return this.inbox.backlogs[key] ?? []
   }
@@ -172,7 +185,16 @@ export class Conversations {
   pruneStrangers(directory: People) {
     const before = this.inbox.strangers.length
     this.inbox.strangers = this.inbox.strangers.filter((stranger) => !placeOf(directory, { ...stranger, id: '' }))
-    if (this.inbox.strangers.length !== before) this.save()
+    // A group the owner removed no longer needs its admission history.
+    const known = new Set<string>()
+    for (const group of directory.groups) {
+      for (const [transport, chat] of Object.entries(group.chats)) if (chat.trim()) known.add(`${transport}:${chat}`)
+    }
+    const admissions = this.inbox.admissions ?? {}
+    const kept = Object.fromEntries(Object.entries(admissions).filter(([key]) => known.has(key)))
+    const dropped = Object.keys(kept).length !== Object.keys(admissions).length
+    if (dropped) this.inbox.admissions = kept
+    if (this.inbox.strangers.length !== before || dropped) this.save()
   }
 
   close() {
@@ -241,6 +263,7 @@ export class Conversations {
     const words = wordsOf(message)
     if (STOP.test(words) && (!group || speaker?.id === OWNER)) {
       this.inbox.seen = [...this.inbox.seen, mark].slice(-500)
+      if (group) this.admit(key, { at: message.at, kind: 'stopped', sender: speaker ? nameOf(speaker) : message.senderName })
       return this.stop(key)
     }
     // She knows who is speaking: anyone but the owner in the owner's own chat is named.
@@ -275,8 +298,10 @@ export class Conversations {
     const heard: Heard = { id: mark, text, at: message.at, speaker: speaker?.id, source: remembered.source_id, arrived, ...(images.length ? { images } : {}) }
     if (group && !message.mentioned) {
       this.inbox.backlogs[key] = [...this.backlog(key), heard].slice(-BACKLOG)
+      this.admit(key, { at: message.at, kind: 'backlog', sender: speaker ? nameOf(speaker) : message.senderName, pending: this.backlog(key).length })
       return this.save()
     }
+    if (group) this.admit(key, { at: message.at, kind: 'mention', sender: speaker ? nameOf(speaker) : message.senderName })
     ;(this.inbox.bursts[key] ??= []).push(heard)
     this.save()
     this.schedule(key, group ? MENTION_MS : BURST_MS)

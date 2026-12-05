@@ -710,7 +710,7 @@ export function contact(host: Host) {
   host.route('/api/kin/people', {
     // `strangersDropped`: today's count of messages from people the directory does not know (they are not
     // answered, but every one of them is kept in `<dataDir>/strangers/`); the eight latest show below it.
-    GET: async () => ({ ...people, strangers: conversations.strangers, strangersDropped: strangersToday(host.file('strangers')).count }),
+    GET: async () => ({ ...people, strangers: conversations.strangers, strangersDropped: strangersToday(host.file('strangers')).count, admissions: conversations.admissions }),
     POST: async (request) => {
       const next = revise(await host.body<People>(request))
       retire(people, next)

@@ -9,6 +9,7 @@ import { Close } from './icons.js'
 import { PersonImpressionDrawer } from './PersonImpressions.js'
 import { StaleBanner } from './StaleBanner.js'
 import { ago } from './time.js'
+import { admissionNote, type Admission } from '../contact/admissions.js'
 
 export const OWNER = 'person:person_a'
 export const PLATFORMS: Record<string, string> = { wechat: '微信', feishu: '飞书', qq: 'QQ' }
@@ -20,6 +21,8 @@ interface Directory {
   people: Person[]
   groups: Group[]
   strangers: Stranger[]
+  /** Why the last few messages in each group did or did not become a turn, keyed `transport:chat`. */
+  admissions?: Record<string, Admission[]>
 }
 export interface Rules {
   enabled: boolean; quietStart: number; quietEnd: number; maxPerDay: number; minGapMinutes: number; waitForReply: boolean; timeZone: string
@@ -156,6 +159,16 @@ export function People() {
               ))}
             </div>
             <Toggle label="没人 @ 她时也可以插话" checked={entry.chime} onChange={(chime) => group(index, { chime })} />
+            {platforms.map((platform) => {
+              const chat = entry.chats[platform]
+              if (!chat) return null
+              const last = data.admissions?.[`${platform}:${chat}`]?.at(-1)
+              return (
+                <p key={platform} className="kin-dim">
+                  {PLATFORMS[platform] ?? platform}：{last ? `${ago(last.at)} · ${admissionNote(last)}` : '还没有群里的消息'}
+                </p>
+              )
+            })}
           </li>
         ))}
       </ul>

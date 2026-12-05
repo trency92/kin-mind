@@ -307,6 +307,7 @@ export class Reaching {
       ],
     })
     const sent = await this.conversations.queue(place.key, () => this.deliveries.send(delivery.id, () => this.may(delivery)), { propagate: true })
+    if (sent.state === 'accepted') this.conversations.admit(place.key, { at: new Date().toISOString(), kind: 'chime' })
     return { state: sent.state === 'accepted' ? 'complete' : sent.state }
   }
 
