@@ -9,7 +9,8 @@
 - **记忆召回有了一把尺子**（`core/src/kin_mind/recall_eval.py`、`core/tests/business/test_recall_eval.py`）：14 条合成记忆、15 个探针，测的是真正进回复的 `Contexts.build` 路径，而不是只测底层检索；词面/说话人/时间三类设门槛，改写类只报数（没有本地向量时本来就会漏）。当前基线：词面 1.0、说话人 1.0、时间 1.0、改写 0.667、负例 0 误召、p50 约 25ms。`PYTHONPATH=core/src python -m kin_mind.recall_eval` 可直接跑，低于门槛退出码非 0。
 - **每一轮回话可追溯**（`kin/src/timeline.ts`、`kin/src/models.ts`、`kin/src/client/Health.tsx`）：健康页"最近几次回话"现在带上是哪条模型路线答的、前面哪几条没接上及原因（最多 4 条），不用再翻日志拼时间线。
 - **每日 token 预算**（`kin/src/usage.ts`、`kin/src/budget.ts`、`kin/src/index.ts`、`kin/src/client/Settings.tsx`）：设置里的用量卡可以填每日上限（万 token，0 为不限），按总 token（含缓存读/写）计算。越过上限时后台模型容量先降到 1 路，聊天线不受影响；每 10 分钟复核并重申，避免启动恢复或内存压力治理把降级悄悄改回去；第二天或花费回落到 80% 以下自动恢复。`configure-model-capacity` 同时补进常驻动作白名单——之前压力治理调它会被常驻 worker 拒绝，这是一处潜在失效。
-- **测试**：`core/tests/business/test_mind_backup.py`、`core/tests/business/test_recall_eval.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget}.test.mjs`；TypeScript typecheck 通过。
+- **收件媒体有了保留期**（`kin/src/channels/media.ts`、`kin/src/channels/index.ts`、`kin/src/health/checks.ts`）：每天把"最新一个文件也已超过 365 天"的整条消息文件夹移到废纸篓（`KIN_MEDIA_KEEP_DAYS` 可改，0 关闭；`KIN_MEDIA_TRASH` 可指到同一文件系统），一年内的原图、文件和语音照常能打开；清理是异步的，不占聊天和通道的事件循环；跨文件系统只跳过、不复制后删除，避免扫描后新增的文件丢失。占用写到 `channels/media.json`，健康页在超过 4GB 或按可清理文件夹算已超过保留期 35 天时提醒。她的记忆另有 blob 副本，不随这些原件走。
+- **测试**：`core/tests/business/test_mind_backup.py`、`core/tests/business/test_recall_eval.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget,media}.test.mjs`；TypeScript typecheck 通过。
 
 ## 2026-12-04 — 飞书通道加强：富文本、正在写、收得更全
 

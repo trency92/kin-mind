@@ -15,6 +15,7 @@ import type { Host } from '../index.js'
 import { noteDegradation } from '../health/degradations.js'
 import { appendLog, logFile } from '../log.js'
 import { Feishu, type FeishuAccount } from './feishu.js'
+import { KEEP_DAYS, mediaUsage, sweepMedia } from './media.js'
 import { QQ, type QQAccount } from './qq.js'
 import { deleteSticker, listStickers, markUsed, prepareStickerForSend, saveSticker, stickers, stickersAsync, updateSticker, uploadSticker } from './stickers.js'
 import type { Inbound, Transport, Transports } from './transport.js'
@@ -142,16 +143,34 @@ export function channels(host: Host) {
     const key = typeof raw === 'string' ? raw.trim() : ''
     return key && key !== 'mock-key' ? key : undefined
   }
-  const sweep = () => {
+  const sweep = async () => {
     try {
       const moved = sweepVoice(voiceDir)
       if (moved) host.log(`moved ${moved} voice file(s) older than 14 days to the Trash`)
     } catch (error) {
       host.log(`old voice files not swept: ${(error as Error).message}`)
     }
+    // Inbound pictures and files are the chat's originals, not her memory (Core keeps its own blobs).
+    // A year later the message folder goes to the owner's Trash; the folder's newest file decides.
+    try {
+      const root = host.file('channels')
+      mkdirSync(root, { recursive: true, mode: 0o700 })
+      const wanted = Number(process.env.KIN_MEDIA_KEEP_DAYS ?? KEEP_DAYS)
+      const days = Number.isFinite(wanted) && wanted >= 0 ? wanted : KEEP_DAYS
+      const result = await sweepMedia(root, {
+        days, ...(process.env.KIN_MEDIA_TRASH ? { trash: process.env.KIN_MEDIA_TRASH } : {}),
+      })
+      const usage = await mediaUsage(root)
+      writeFileSync(join(root, 'media.json'),
+        JSON.stringify({ ...usage, at: new Date().toISOString(), keep_days: days }) + '\n', { mode: 0o600 })
+      if (result.moved) host.log(`moved ${result.moved} inbound media folder(s) older than ${days} days to the Trash`)
+      if (result.blocked) host.log(`${result.blocked} old inbound media folder(s) left in place: the Trash is on another filesystem (set KIN_MEDIA_TRASH)`)
+    } catch (error) {
+      host.log(`old inbound media not swept: ${(error as Error).message}`)
+    }
   }
-  sweep()
-  const daily = setInterval(sweep, 86_400_000)
+  void sweep()
+  const daily = setInterval(() => void sweep(), 86_400_000)
   daily.unref()
 
   host.ctx.effect(() => () => {

@@ -5,6 +5,7 @@
  * check (legacy/host/daily-check.mjs) and the processes that are hers on DSH.
  */
 import { accessSync, constants, readFileSync, statfsSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Transports } from '../channels/transport.js'
 import { strangersToday } from '../contact/strangers.js'
 import type { Heartbeat } from '../heartbeat.js'
@@ -132,7 +133,7 @@ export async function watch(host: Host): Promise<Finding[]> {
     const due = await mind.call<{ state?: string; reason?: string }>('review-due', { tick: false }).catch(() => undefined)
     if (due?.state === 'paused') found.push(paused(due.reason, config.dataDir))
   }
-  found.push(...transports(ctx.get('kinTransports')), ...degraded(config.dataDir), ...await backups(mind))
+  found.push(...transports(ctx.get('kinTransports')), ...degraded(config.dataDir), ...await backups(mind), ...media(config.dataDir))
   const unsettled = ctx.get('kinContact')?.settlementFailures() ?? []
   if (unsettled.length) found.push({
     key: 'delivery-settlement', level: 'warn', title: `${unsettled.length} 条投递结果尚未完成记账`,
@@ -406,6 +407,33 @@ async function backups(mind: Mind): Promise<Finding[]> {
     key: 'backup', level: 'error', title: '最近一次备份没通过校验', detail: status.latest?.detail ?? status.latest?.name,
     todo: '下一次会重新做；连着失败就看日志里 verify 的原因',
   }]
+}
+
+/** Inbound media, as the daily sweep last measured it: its own copy, not her memory. */
+function media(dataDir: string): Finding[] {
+  let state: { files?: number; bytes?: number; oldestDays?: number | null; oldestSweepableDays?: number | null; keep_days?: number }
+  try {
+    state = JSON.parse(readFileSync(join(dataDir, 'channels', 'media.json'), 'utf8'))
+  } catch {
+    return [] // No channel has received media yet.
+  }
+  const bytes = Number(state.bytes) || 0
+  const files = Number(state.files) || 0
+  const oldest = Number(state.oldestDays) || 0
+  const sweepable = Number(state.oldestSweepableDays) || 0
+  const days = Number(state.keep_days) || 365
+  if (!(days > 0)) return [] // Retention was turned off on purpose.
+  if (bytes >= 4 * 1024 ** 3) return [{
+    key: 'media', level: 'warn', title: `收件媒体占了 ${(bytes / 1024 ** 3).toFixed(1)} GB`,
+    detail: `${files} 个文件，最旧的 ${oldest} 天；保留期 ${days} 天`,
+    todo: '一年前的消息文件夹每天会移到废纸篓；一直不降就看日志里 inbound media 的 warn',
+  }]
+  if (sweepable > days + 35) return [{
+    key: 'media', level: 'warn', title: `收件媒体已经 ${sweepable} 天没清过`,
+    detail: `${files} 个文件；保留期 ${days} 天`,
+    todo: '每日清理可能没跑成；看日志里 inbound media 的 warn，确认废纸篓可写',
+  }]
+  return []
 }
 
 /** Core holds her reviews itself: an operator's pause in mind-config.json, or history being compacted. */
