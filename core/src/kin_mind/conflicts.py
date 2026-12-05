@@ -254,6 +254,7 @@ REGISTRY = {
     "Procedure is missing or outside this scope": ("semantic", "procedure-unknown", "section"),
     "Artifact presence alone does not verify a method outcome": ("semantic", "insufficient-authority", "section"),
     "Method learning requires an actual verified result": ("semantic", "insufficient-authority", "section"),
+    "A stopped or failed task is not a verified method outcome": ("semantic", "insufficient-authority", "section"),
     "Procedure command changed": ("runtime", "payload-changed", "block"),
     "Procedure changed during evaluation": ("runtime", "procedure-revision-changed", "reuse"),
     "Procedure learning is disabled": ("runtime", "feature-disabled", "block"),

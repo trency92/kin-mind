@@ -63,6 +63,8 @@ class Procedures:
             row = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND id IN (?,?) AND kind IN ('task-result','artifact-created')", (self.scope, identifier, scoped)).fetchone()
             if row:
                 data = json.loads(row[0])
+                if data.get("kind") == "task-result" and data.get("operation_status") not in (None, "completed", "done"):
+                    raise Conflict("A stopped or failed task is not a verified method outcome")
                 if data.get("kind") == "artifact-created":
                     completion = conn.execute("SELECT data FROM mind_runtime_events WHERE scope=? AND kind='task-result' "
                         "AND json_extract(data,'$.task_id')=? AND json_extract(data,'$.verified')=1 ORDER BY seq DESC LIMIT 1",
@@ -70,6 +72,8 @@ class Procedures:
                     if not completion:
                         raise Conflict("Artifact presence alone does not verify a method outcome")
                     data = json.loads(completion[0])
+                    if data.get("operation_status") not in (None, "completed", "done"):
+                        raise Conflict("A stopped or failed task is not a verified method outcome")
                 from .behavior_chain import settled_task
                 if (data.get("kind") == "artifact-created" and data.get("artifact", {}).get("artifact_id")) or (
                     data.get("kind") == "task-result" and data.get("verified") is True and settled_task(conn, self.scope, data)):
@@ -109,12 +113,12 @@ class Procedures:
                 "procedure-replay:" + identifier + ":" + str(version), conn=conn, priority=120)
         return result
 
-    def require_current(self, conn, identifier, environment=None):
+    def require_current(self, conn, identifier, environment=None, *, statuses=("active",)):
         from .autonomy_schema import enabled
         if not enabled(conn, self.scope, "procedure_learning"):
             raise Conflict("Procedure learning is disabled")
         p = self.get(conn, identifier)
-        if p["status"] != "active" or not self.mind._fresh(conn, p["evidence"]):
+        if p["status"] not in statuses or not self.mind._fresh(conn, p["evidence"]):
             raise Conflict("Procedure needs review")
         # A method holds while what decides behaviour is unchanged, not only until the next
         # deployment (K2-16). One recorded before stamps holds; its environment is checked below.
@@ -252,6 +256,52 @@ class Procedures:
                 continue
         return recorded
 
+    def record_task_outcome(self, *, result_id: str, verified: bool, procedure_ids=()) -> dict:
+        """A verified delegated finish counts as a case for the methods its hint actually offered.
+
+        The result is a task-result runtime event whose host-side contract already checked that
+        artifacts exist, checks were named and nothing is left unresolved. It is weaker than an
+        independent replay, so it only records a trial; graduation still needs two distinct cases.
+        """
+        from .autonomy_schema import enabled
+        explicit = {i for i in procedure_ids if isinstance(i, str) and i}
+        if not verified or not result_id or not explicit:
+            return {"recorded": [], "reason": "not-verified" if not verified else "no-method"}
+        with self.engine.db.connect() as conn:
+            if not enabled(conn, self.scope, "procedure_learning"):
+                return {"recorded": [], "reason": "disabled"}
+            try:
+                self.outcome(conn, result_id)
+            except Conflict:
+                return {"recorded": [], "reason": "unverified-result"}
+            env_row = conn.execute("SELECT data FROM settings WHERE key='execution_environment'").fetchone()
+            environment = json.loads(env_row[0]) if env_row else {}
+            recorded = []
+            for (raw,) in conn.execute(
+                "SELECT data FROM mind_procedures WHERE scope=? AND status='candidate' ORDER BY updated_at DESC",
+                (self.scope,),
+            ).fetchall():
+                p = json.loads(raw)
+                if p.get("id") not in explicit:
+                    continue
+                if p.get("environment") != environment or not self.mind._fresh(conn, p.get("evidence") or ()):
+                    continue
+                try:
+                    trial = self._record_trial(
+                        conn,
+                        identifier=p["id"],
+                        revision=p["revision"],
+                        trial_id="auto-task:" + digest([p["id"], p["revision"], result_id])[:32],
+                        result_id=result_id,
+                        passed=True,
+                        environment=environment,
+                        verification={"method": "delegated-work-structured-output", "result_id": result_id},
+                    )
+                    recorded.append({"procedure_id": p["id"], "trial": trial})
+                except Conflict:
+                    continue
+            return {"recorded": recorded}
+
     def read(self, query="", identifier=None, *, limit=12, environment=None):
         with self.engine.db.connect() as conn:
             rows = [self.get(conn, identifier)] if identifier else [json.loads(r[0]) for r in conn.execute(
@@ -264,6 +314,15 @@ class Procedures:
                     p["executable"] = True
                 except Conflict as e:
                     p.update(executable=False, waiting_reason=str(e))
+                if p.get("status") == "candidate":
+                    # A candidate is offered to a worker as an experiment, not as a proven method:
+                    # it only needs current evidence and environment, not the active gate.
+                    try:
+                        self.require_current(conn, p["id"], environment, statuses=("candidate",))
+                        p["offerable"] = True
+                    except Conflict as e:
+                        p["offerable"] = False
+                        p.setdefault("waiting_reason", str(e))
         return {"procedures": rows, "query": query, "selection": "DeepSeek assesses applicability; this read grants no action"}
 
 

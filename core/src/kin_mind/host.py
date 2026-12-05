@@ -282,6 +282,13 @@ def _dispatch(config, action, request):
             return result
         if action == "procedure-memory":
             return Procedures(mind).read(**request)
+        if action == "procedure-task-outcome":
+            ids = request.get("procedure_ids")
+            return Procedures(mind).record_task_outcome(
+                result_id=str(request.get("result_id") or request.get("task_id") or ""),
+                procedure_ids=[str(i) for i in ids] if isinstance(ids, list) else [],
+                verified=request.get("verified") is True,
+            )
         raise ValueError("Unknown autonomy operation")
     session_context = None
     observation_file = config.get("session_observation_file")
@@ -1311,7 +1318,7 @@ RESIDENT_ACTIONS = frozenset({
     "traits", "trait-revoke",
     # Her chat tools (chat_tools: plans, store reads and writes, no model) and the owner's choices on her page.
     "chat-tools", "chat-tool", "owner-habit", "compact-db", "concern-archive",
-    "window-notes-list", "explore-controls", "erase-memory", "backup-status", "procedure-memory", "configure-model-capacity",
+    "window-notes-list", "explore-controls", "erase-memory", "backup-status", "procedure-memory", "configure-model-capacity", "procedure-task-outcome",
     "person-impressions-list", "person-impressions-edit",
 })
 

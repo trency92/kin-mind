@@ -37,7 +37,8 @@ import { BadRequestError, type Host } from '../index.js'
 import { PROVIDER } from '../models.js'
 import { attachmentPathsOf } from '../turn.js'
 import { WORKER_PRESET, textOf } from './helpers.js'
-import { matchable, procedureHint, type ProcedureView } from './procedures.js'
+import { closingResult, stripClosing, verifiedClosing } from './closing.js'
+import { candidateOffer, matchable, procedureHint, procedureIds, type ProcedureView } from './procedures.js'
 import type { Permit } from './permission.js'
 
 declare module '@deepseek-ai/cordis' {
@@ -71,6 +72,12 @@ export interface Work {
   told?: string[]
   /** The worker's closing message. */
   result?: string
+  /** Its closing contract counted: artifacts exist, checks were named, nothing left unresolved. */
+  verified?: boolean
+  /** Methods the hint actually offered this worker; only these can be credited by its finish. */
+  procedureIds?: string[]
+  /** The one offered method the worker says it actually followed. */
+  usedMethod?: string
   /** Local paths of files/images created or returned by this work (persisted for scratch tasks). */
   files?: string[]
   /** What its ending still owes: its place in her memory (how it ended, in Core's word) and word of it in the conversation that asked. */
@@ -330,12 +337,26 @@ export function work(host: Host, permit: Permit) {
     }
     const base = item.result || item.label
     const text = files.length ? `${base}\n产出的文件路径：${files.join('；')}` : base
-    return mind.call('runtime-event', {
+    const verified = item.verified === true && item.state === 'done'
+    const event = await mind.call('runtime-event', {
       id: `work:${item.id}:${item.ended}`, kind: 'task-result', at: item.ended, task_id: item.id, session: item.session,
       ...scope, operation_status: status, account_basis: 'model',
       label: item.label, folder: item.folder, text,
+      ...(verified ? { verified: true } : {}),
       ...(files[0] ? { artifact: { path: files[0] } } : {}),
     })
+    // A verified finish is also a case her learned methods can graduate on. Best effort: the work
+    // is already done and reported, and procedure learning must never take it down.
+    const used = verified && item.usedMethod && item.procedureIds?.includes(item.usedMethod) ? item.usedMethod : ''
+    // A verified finish credits only the one method the worker says it followed, and only when that
+    // id was actually offered. A finish that names none teaches nothing.
+    if (used) {
+      void mind.call('procedure-task-outcome', {
+        result_id: `work:${item.id}:${item.ended}`,
+        procedure_ids: [used], verified: true,
+      }).catch((error: Error) => host.log('procedure outcome not recorded: ' + error.message))
+    }
+    return event
   }
 
   /** She hears of it in the conversation that asked (how it ended, unless said otherwise), and says it in her own words. */
@@ -391,11 +412,27 @@ export function work(host: Host, permit: Permit) {
     const ending = session ? lastTurn(session) : undefined
     const teamFailed = item.team && roster(item).some((member) => member.status === 'failed') && !ending?.said.trim()
     const files = harvestFiles(item, session)
+    const said = ending?.said ?? ''
+    const closing = closingResult(said)
     const wasStopping = stopping.delete(item.id)
+    const state = wasStopping ? 'stopped' : teamFailed ? 'failed' : ENDINGS[ending?.reason.kind ?? ''] ?? 'failed'
+    // A contract only counts for a finished job, and only for a real file inside the work folder:
+    // a relative path that stays under `item.folder` after symlinks are resolved.
+    const inside = (path: string): boolean => {
+      if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) return false
+      try {
+        const root = realpathSync(item.folder)
+        return realpathSync(join(item.folder, path)).startsWith(root + sep)
+      } catch {
+        return false
+      }
+    }
     Object.assign(item, {
       // A stopped team's lead may have ended its own last turn well before the stop.
-      state: wasStopping ? 'stopped' : teamFailed ? 'failed' : ENDINGS[ending?.reason.kind ?? ''] ?? 'failed', ended: new Date().toISOString(),
-      result: ending?.said.slice(0, 2000) || undefined, ...(files.length ? { files } : {}),
+      state, ended: new Date().toISOString(),
+      result: stripClosing(said).slice(0, 2000) || undefined, ...(files.length ? { files } : {}),
+      verified: state === 'done' && closing ? verifiedClosing(closing, inside) : undefined,
+      usedMethod: closing?.method && item.procedureIds?.includes(closing.method) ? closing.method : undefined,
       owed: { memory: wasStopping ? 'aborted' : teamFailed ? 'failed' : ending?.reason.kind ?? 'unknown', word: true },
     })
     // Scratch workspaces under <dataDir>/works/<id> stay available for `kin_work_tell` follow-ups
@@ -511,16 +548,21 @@ export function work(host: Host, permit: Permit) {
   })
 
   /** What she has learned that may apply here. Any fault in the read or the shaping is no hint. */
-  const methodsFor = async (task: string): Promise<string> => {
-    if (!matchable(task)) return ''
+  const methodsFor = async (task: string): Promise<{ hint: string; ids: string[] }> => {
+    if (!matchable(task)) return { hint: '', ids: [] }
     try {
       // The resident pipe starts its own timeout only when the request reaches the worker; a queue
       // behind a long resident action is unbounded, so the caller caps the whole wait itself.
       const answer = await deadline(
         mind.call<{ procedures?: ProcedureView[] }>('procedure-memory', { limit: 12 }, 10_000), 2_000)
-      return procedureHint(answer?.procedures ?? [], task)
+      const procedures = answer?.procedures ?? []
+      const candidate = candidateOffer(procedures, task)
+      return {
+        hint: procedureHint(procedures, task) + candidate.hint,
+        ids: [...procedureIds(procedures, task), ...(candidate.id ? [candidate.id] : [])],
+      }
     } catch {
-      return ''
+      return { hint: '', ids: [] }
     }
   }
 
@@ -546,9 +588,10 @@ export function work(host: Host, permit: Permit) {
         item.team = true
         save()
       }
-      const hint = await methodsFor(task)
+      const methods = await methodsFor(task)
+      if (methods.ids.length) { item.procedureIds = methods.ids; save() }
       agent.followup(createUserMessage({
-        content: [{ type: 'text', text: task + hint + '\n\n' + (item.team ? LEAD : '') + '（做完时用几句话说清楚做了什么、结果放在哪。）' }],
+        content: [{ type: 'text', text: task + methods.hint + '\n\n' + (item.team ? LEAD : '') + '（做完时先用几句话说清做了什么、结果放在哪；另起一行写 KIN_RESULT 和一个 JSON 对象：{"summary":"做了什么","artifacts":["相对工作区的产物路径"],"verification":["你实际做过的检查"],"remaining":["没解决的条件，没有就空数组"],"method":"如果你确实照着上面某个做法做了，写它的 id；没有就空字符串"}。产物要真实存在，别写没做的检查。）' }],
         source: { kind: 'agent-message', form: 'relay', senderSessionId: session as SessionId },
       }))
       return item

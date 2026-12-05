@@ -10,7 +10,8 @@
 - **每一轮回话可追溯**（`kin/src/timeline.ts`、`kin/src/models.ts`、`kin/src/client/Health.tsx`）：健康页"最近几次回话"现在带上是哪条模型路线答的、前面哪几条没接上及原因（最多 4 条），不用再翻日志拼时间线。
 - **每日 token 预算**（`kin/src/usage.ts`、`kin/src/budget.ts`、`kin/src/index.ts`、`kin/src/client/Settings.tsx`）：设置里的用量卡可以填每日上限（万 token，0 为不限），按总 token（含缓存读/写）计算。越过上限时后台模型容量先降到 1 路，聊天线不受影响；每 10 分钟复核并重申，避免启动恢复或内存压力治理把降级悄悄改回去；第二天或花费回落到 80% 以下自动恢复。`configure-model-capacity` 同时补进常驻动作白名单——之前压力治理调它会被常驻 worker 拒绝，这是一处潜在失效。
 - **收件媒体有了保留期**（`kin/src/channels/media.ts`、`kin/src/channels/index.ts`、`kin/src/health/checks.ts`）：每天把"最新一个文件也已超过 365 天"的整条消息文件夹移到废纸篓（`KIN_MEDIA_KEEP_DAYS` 可改，0 关闭；`KIN_MEDIA_TRASH` 可指到同一文件系统），一年内的原图、文件和语音照常能打开；清理是异步的，不占聊天和通道的事件循环；跨文件系统只跳过、不复制后删除，避免扫描后新增的文件丢失。占用写到 `channels/media.json`，健康页在超过 4GB 或按可清理文件夹算已超过保留期 35 天时提醒。她的记忆另有 blob 副本，不随这些原件走。
-- **测试**：`core/tests/business/test_mind_backup.py`、`core/tests/business/test_recall_eval.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget,media}.test.mjs`；TypeScript typecheck 通过。
+- **帮手交回可核对的收尾**（`kin/src/steward/closing.ts`、`kin/src/steward/work.ts`、`core/src/kin_mind/procedures.py`）：委派/后台任务的提示要求最后写 `KIN_RESULT` 和 `{summary, artifacts, verification, remaining}`；宿主要求产物真实存在、至少写一条实际检查、`remaining` 为空，才把这次 `task-result` 标成 `verified`。verified 的委派结果会作为一次独立案例记进匹配的 candidate 方法，仍要两个不同案例才转正；这是自述 + 产物存在性，不是独立回放，所以只记 trial、不直接放行。委派时最多把一条依赖仍新鲜的 candidate 作为"可以试一次"的做法交给帮手，只有它在收尾的 `method` 里明确写了这个 id 才记案例；没写就不记，active 方法只作参考、不重复计 trial。
+- **测试**：`core/tests/business/test_mind_backup.py`、`core/tests/business/test_recall_eval.py`、`core/tests/business/test_procedure_offer.py`、`kin/test/{backup,usage,reply-output,procedure-hint,timeline,budget,media,closing}.test.mjs`；TypeScript typecheck 通过。
 
 ## 2026-12-04 — 飞书通道加强：富文本、正在写、收得更全
 

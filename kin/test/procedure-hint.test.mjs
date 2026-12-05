@@ -27,6 +27,7 @@ after(() => {
 })
 
 const method = (over = {}) => ({
+  id: 'procedure_1',
   status: 'active', executable: true, title: '整理资料先核对目录和命名',
   applicable_when: '要把一批文件归档时', steps: ['先看目录结构', '再按日期命名', '最后核对数量'],
   ...over,
@@ -38,6 +39,8 @@ describe('what a worker is told about her learned methods', () => {
     assert.match(hint, /整理资料先核对目录和命名/)
     assert.match(hint, /1\. 先看目录结构/)
     assert.match(hint, /先核对这次的前提/)
+    assert.deepEqual(mod.procedureIds([method()], '帮我把这批 PDF 文件整理归档'), ['procedure_1'])
+    assert.deepEqual(mod.procedureIds([method({ status: 'candidate' })], '帮我把这批 PDF 文件整理归档'), [])
   })
 
   it('never offers an unverified or gated method', () => {
@@ -54,6 +57,19 @@ describe('what a worker is told about her learned methods', () => {
     const hint = mod.procedureHint([many], '整理文件归档')
     assert.doesNotMatch(hint, /6\./)
     assert.ok(hint.length <= 1500)
+  })
+
+  it('offers one candidate as an explicit experiment, never as proven practice', () => {
+    const offer = mod.candidateOffer([method({ status: 'candidate', executable: false, offerable: true })], '帮我把这批 PDF 文件整理归档')
+    assert.equal(offer.id, 'procedure_1')
+    assert.match(offer.hint, /还没转正/)
+    assert.match(offer.hint, /id: procedure_1/)
+    assert.equal(mod.candidateOffer([method({ status: 'candidate', executable: false })], '帮我把这批 PDF 文件整理归档').id, undefined)
+    assert.equal(mod.candidateOffer([method()], '帮我把这批 PDF 文件整理归档').id, undefined)
+    const stale = method({ id: 'procedure_stale', status: 'candidate', offerable: false,
+      title: '整理这批 PDF 文件归档先核对目录结构再按日期命名最后核对数量' })
+    const fresh = method({ id: 'procedure_fresh', status: 'candidate', offerable: true, title: '整理归档文件' })
+    assert.equal(mod.candidateOffer([stale, fresh], '帮我把这批 PDF 文件整理归档').id, 'procedure_fresh')
   })
 
   it('ignores a task too short to judge', () => {
