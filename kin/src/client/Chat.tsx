@@ -16,6 +16,7 @@ import { useApi, type ElsewhereTurn } from './api.js'
 import { ArrowDown, Check, ChevronDown, Close, Copy, Headphones, Heart, Helper, Pause, Play, Stop } from './icons.js'
 import { Orb } from './Orb.js'
 import { copyText, RichText } from './RichText.js'
+import { speechChunks } from './speech.js'
 import { clock, day } from './time.js'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -1051,11 +1052,18 @@ const CALL_LABELS: Record<CallPhase, string> = {
   listening: '在听你说话…（点此结束）',
   transcribing: '正在听清…（点此结束）',
   thinking: 'KIN 在想…（点此结束）',
-  speaking: 'KIN 在说话…（点此结束）',
+  speaking: 'KIN 在说话…（点此打断）',
 }
 const THINKING_SETTLE_MS = 1200
 const THINKING_START_TIMEOUT_MS = 8000
 const SPEAK_COOLDOWN_MS = 350
+/** A spoken reply is cut into pieces of this many characters at most. */
+const SPEAK_CHUNK = 180
+/** Speaking while she talks stops her: sustained speech above this RMS, after a short grace. */
+const BARGE_RMS = 0.09
+const BARGE_TICKS = 8
+const BARGE_GRACE_MS = 700
+const BARGE_COOLDOWN_MS = 900
 
 export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, lastAgentError, onSend, onSpeakingChange, onNotice }: {
   ready: boolean; running: boolean; latestKinKey?: string; latestKinText?: string; lastAgentError?: string | null
@@ -1096,6 +1104,8 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
   const thinkingSawRunningRef = useRef(false)
   const thinkingErrorBeforeRef = useRef<string | null | undefined>(undefined)
   const cooldownUntilRef = useRef(0)
+  const speakStartedAtRef = useRef(0)
+  const stopSpeakingRef = useRef<() => void>()
 
   const clearThinkingTimer = useCallback(() => {
     if (thinkingTimerRef.current !== undefined) {
@@ -1142,6 +1152,7 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
     thinkingSawRunningRef.current = false
     thinkingErrorBeforeRef.current = undefined
     cooldownUntilRef.current = 0
+    stopSpeakingRef.current = undefined
     speakRef.current?.(false)
   }, [clearThinkingTimer, cleanupPlayer, setCallPhase])
 
@@ -1203,6 +1214,23 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
     const buf = new Uint8Array(analyser.fftSize)
     setCallPhase('listening')
 
+    let bargeTicks = 0
+    /**
+     * Stop her voice without ending the call. Aborting the synth request also rejects the pending
+     * play promise, so the reply loop unwinds; the mic gets a short cooldown so the words that
+     * interrupted her are not sent on as a half sentence.
+     */
+    const stopSpeaking = () => {
+      if (phaseRef.current !== 'speaking') return
+      abortRef.current?.abort()
+      abortRef.current = undefined
+      cleanupPlayer()
+      speakRef.current?.(false)
+      cooldownUntilRef.current = Date.now() + BARGE_COOLDOWN_MS
+      setCallPhase('listening')
+    }
+    stopSpeakingRef.current = stopSpeaking
+
     let lastSpeechAt = 0
     let recordStartedAt = 0
 
@@ -1241,7 +1269,9 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
     }
 
     timerRef.current = window.setInterval(() => {
-      if (sessionTokenRef.current !== token || phaseRef.current !== 'listening') return
+      if (sessionTokenRef.current !== token) return
+      const phaseNow = phaseRef.current
+      if (phaseNow !== 'listening' && phaseNow !== 'speaking') return
       const now = Date.now()
       if (now < cooldownUntilRef.current) return
       analyser.getByteTimeDomainData(buf)
@@ -1251,6 +1281,17 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
         sum += v * v
       }
       const rms = Math.sqrt(sum / buf.length)
+      if (phaseNow === 'speaking') {
+        // Her own voice is kept out by the capture's echo cancellation; ignore the first moment
+        // after each piece starts, then require a sustained voice before cutting her off.
+        if (now - speakStartedAtRef.current < BARGE_GRACE_MS) return
+        if (rms > BARGE_RMS) {
+          bargeTicks += 1
+          if (bargeTicks >= BARGE_TICKS) { bargeTicks = 0; stopSpeaking() }
+        } else bargeTicks = 0
+        return
+      }
+      bargeTicks = 0
       if (rms > 0.028) {
         lastSpeechAt = now
         if (!recRef.current) {
@@ -1297,64 +1338,83 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
       setCallError(undefined)
       setCallPhase('speaking')
       speakRef.current?.(true)
-      const textToSpeak = latestKinText!.trim().slice(0, 1200)
+      const textToSpeak = latestKinText!.trim().slice(0, 4000)
       abortRef.current?.abort()
       const controller = new AbortController()
       abortRef.current = controller
-      void fetch('api/kin/speak', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: textToSpeak }),
-        signal: controller.signal,
+      const chunks = speechChunks(textToSpeak, SPEAK_CHUNK)
+      const alive = () => !unmountedRef.current && !controller.signal.aborted && sessionTokenRef.current === token && phaseRef.current === 'speaking'
+      const request = (index: number) => {
+        const pending = fetch('api/kin/speak', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: chunks[index] }),
+          signal: controller.signal,
+        })
+        // A prefetched piece is abandoned when she is interrupted; that rejection is expected.
+        void pending.catch(() => {})
+        return pending
+      }
+      const play = (blob: Blob) => new Promise<void>((resolve, reject) => {
+        const url = URL.createObjectURL(blob)
+        const audio = new Audio(url)
+        playUrlRef.current = url
+        playerRef.current = audio
+        speakStartedAtRef.current = Date.now()
+        let done = false
+        const finish = (error?: Error) => {
+          if (done) return
+          done = true
+          controller.signal.removeEventListener('abort', onAbort)
+          audio.onended = null
+          audio.onerror = null
+          audio.pause()
+          audio.src = ''
+          if (playerRef.current === audio) playerRef.current = undefined
+          if (playUrlRef.current === url) { URL.revokeObjectURL(url); playUrlRef.current = undefined }
+          if (error) reject(error)
+          else resolve()
+        }
+        const onAbort = () => finish(new Error('aborted'))
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+        audio.onended = () => finish()
+        audio.onerror = () => finish(new Error('音频播放出错'))
+        void audio.play().catch((error: unknown) => finish(error instanceof Error ? error : new Error('音频播放出错')))
       })
-        .then(async (res) => {
-          if (!res.ok) {
-            const body = await res.json().catch(() => ({})) as { error?: string }
-            throw new Error(body.error || `${res.status} ${res.statusText}`.trim())
-          }
-          return res.blob()
-        })
-        .then(async (blob) => {
-          if (unmountedRef.current || controller.signal.aborted || sessionTokenRef.current !== token || phaseRef.current !== 'speaking') return
-          cleanupPlayer()
-          const url = URL.createObjectURL(blob)
-          playUrlRef.current = url
-          const audio = new Audio(url)
-          playerRef.current = audio
-          let finished = false
-          const finish = (failed: boolean, msg?: string) => {
-            if (finished) return
-            finished = true
-            if (playerRef.current === audio) cleanupPlayer()
-            else if (playUrlRef.current === url) { URL.revokeObjectURL(url); playUrlRef.current = undefined }
-            if (unmountedRef.current || sessionTokenRef.current !== token) return
-            speakRef.current?.(false)
-            if (failed) setCallError(`语音播报失败：${msg || '音频播放出错'}`)
-            if (phaseRef.current !== 'off') {
-              cooldownUntilRef.current = Date.now() + SPEAK_COOLDOWN_MS
-              setCallPhase('listening')
+      void (async () => {
+        try {
+          if (!chunks.length) throw new Error('没有可以朗读的内容')
+          // Synthesize the next piece while the current one plays, so gaps stay short and the
+          // first words start as soon as the first sentence is ready.
+          let next: Promise<Response> | undefined = request(0)
+          for (let index = 0; index < chunks.length; index++) {
+            const response = await next!
+            next = index + 1 < chunks.length ? request(index + 1) : undefined
+            if (!response.ok) {
+              const body = await response.json().catch(() => ({})) as { error?: string }
+              throw new Error(body.error || `${response.status} ${response.statusText}`.trim())
             }
+            const blob = await response.blob()
+            if (!alive()) return
+            await play(blob)
+            if (!alive()) return
           }
-          audio.onended = () => finish(false)
-          audio.onerror = () => finish(true)
-          await audio.play().catch((err: unknown) => {
-            finish(true, err instanceof Error ? err.message : undefined)
-          })
-        })
-        .catch((err: unknown) => {
-          cleanupPlayer()
-          if (unmountedRef.current || controller.signal.aborted || sessionTokenRef.current !== token) return
+          if (!alive()) return
           speakRef.current?.(false)
-          const msg = err instanceof Error && err.message ? err.message : '语音合成失败'
+          cooldownUntilRef.current = Date.now() + SPEAK_COOLDOWN_MS
+          setCallPhase('listening')
+        } catch (error) {
+          cleanupPlayer()
+          if (!alive()) return
+          speakRef.current?.(false)
+          const msg = error instanceof Error && error.message ? error.message : '语音合成失败'
           setCallError(`语音播报失败：${msg}`)
-          if (phaseRef.current !== 'off') {
-            cooldownUntilRef.current = Date.now() + SPEAK_COOLDOWN_MS
-            setCallPhase('listening')
-          }
-        })
-        .finally(() => {
+          cooldownUntilRef.current = Date.now() + SPEAK_COOLDOWN_MS
+          setCallPhase('listening')
+        } finally {
           if (abortRef.current === controller) abortRef.current = undefined
-        })
+        }
+      })()
       return
     }
 
@@ -1393,7 +1453,7 @@ export function VoiceCompanion({ ready, running, latestKinKey, latestKinText, la
     <div className="kin-call">
       {callError ? <span className="kin-call-error" role="status" title={callError}>{callError}</span> : null}
       <button type="button" className="kin-call-btn" data-phase={phase === 'off' ? undefined : phase}
-        onClick={() => { if (phase === 'off') void startAll(); else stopAll() }}>
+        onClick={() => { if (phase === 'off') void startAll(); else if (phase === 'speaking') stopSpeakingRef.current?.(); else stopAll() }}>
         <Headphones size={14} />
         <span>{CALL_LABELS[phase]}</span>
       </button>

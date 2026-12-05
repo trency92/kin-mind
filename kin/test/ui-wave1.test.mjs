@@ -765,7 +765,110 @@ describe('Wave 1 UI: VoiceCompanion, VoiceBubble, Channels preview, and SWR draf
     findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props.onClick()
     await app.flush()
     assert.equal(speakSignal.aborted, true)
+    // A tap while she speaks is an interruption, not the end of the call.
+    assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props['data-phase'], 'listening')
+    findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props.onClick()
+    await app.flush()
     assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props['data-phase'], undefined)
+    app.unmount()
+  })
+
+  it('speaking over her stops the voice and returns to listening', async () => {
+    const stream = makeStream()
+    env.setGetUserMedia(async () => stream)
+    globalThis.fetch = async (url) => {
+      if (url === 'api/kin/hear') return { ok: true, status: 200, json: async () => ({ text: '打断测试' }) }
+      if (url === 'api/kin/speak') return { ok: true, status: 200, blob: async () => new Blob([new Uint8Array(16)], { type: 'audio/wav' }) }
+      throw new Error('unexpected fetch: ' + url)
+    }
+    let props = {
+      ready: true, running: false, latestKinKey: 'a:0', latestKinText: '旧回复', lastAgentError: null,
+      onSend: () => true, onSpeakingChange: () => {}, onNotice: () => {},
+    }
+    const app = fakeReact.mount(() => fakeReact.jsx(chatMod.VoiceCompanion, props))
+    findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props.onClick()
+    await app.flush()
+
+    const realNow = Date.now
+    let now = realNow() + 1000
+    Date.now = () => now
+    try {
+      env.audioContexts[0].rmsByte = 160
+      env.runAllIntervals()
+      now += 600
+      env.audioContexts[0].rmsByte = 128
+      now += 1000
+      env.runAllIntervals()
+    } finally { Date.now = realNow }
+    await app.flush()
+
+    props = { ...props, latestKinKey: 'b:0', latestKinText: '这一句会被打断' }
+    app.rerender()
+    await app.flush()
+    assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props['data-phase'], 'speaking')
+
+    const real = Date.now
+    let later = real() + 900
+    Date.now = () => later
+    try {
+      env.audioContexts[0].rmsByte = 170
+      for (let tick = 0; tick < 8; tick++) { env.runAllIntervals(); later += 60 }
+    } finally {
+      Date.now = real
+      env.audioContexts[0].rmsByte = 128
+    }
+    await app.flush()
+    assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props['data-phase'], 'listening')
+    assert.equal(env.audioInstances.at(-1).paused, true)
+    app.unmount()
+  })
+
+  it('speaks a long reply in pieces, starting before the whole thing is synthesized', async () => {
+    const stream = makeStream()
+    env.setGetUserMedia(async () => stream)
+    const spoken = []
+    globalThis.fetch = async (url, init) => {
+      if (url === 'api/kin/hear') return { ok: true, status: 200, json: async () => ({ text: '长回复测试' }) }
+      if (url === 'api/kin/speak') {
+        spoken.push(JSON.parse(init.body).text)
+        return { ok: true, status: 200, blob: async () => new Blob([new Uint8Array(16)], { type: 'audio/wav' }) }
+      }
+      throw new Error('unexpected fetch: ' + url)
+    }
+    let props = {
+      ready: true, running: false, latestKinKey: 'a:0', latestKinText: '旧回复', lastAgentError: null,
+      onSend: () => true, onSpeakingChange: () => {}, onNotice: () => {},
+    }
+    const app = fakeReact.mount(() => fakeReact.jsx(chatMod.VoiceCompanion, props))
+    findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props.onClick()
+    await app.flush()
+
+    const realNow = Date.now
+    let now = realNow() + 1000
+    Date.now = () => now
+    try {
+      env.audioContexts[0].rmsByte = 160
+      env.runAllIntervals()
+      now += 600
+      env.audioContexts[0].rmsByte = 128
+      now += 1000
+      env.runAllIntervals()
+    } finally { Date.now = realNow }
+    await app.flush()
+
+    props = { ...props, latestKinKey: 'b:0', latestKinText: '第一句。'.repeat(50) }
+    app.rerender()
+    await app.flush()
+
+    assert.ok(spoken.length >= 2, 'a long reply should be split into pieces')
+    assert.ok(spoken.every((text) => text.length <= 180))
+    assert.equal(env.audioInstances.length, 1, 'the first piece plays while the next is synthesized')
+    env.audioInstances[0].onended()
+    await app.flush()
+    assert.equal(env.audioInstances.length, 2)
+    env.audioInstances[1].onended()
+    await app.flush()
+    assert.equal(findOne(app.tree, (n) => hasClass(n, 'kin-call-btn')).props['data-phase'], 'listening')
     app.unmount()
   })
 
