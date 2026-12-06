@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-06 — 她主动说的话落在真实通道
+
+- **主动联系不再塌到 `app`**（`kin/src/contact/proactive.ts`）：`placeOf` 原来一看到最近一次对话是 `app` 就直接返回她的页面——她主动发出的那句于是只留在主人根本不打开的页面上（`activity.json` 里 9 次主动有 2 次落在这里，等于没发）。现在先把**绑定的真实通道**挑出来：`via` 指向的那条打头，`via` 失效时（他在她页面上说一句话就会被写成 `app`）按**最后一条消息的先后**排；健康的优先。主人这边，一条断了的真实通道让位给 `app`；别人那边，绑着但没连上的通道仍会被试一次。`app` 只是主人的最后兜底。`reviewTargets` 读 `recipient` 的规则和 `placeOf` 对齐（没写就是主人），否则一条没有 `recipient` 的会话会让主人整条掉出跨人愿望。
+- **测试**：`kin/test/contact-place.test.mjs`（via=app 时仍走飞书、唯一通道断了时主人回落到 app、via 只在真实通道之间排序、via 失效时按最新流量排、没有流量时保序、没注册传输时视为全通、别人的断线通道仍会被用、绝不投到别人的会话、reviewTargets 不会因为缺 `recipient` 丢掉主人、账号没绑时不生成 route）；同一份测试跑旧实现会红 7 条，不是形式上的绿。
+- **部署侧（不在本仓）**：`/usr/local/bin/kin-presence` 配 `dsh-web.service.d/70-presence.conf` 的 ExecStartPost/ExecStopPost，用她自己的飞书机器人报 dsh-web 的上下线，并单列一行 `KIN：已加载 / 没加载`；服务停着也能发，60 秒冷却挡崩溃循环。
+
 ## 2026-12-05 — 回复容错、每日备份、用量账
 
 - **回复封套只修包装，不猜语义**（`kin/src/reply-output.ts`）：模型把 JSON 包在代码块里、前后多说一句话、或末尾多一个逗号时，先修复再校验；截断的、字段不对的、`send` 却没有气泡的仍然整段拒绝，走原来的一次重说。字符串里的括号和逗号不会被误认。`kin/test/reply-output.test.mjs`。

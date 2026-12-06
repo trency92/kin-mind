@@ -6,7 +6,8 @@
  * drafted again. Technical failures in a row hold new drafts, up to two hours apart.
  */
 import type { Answer } from '../heartbeat.js'
-import type { Host } from '../index.js'
+import type { Address } from '../channels/transport.js'
+import type { Conversation, Host } from '../index.js'
 import type { Deliveries, Delivery } from './deliveries.js'
 import { draft, type Decision } from './draft.js'
 import { isGroup, nameOf, OWNER, type Group, type People, type Person } from './people.js'
@@ -50,7 +51,13 @@ export class Reaching {
     return this.status[OWNER]!
   }
 
-  /** Where she would reach someone: prefers healthy connected channels, failing over from dead (`login-required`/`failed`/`stopped`) transports. */
+  /**
+   * Where she would reach someone: a bound real channel first — what he last used leads, otherwise the chat with
+   * the newest traffic — then, for people who are not the owner, one that is bound but dead (`login-required`/
+   * `failed`/`stopped`). `app` is her own page and the owner's last resort: a line she starts there is unseen
+   * while he is on his phone, so it never wins over a healthy real channel. `via` turns into `app` as soon as he
+   * says one word on her page, so it cannot be the only recency signal.
+   */
   placeOf(id: string): Place | undefined {
     const transports = this.host.ctx.get('kinTransports')
     const present = (channel: string) => channel === 'app' || !transports || Boolean(transports.get(channel))
@@ -61,23 +68,30 @@ export class Reaching {
       const state = transport.status?.().state
       return state !== 'login-required' && state !== 'failed' && state !== 'stopped'
     }
-    const key = this.activity(id).via ?? (id === OWNER ? 'app' : undefined)
-    const conversation = key ? this.host.conversations()[key] : undefined
-    if (key === 'app') return { key, channel: 'app', address: { chat: 'app', kind: 'direct' } }
-    if (conversation?.address && healthy(conversation.channel)) {
-      return { key: key!, channel: conversation.channel, address: conversation.address }
+    const bound: [string, Conversation & { address: Address }][] = []
+    for (const [key, conversation] of Object.entries(this.host.conversations())) {
+      if (key === 'app' || !conversation.address || (conversation.recipient ?? OWNER) !== id) continue
+      bound.push([key, { ...conversation, address: conversation.address }])
     }
-    for (const [altKey, alt] of Object.entries(this.host.conversations())) {
-      if ((alt.recipient ?? OWNER) !== id || altKey === 'app') continue
-      if (alt.address && healthy(alt.channel)) return { key: altKey, channel: alt.channel, address: alt.address }
+    const via = this.activity(id).via
+    let ordered = bound
+    if (via && via !== 'app' && bound.some(([key]) => key === via)) {
+      ordered = [bound.find(([key]) => key === via)!, ...bound.filter(([key]) => key !== via)]
+    } else if (bound.length > 1) {
+      // No usable `via`: whichever chat carried the newest traffic is the one he is actually reading.
+      const told = new Map<string, number>()
+      for (const row of this.deliveries.list()) {
+        const at = Date.parse(row.at ?? '')
+        if (Number.isFinite(at) && at > (told.get(row.key) ?? 0)) told.set(row.key, at)
+      }
+      ordered = [...bound].sort((a, b) => (told.get(b[0]) ?? 0) - (told.get(a[0]) ?? 0))
+    }
+    for (const [key, conversation] of ordered) {
+      if (healthy(conversation.channel)) return { key, channel: conversation.channel, address: conversation.address }
     }
     if (id === OWNER) return { key: 'app', channel: 'app', address: { chat: 'app', kind: 'direct' } }
-    if (conversation?.address && present(conversation.channel)) {
-      return { key: key!, channel: conversation.channel, address: conversation.address }
-    }
-    for (const [altKey, alt] of Object.entries(this.host.conversations())) {
-      if ((alt.recipient ?? OWNER) !== id || altKey === 'app') continue
-      if (alt.address && present(alt.channel)) return { key: altKey, channel: alt.channel, address: alt.address }
+    for (const [key, conversation] of ordered) {
+      if (present(conversation.channel)) return { key, channel: conversation.channel, address: conversation.address }
     }
   }
 
@@ -92,7 +106,8 @@ export class Reaching {
       } else {
         const conversation = this.host.conversations()[place.key]
         const bindings = isGroup(target.id) ? (target as Group).chats : (target as Person).accounts
-        if (conversation?.recipient !== target.id || !bindings[place.channel]
+        // Same reading of `recipient` as placeOf: unset means the owner (Conversation's documented default).
+        if ((conversation?.recipient ?? OWNER) !== target.id || !bindings[place.channel]
           || (isGroup(target.id) && bindings[place.channel] !== place.address.chat)) return []
       }
       return [[target.id, { person_id: target.id, conversation_key: place.key, channel: place.channel }]]
